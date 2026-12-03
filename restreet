@@ -139,7 +139,7 @@ def main(argv):
     if cmd == "setup" and len(args) == 1: return setup(args[0])
     if cmd == "build": return build()
     if cmd == "play": return play(args)
-    if cmd == "mods": return script("restreet_mods.py", paths.HOME / "mods", "--check", "--base-layer", paths.HOME / "layers/play")
+    if cmd == "mods": return script("sdk.py", "check")
     if cmd == "mod-add" and len(args) == 1: return mod_add(args[0])
     if cmd == "sdk": return script("sdk.py")
     if cmd == "remaster": return script("restreet_remaster.py", "--disc", paths.DISC / "layer0", "--data-dir", paths.HOME)
