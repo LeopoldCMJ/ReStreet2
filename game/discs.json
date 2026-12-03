@@ -1,0 +1,8 @@
+{
+ "SLES-53797": {
+  "name": "PAL (En,Fr,De,Es,It,Nl)",
+  "elf": "SLES_537.97",
+  "iso_sha256": "955bdf0f902c9bb6921813b150a0c260228fb578f8bcee0126977295dfdc8a42",
+  "elf_sha256": "701ee375f4e098df25c8a53cca11466c4144637b32026d5ac451155fc087bdb8"
+ }
+}

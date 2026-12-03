@@ -1,0 +1,63 @@
+# How it works
+
+## From disc to program
+
+1. `./restreet setup` checks the disc image (`game/discs.json`), takes its files with `engine/tools/ps2_disc_toolkit` and keeps them in `RESTREET_HOME/disc`.
+2. `engine/recomp` (eerecomp) turns the game's program into C++: 896,481 instructions, 9,015 functions, 222 files, with a check after every store that can start
+   DMA (`PS2_TRANSLATED_FBRST_RETURN`). `tools/game_edits.py` applies `game/code-edits.json`.
+3. CMake compiles that with `engine/runtime` (kernel, DMA, VIF, vector units, the second processor, GS on the GPU through wgpu) and `engine/host` (window, sound, input).
+4. `./restreet play` makes a menu layer (edited FE.VIV screens, the RE Street 2 title), creates an autosave card on first start, prepares vector unit code once, merges the
+   installed mods into a layer of their own, and starts the game. The disc files are never changed.
+
+The program is the PAL release; its code addresses are used throughout. Code the analysis cannot see ahead is compiled while playing, which needs clang then too.
+
+## Picture effects
+
+Before the score is drawn the game tints the finished 3D picture with one full-screen sprite that reads the frame onto itself. That sprite gets its own draw program
+(`g_raster_scene` in `gpu.cpp`, `SCENE` in `gs.wgsl`) with colour, glow and contact shadows, so menus and score are never touched. Costs at 2x on an Arc
+iGPU: colour and glow 0.3 ms, contact shadows 0.7 ms, distant detail 4 ms per frame.
+
+## Controllers
+
+MTAPMAN drives a multitap in port 2: device 0x21 on SIO2 ports 2 and 3, `12` asks whether it is there, `21 n` chooses a socket, pads are then read on port 1.
+
+## What the game needs (shown in game, 2026-12-03)
+
+- Table rows are padded to 4 bytes before the next section. Five added `xdbplayer` rows (134 bytes each) without padding made every
+  player invisible; with it they load. `xdb_codec` had read the padding as header bytes.
+- Tables in id order are searched by halves: appended ids fell back to row 0 (five players named FOXE). Rows are inserted in order.
+- `xdbteams` ids must be below 500 (from 500: teams the player creates). Names that are not `~kKEY` are shown as they are.
+- `DB.BIG` may grow into the free sectors after it (21 KB); `.BH` holds offset, size, unpacked size and hash per member, and the ISO
+  directory record holds the size. Only FE.VIV is in the executable.
+- The Select Team list is built at 0x2e1e80 with 23 teams in three instructions. The precompiled code ignores edited game code, so
+  `game/code-edits.json` makes generated unit 0x78 read these three constants from the game's memory, where
+  `layer.patches` sets them. The unedited unit recompiles byte-identical first; without mods the edited build gave the same pictures.
+- Stat columns (from known players, e.g. Zidane 77/91/98/45/88, Terry 50/22/45/98/90): pace, shooting, skill, defence, strength.
+
+## Models, shirts, flags (shown in game, 2026-12-03)
+
+- A player is 17 parts, each with an id from `xdbplayer` (0 leaves the part out): shirt f3, shorts f18, legs f29, head f1, hair, split hair f2,
+  extras, shoes f37, gloves f41. Second and third kits: f7/f8, f10/f11. Texture ids follow (f4); f5/f6/f9/f12 tint, 17 is neutral. Height f62.
+- EAGL player pieces: format in the head of `tools/eagl_model.py`. Bones are record numbers of `skel0000.ord` (head 6, chest 4, pelvis 1,
+  shoulders 29/17, hips 46/40 for right/left), T pose, +z forward, right hand at +x. Normals, positions and scales follow the bounding box.
+- The split piece is never drawn without a hat, so a whole-body model goes in as a shirt (`topsNNNN`) built on that one-material frame,
+  with its texture name changed to `tops` in both places; the shirt texture's `detl` picture covers everything. A head of the game stays
+  hidden inside the block head.
+- Flags are pictures named by team id (`teamflag_N`, `hudflag_N`, `team_N`, `team_r_N`); plain 8-bit pictures work beside the game's GST ones.
+- Archives: kind (BIGF/BIG4), marker after the index and alignment must be kept. The game unpacks a table of 129 files (hash, sector, size,
+  name) from its executable to 0xc2a5b8 at boot (`tools/disc_table.json`); moved or grown archives need it edited (place 1 of `--patches`).
+  Without that edit moved archives are not found (every player loses head and textures).
+
+## Stadiums (shown in game, 2026-12-03)
+
+- Archive `stadium/X.big`: pitch.ord/.orl (zones), pitch.ssh, text files (wall.dat collision, lit.dat light, ...). Units are inches. Batch and list
+  format in the head of `tools/stadium_model.py`. A list ends with a zero word; its header is {begin, own address}. One zone has several lists
+  (visibility groups) and only the first is marked `TATR`, so headers are found by their self pointer.
+- New files: the game's table is {pointer 0x527c00, count 0x527bc4}, sorted by a backwards DJB2 hash of "/DATA/..."; a longer table at 0x90000
+  (memory the game never uses) is set every frame. Shown with a stadium under a new name.
+- A venue with a new id plays black (the engine indexes many tables by id). So an added venue has its own row and id (101 and up; from 999 the
+  game means created pitches), but the match runs under its base venue's id: the engine (`venue_pick`/`venue_row` in `game/hooks.inc`) remembers the pick at all five places that store it and gives the added row when the base's is asked for.
+  Random draw between London and the added one, 9 runs: 5 London, 4 OVERWORLD, each with its own name and scene.
+  The venue count's 13 rows (0x135bb8) is a patched constant.
+- Minecraft stadium: 10,097 quads, 52 textures.
+

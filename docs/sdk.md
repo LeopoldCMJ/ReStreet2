@@ -1,0 +1,114 @@
+# SDK: changing the game
+
+Everything starts from `./restreet sdk`. The loop for every change:
+
+```sh
+./restreet sdk new KIND NAME      # a working example
+# edit ~/.local/share/restreet/mods/NAME
+./restreet sdk check NAME         # errors in words, seconds
+./restreet sdk shot NAME --out /tmp/out --team TEAM --stadium STADIUM    # one to three minutes, no window
+# look at /tmp/out/sheet.png
+./restreet play
+```
+
+## What to use
+
+| I want to | Use | Template |
+|---|---|---|
+| add a team, players, numbers, stats, flag | `content.json` players, teams | `new team` |
+| add one player to a team | same | `new player` |
+| a whole new body | `"model"`, a GLB of blocks | `new model` |
+| a new shirt on a human player | `"shirt"`, a picture | `new shirt` |
+| a new stadium | `stadiums`, a GLB scene | `new stadium` |
+| repaint menus, kits, pitches, faces | `textures/` | `new texture` |
+| change a number in a game table (rules, stats, prices) | `tables` | `new rules` |
+| change a value the running game uses | `memory` | `new memory` |
+| replace a whole file of the disc | `files/` | by hand |
+| change menus (buttons, rows, screens) | `tools/apt/edits/` | below |
+| change what the game's code does | `game/code-edits.json` | below |
+| new engine features, graphics, input, pages | `engine/` | below |
+
+Finding things: `sdk list players|teams|stadiums|tables|files|textures [WORD]`, `sdk show TABLE`, `sdk find TEXT`, `sdk schema`.
+
+## content.json
+
+`./restreet sdk schema` prints its JSON Schema. `like` names what a new player, team or stadium starts as a copy of; what is not named stays the same.
+A team has exactly five players and the fourth keeps goal. Details of every field: [installing-mods.md](installing-mods.md).
+
+```json
+{"players": {"ada": {"like": "BECKHAM", "last_name": "ADA", "number": 10, "position": "forward", "height": 70,
+                     "stats": {"pace": 88, "shooting": 90, "skill": 92, "defence": 40, "strength": 60}}},
+ "teams": {"coders": {"like": "Brazil", "name": "CODERS", "rating": 85, "players": ["ada", "RONALDO", "FERDINAND", "DIDA", "VIEIRA"], "flag": "flag.png"}}}
+```
+
+## Models and stadiums without a 3D program
+
+`tools/glb.py` writes both. A character is boxes on six bones; a scene is quads and boxes with pictures:
+
+```python
+import sys; sys.path.insert(0, "tools"); import glb
+from PIL import Image
+c = glb.Character()
+c.box("head", (-4, 24, -4), (8, 8, 8), uv=(0, 0)).box("chest", (-4, 12, -2), (8, 12, 4), uv=(16, 16))   # pixels of 1/16 m
+c.save("body.glb", Image.open("body.png"))
+s = glb.Scene().material("floor", Image.open("floor.png"))
+s.quad("floor", (-20, 0, 12), (20, 0, 12), (20, 0, -12), (-20, 0, -12), repeat=(20, 12))                # metres
+s.save("stadium.glb")
+```
+
+Limits: a body is at most 14 bones and 30 weightings, limbs do not bend; a stadium about 10,000 quads, one texture per material, pictures become 64x64.
+The ball's walls, light and cameras of a stadium are those of the venue it is `like`; `"files": {"wall.dat": "...", "lit.dat": "..."}` replaces them.
+A complete example is the Minecraft mod (a repository of its own), which makes everything from Mojang's jar on the player's computer.
+
+## Pictures
+
+`sdk list textures WORD` names the pictures of the disc (key, size, where from). `sdk picture MOD KEY` puts one into the mod at twice the size. Repaint it and
+keep the size. Pictures put together while playing (kits) appear in `./restreet play --dump-textures`. Some menu pictures are uploaded in pieces and cannot be
+replaced this way; change the menu file instead (as `tools/title_art.py` does).
+
+## Memory
+
+```json
+{"memory": [{"address": "0x4c1234", "bytes": 4, "value": 1.5, "why": "ball bounce"}]}
+```
+
+Written every frame, so it wins over the game. A value with a fraction is stored as a 32-bit float. Data only: code is compiled ahead, so addresses in the
+program (0x100000 to 0x47b000) are refused. To find an address: use save states (F5) before and after a change and
+compare them, or read the program with a MIPS disassembler.
+
+## Menus
+
+The game's menus are EA's Flash-like APT movies inside `DATA/APTANIMS/FE.VIV`. `tools/apt/make_fe_override_layer.py` turns a screen into XML, runs an edit
+script, and puts it back. Edits are small Python scripts in `tools/apt/edits/`; `menu_prompts.py` (a new button prompt) and `options_list_autosave.py` (bytecode) are
+examples. Rules: branch offsets are raw bytes, so add code at the end of an action or keep sizes equal; about 2 KB of room is left in FE.VIV.
+Add the script to `LAYERS` in `tools/restreet_play.py`. A prompt the engine should answer: see `front_screen` in `game/hooks.inc` and `menu_prompt` in
+`engine/host/window.cpp`.
+
+## Code
+
+The game's program becomes C++ in `build/generated/unit_XXXX.cpp`, one label per guest address (`L_002E1EAC:`). `game/code-edits.json` changes it: a file,
+two labels, and replacements that must match exactly once between them; helper functions go into `game/hooks.inc`. `./restreet build` applies them and compiles
+only what changed. Guest memory is `ld32(address)` / `st32(address, value)`, registers are `c.r[n]`. Memory the game never uses for your own state: from
+0x8f000 (see `hooks.inc` for what is taken).
+
+Example (the list of teams has as many entries as the mods need):
+
+```json
+{"unit": "unit_0078.cpp", "why": "...", "after": "L_002E1EAC:", "before": "L_002E1F40:",
+ "edits": [["set32(c.r[2], 0u + 23u);", "set32(c.r[2], code_imm(0x002E1EB4u));"]]}
+```
+
+Make new behaviour do nothing by default, and prove that: the same run before and after must give the same pictures.
+
+## Engine
+
+`engine/host/` is the window: input, menu pages (`quickmenu.cpp`), controllers. `engine/runtime/src/gs/gpu/` draws (`gs.wgsl` is the shader).
+`engine/runtime/src/iop/` is the second processor (sound, controllers, cards). Switches are `PS2_*` environment variables, documented where they are read.
+A run from a script: `build/game/ps2run ELF --disc LAYER --frames N --press FRAME:BUTTON:LENGTH --frames-dir DIR` (players 2 to 4: `p3.cross`).
+Runs are deterministic: the same inputs give the same pictures and the same state checks (`h` lines of a recording).
+
+## Sharing
+
+`./restreet sdk pack MOD` makes a zip and refuses game files. Better: a Git repository with `mod.json` at the top, so that
+`./restreet mod-add URL` installs it. If it needs files of somebody else, add a `setup.py` that fetches or makes them on the player's computer from the official
+source, checks a hash, and asks for consent. `mod-add` never runs it; it tells the player how.

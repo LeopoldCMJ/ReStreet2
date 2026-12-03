@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Controller names and player seats (engine/host/controllers.hpp)."""
+import subprocess, tempfile, unittest
+from pathlib import Path
+
+HOST = Path(__file__).resolve().parent.parent / "engine" / "host"
+TEST = r'''
+#include "controllers.hpp"
+#include <cstdio>
+#include <cstdlib>
+using namespace controllers;
+#define CHECK(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+int main() {
+    CHECK(identify(0x054C, 0x0CE6, 0, "x").name == "PS5 DualSense");
+    CHECK(identify(0x054C, 0x09CC, 0, "x").name == "PS4 DualShock 4");
+    CHECK(identify(0x057E, 0x2009, 0, "x").name == "Switch Pro");
+    CHECK(identify(0x057E, 0x2069, 0, "x").name == "Switch 2 Pro" && identify(0x057E, 0x2069, 0, "x").family == Family::nintendo);
+    CHECK(identify(0x045E, 0x0B13, 0, "x").name == "Xbox Series X|S");
+    CHECK(identify(0x1234, 1, 7, "Clone").family == Family::playstation);
+    CHECK(identify(0x1234, 1, 0, "My Pad").name == "My Pad" && identify(0x1234, 1, 0, "").name == "Controller");
+    CHECK(std::string(bottom_button(Family::nintendo)) == "B" && std::string(bottom_button(Family::playstation)) == "Cross");
+    Seats s;
+    CHECK(s.add(10, "a") == 0 && s.add(11, "b") == 1 && s.add(12, "c") == 2 && s.add(13, "d") == 3 && s.add(14, "e") == -1);
+    CHECK(s.text().empty());                       // nothing is remembered before a player chooses
+    CHECK(s.move(10, 1) && s.player(10) == 1 && s.player(11) == 0 && !s.move(11, -1) && !s.move(13, 1));
+    CHECK(!s.join(14) && s.leave(12) && s.join(14) && s.player(14) == 2 && s.player(12) == -1 && !s.move(12, 1));
+    Seats again;
+    again.read(s.text());
+    CHECK(again.add(1, "d") == 3 && again.add(2, "new") == 0 && again.add(3, "a") == 1 && again.add(4, "b") == 2);  // b's seat is taken
+    again.remove(1);
+    CHECK(again.at(3) == -1 && again.add(9, "d") == 3);   // plugged in again: the same seat
+    Seats two;                                      // two of the same controller without serial numbers
+    two.read("player1 = same\nplayer2 = same\r\nplayer9 = x\nrubbish\n");
+    CHECK(two.add(1, "same") == 0 && two.add(2, "same") == 1);
+    Seats keyboard;
+    keyboard.first = 1; keyboard.limit = 2;
+    CHECK(keyboard.add(1, "a") == 1 && keyboard.add(2, "b") == -1 && keyboard.join(2) && keyboard.player(2) == 0);
+    return 0;
+}
+'''
+
+class Controllers(unittest.TestCase):
+    def test_names_and_seats(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "t.cpp").write_text(TEST)
+            subprocess.run(["clang++", "-std=c++20", "-Wall", "-Werror", f"-I{HOST}", f"{td}/t.cpp", "-o", f"{td}/t"], check=True)
+            r = subprocess.run([f"{td}/t"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+if __name__ == "__main__":
+    unittest.main()

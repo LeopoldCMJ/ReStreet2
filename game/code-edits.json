@@ -1,0 +1,154 @@
+[
+ {
+  "unit": "unit_0078.cpp",
+  "why": "team list: number of teams, its allocation and loop limit (0x2e1eb4, 0x2e1eb8, 0x2e1f1c)",
+  "after": "L_002E1EAC:",
+  "before": "L_002E1F40:",
+  "edits": [
+   [
+    "set32(c.r[2], 0u + 23u);",
+    "set32(c.r[2], code_imm(0x002E1EB4u));"
+   ],
+   [
+    "set32(c.r[4], c.r[22].w[0] + 27u);",
+    "set32(c.r[4], c.r[22].w[0] + code_imm(0x002E1EB8u));"
+   ],
+   [
+    "c.r[18].sd[0] < 23ll",
+    "c.r[18].sd[0] < static_cast<std::int32_t>(code_imm(0x002E1F1Cu))"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_0078.cpp",
+  "why": "venue chosen: a pack's venue is remembered and its base venue's id stored (0x2e31c8)",
+  "after": "L_002E31B0:",
+  "before": "L_002E31CC:",
+  "edits": [
+   [
+    "st32((c.r[4].w[0] + 24u), c.r[3].w[0]);",
+    "st32((c.r[4].w[0] + 24u), venue_pick(c.r[3].w[0]));"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_0078.cpp",
+  "why": "venue chosen: a pack's venue is remembered and its base venue's id stored (0x2e3368)",
+  "after": "L_002E3348:",
+  "before": "L_002E336C:",
+  "edits": [
+   [
+    "st32((c.r[3].w[0] + 24u), c.r[5].w[0]);",
+    "st32((c.r[3].w[0] + 24u), venue_pick(c.r[5].w[0]));"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_000A.cpp",
+  "why": "venue chosen: a pack's venue is remembered and its base venue's id stored (0x128148)",
+  "after": "L_00128118:",
+  "before": "L_0012814C:",
+  "edits": [
+   [
+    "st32((c.r[3].w[0] + 24u), c.r[2].w[0]);",
+    "st32((c.r[3].w[0] + 24u), venue_pick(c.r[2].w[0]));"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_0010.cpp",
+  "why": "venue chosen: a pack's venue is remembered and its base venue's id stored (0x140d00)",
+  "after": "L_00140CF4:",
+  "before": "L_00140D04:",
+  "edits": [
+   [
+    "st32((c.r[4].w[0] + 24u), c.r[3].w[0]);",
+    "st32((c.r[4].w[0] + 24u), venue_pick(c.r[3].w[0]));"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_0010.cpp",
+  "why": "venue chosen: a pack's venue is remembered and its base venue's id stored (0x140d14)",
+  "after": "L_00140D14:",
+  "before": "L_00140D18:",
+  "edits": [
+   [
+    "st32((c.r[2].w[0] + 24u), c.r[3].w[0]);",
+    "st32((c.r[2].w[0] + 24u), venue_pick(c.r[3].w[0]));"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_004E.cpp",
+  "why": "venue chosen: a pack's venue is remembered and its base venue's id stored (0x23b120)",
+  "after": "L_0023B10C:",
+  "before": "L_0023B124:",
+  "edits": [
+   [
+    "st32((c.r[3].w[0] + 24u), c.r[2].w[0]);",
+    "st32((c.r[3].w[0] + 24u), venue_pick(c.r[2].w[0]));"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_000D.cpp",
+  "why": "venue row by id: the pack's venue while it is the chosen one (0x135740)",
+  "after": "L_00135730:",
+  "before": "L_00135758:",
+  "edits": [
+   [
+    "set32(c.r[19], static_cast<std::uint32_t>(static_cast<std::int32_t>(c.r[4].w[0]) >> 16));",
+    "set32(c.r[19], venue_row(static_cast<std::uint32_t>(static_cast<std::int32_t>(c.r[4].w[0]) >> 16)));"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_000D.cpp",
+  "why": "number of venue rows looked at for the venue count (0x135bb8)",
+  "after": "L_00135BB4:",
+  "before": "L_00135BE0:",
+  "edits": [
+   [
+    "c.r[17].sd[0] < 13ll",
+    "c.r[17].sd[0] < static_cast<std::int32_t>(code_imm(0x00135BB8u))"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_0078.cpp",
+  "why": "front-end screen: Pick Sides asks which controllers are plugged in (0x2e22d4), no other screen does",
+  "after": "L_002E22C8:",
+  "before": "L_002E22DC:",
+  "edits": [
+   [
+    "c.r[4].d[0] = c.r[17].d[0] + 0ull;",
+    "front_screen(1u); c.r[4].d[0] = c.r[17].d[0] + 0ull;"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_0077.cpp",
+  "why": "front-end screen: navigation leaves it (navTo, 0x2dddac)",
+  "after": "L_002DDDA0:",
+  "before": "L_002DDDB4:",
+  "edits": [
+   [
+    "c.r[4].d[0] = c.r[17].d[0] + 0ull;",
+    "front_screen(0u); c.r[4].d[0] = c.r[17].d[0] + 0ull;"
+   ]
+  ]
+ },
+ {
+  "unit": "unit_0078.cpp",
+  "why": "front-end screen: the Options list, by a command only the edited screen sends (numteamcontrollers, 0x2e2394)",
+  "after": "L_002E238C:",
+  "before": "L_002E23A0:",
+  "edits": [
+   [
+    "c.r[4].d[0] = c.r[17].d[0] + 0ull;",
+    "front_screen(3u); c.r[4].d[0] = c.r[17].d[0] + 0ull;"
+   ]
+  ]
+ }
+]

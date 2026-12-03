@@ -1,0 +1,18 @@
+// Pasted into every generated file that game/code-edits.json changes.
+// Memory the game never uses: 0x8f000 the pack venue that is chosen (0: none), 0x8f010 how many there are, then {its id, its base venue's id};
+// 0x8f200 the front-end screen the engine offers its pages on: 1 Pick Sides, 3 the Options list, 0 another one.
+static inline std::uint32_t code_imm(std::uint32_t at) { return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(ld16(at)))); }
+static inline std::uint32_t venue_pick(std::uint32_t id) {
+    for (std::uint32_t k = 0, n = ld32(0x8F010u); k < n && k < 32u; ++k)
+        if (ld32(0x8F014u + 8u * k) == id) { st32(0x8F000u, id); return ld32(0x8F018u + 8u * k); }
+    st32(0x8F000u, 0u);
+    return id;
+}
+static inline std::uint32_t venue_row(std::uint32_t id) {
+    const std::uint32_t now = ld32(0x8F000u);
+    if (now)
+        for (std::uint32_t k = 0, n = ld32(0x8F010u); k < n && k < 32u; ++k)
+            if (ld32(0x8F014u + 8u * k) == now && ld32(0x8F018u + 8u * k) == id) return now;
+    return id;
+}
+static inline void front_screen(std::uint32_t screen) { st32(0x8F200u, screen); }

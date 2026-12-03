@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""ReStreet 2: build and play from your own FIFA Street 2 disc image.
+
+  ./restreet doctor              what is missing on this computer
+  ./restreet setup GAME.iso      check the disc, take its files, build everything (about 10 minutes, once)
+  ./restreet build               build again after changing engine/ or game/
+  ./restreet play [options]      play (options: ./restreet play --help)
+  ./restreet mods                check the installed mods
+  ./restreet mod-add NAME|GIT-URL|FOLDER   install a mod (names: game/mods.json)
+  ./restreet sdk ...             make mods (./restreet sdk --help, docs/sdk.md)
+  ./restreet remaster --model REALESRGAN.pth   upscaled textures from your disc
+  ./restreet test                the tests that need no game
+
+Your files live in ~/.local/share/restreet (RESTREET_HOME): disc, save card, mods. Nothing of the game is ever part of this repository.
+"""
+import hashlib, json, os, shutil, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "tools"))
+import paths  # noqa: E402
+
+CPU = "-mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt -ffp-contract=off"
+PY = [sys.executable]
+
+
+def run(*argv, **kw):
+    print("+", " ".join(map(str, argv)), flush=True)
+    subprocess.run([*map(str, argv)], check=True, **kw)
+
+
+def disc_kind():
+    return next(iter(json.loads((ROOT / "game" / "discs.json").read_text()).values()))
+
+
+def doctor():
+    problems = []
+    if sys.version_info < (3, 11): problems.append("Python 3.11 or newer")
+    for tool, why in (("clang++", "compiler (also used while playing)"), ("cmake", "build"), ("ninja", "build"), ("git", "fetches the menu converter"),
+                      ("curl", "fetches wgpu-native"), ("unzip", "unpacks it"), ("g++", "builds the menu converter")):
+        if not shutil.which(tool): problems.append(f"{tool}: {why}")
+    for module in ("numpy", "PIL"):
+        try: __import__(module)
+        except ImportError: problems.append(f"Python package {'Pillow' if module == 'PIL' else module}")
+    if not shutil.which("sdl2-config") and subprocess.run(["pkg-config", "--exists", "sdl2"], capture_output=True).returncode: problems.append("SDL2 development files")
+    if shutil.which("g++"):
+        r = subprocess.run(["g++", "-m32", "-x", "c++", "-", "-o", "/dev/null"], input=b"#include <string>\nint main(){std::string s;return s.size();}", capture_output=True)
+        if r.returncode: problems.append("32-bit C++ (Arch: lib32-gcc-libs; Debian/Ubuntu: g++-multilib; Fedora: libstdc++-devel.i686)")
+    try:
+        if "avx2" not in Path("/proc/cpuinfo").read_text(): problems.append("a processor with AVX2")
+    except OSError: pass
+    if sys.platform != "linux": problems.append("Linux (other systems are not supported yet)")
+    print("\n".join(["Missing:"] + [f"  - {p}" for p in problems]) if problems else "Everything needed is here.")
+    return 1 if problems else 0
+
+
+def check_disc(iso):
+    kind = disc_kind(); h = hashlib.sha256(); size = iso.stat().st_size
+    with iso.open("rb") as f:
+        while block := f.read(1 << 22): h.update(block)
+    if h.hexdigest() != kind["iso_sha256"]:
+        sys.exit(f"{iso.name}: not the supported disc image ({kind['name']}, SHA-256 {kind['iso_sha256'][:16]}...; this one is {h.hexdigest()[:16]}..., {size} bytes).\n"
+                 "Only a plain 2048-byte .iso of the PAL disc works. Make it from your own disc.")
+
+
+def setup(iso):
+    iso = Path(iso).expanduser().resolve(strict=True)
+    if doctor(): sys.exit(1)
+    check_disc(iso)
+    if not (paths.DISC / "disc_manifest.tsv").is_file():
+        tmp = paths.DISC.with_name("disc.new"); shutil.rmtree(tmp, ignore_errors=True); tmp.parent.mkdir(parents=True, exist_ok=True)
+        run(*PY, "-c", "from ps2_disc_toolkit.cli import main; import sys; sys.exit(main(sys.argv[1:]))", "extract", iso, tmp, env={**os.environ, "PYTHONPATH": str(ROOT / "engine" / "tools")})
+        os.replace(tmp, paths.DISC)
+    if not (ROOT / "engine/third_party/wgpu-native/lib/libwgpu_native.a").is_file(): run("sh", ROOT / "engine/scripts/fetch_wgpu.sh")
+    if not paths.APTCONVERT.is_file(): run("bash", ROOT / "tools/apt/build_aptconvert.sh", paths.BUILD / "apt")
+    build()
+    print("Ready. Play with:  ./restreet play")
+
+
+def elf():
+    found = list(paths.DISC.rglob(disc_kind()["elf"]))
+    if not found: sys.exit("Run ./restreet setup GAME.iso first.")
+    if hashlib.sha256(found[0].read_bytes()).hexdigest() != disc_kind()["elf_sha256"]: sys.exit(f"{found[0]} is not the game's program")
+    return found[0]
+
+
+def build():
+    """The game's program becomes C++ (build/generated, never shared), which is compiled together with the engine."""
+    game, jobs = elf(), os.environ.get("JOBS", str(os.cpu_count() or 4))
+    tools = paths.BUILD / "tools"
+    run("cmake", "-S", ROOT / "engine", "-B", tools, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", stdout=subprocess.DEVNULL)
+    run("cmake", "--build", tools, "--target", "eerecomp", "-j", jobs)
+    h = hashlib.sha256((tools / "eerecomp").read_bytes() + game.read_bytes())
+    for name in ("entries.txt", "code-edits.json", "hooks.inc"): h.update((ROOT / "game" / name).read_bytes())
+    stamp = paths.GENERATED / "stamp"
+    if not stamp.is_file() or stamp.read_text() != h.hexdigest():
+        fresh = paths.BUILD / "generated.new"; shutil.rmtree(fresh, ignore_errors=True)
+        run(tools / "eerecomp", game, "--entries", ROOT / "game/entries.txt", "--out", fresh, env={**os.environ, "PS2_TRANSLATED_FBRST_RETURN": "1"}, stdout=subprocess.DEVNULL)
+        run(*PY, ROOT / "tools/game_edits.py", fresh)
+        paths.GENERATED.mkdir(parents=True, exist_ok=True)
+        new = {p.name for p in fresh.iterdir()}
+        for old in paths.GENERATED.iterdir():
+            if old.name not in new: old.unlink()
+        for p in fresh.iterdir():  # unchanged files keep their time, so only what changed is compiled again
+            at = paths.GENERATED / p.name
+            if not at.is_file() or at.read_bytes() != p.read_bytes(): shutil.copyfile(p, at)
+        stamp.write_text(h.hexdigest())
+    out = paths.EXE.parent
+    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", f"-DPS2_GENERATED={paths.GENERATED}",
+        f"-DCMAKE_CXX_FLAGS={CPU}", stdout=subprocess.DEVNULL)
+    run("cmake", "--build", out, "--target", "ps2run", "-j", jobs)
+
+
+def play(args):
+    if not paths.EXE.is_file(): sys.exit("Run ./restreet setup GAME.iso first.")
+    return subprocess.run([*PY, str(ROOT / "tools/restreet_play.py"), "--exe", str(paths.EXE), "--elf", str(elf()), "--disc", str(paths.DISC),
+                           "--cwd", str(paths.EXE.parent), "--data-dir", str(paths.HOME), *args]).returncode
+
+
+def mod_add(source):
+    mods = paths.HOME / "mods"; mods.mkdir(parents=True, exist_ok=True)
+    source = json.loads((ROOT / "game/mods.json").read_text()).get(source, source)
+    local = Path(source).expanduser()
+    name = local.resolve().name if local.exists() else source.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+    at = mods / name
+    if at.exists(): sys.exit(f"{at} exists already")
+    if local.exists(): shutil.copytree(local, at, ignore=shutil.ignore_patterns(".git"))
+    else: run("git", "clone", "--depth", "1", source, at)
+    if (at / "setup.py").is_file(): print(f"This mod makes some of its files on your computer. Read {at / 'setup.py'}, then run:\n  python3 {at / 'setup.py'} --restreet {ROOT} --help")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__); return 0
+    cmd, args = argv[0], argv[1:]
+    script = lambda name, *extra: subprocess.run([*PY, str(ROOT / "tools" / name), *map(str, extra), *args]).returncode
+    if cmd == "doctor": return doctor()
+    if cmd == "setup" and len(args) == 1: return setup(args[0])
+    if cmd == "build": return build()
+    if cmd == "play": return play(args)
+    if cmd == "mods": return script("restreet_mods.py", paths.HOME / "mods", "--check", "--base-layer", paths.HOME / "layers/play")
+    if cmd == "mod-add" and len(args) == 1: return mod_add(args[0])
+    if cmd == "sdk": return script("sdk.py")
+    if cmd == "remaster": return script("restreet_remaster.py", "--disc", paths.DISC / "layer0", "--data-dir", paths.HOME)
+    if cmd == "test": return subprocess.run([*PY, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), *args], cwd=ROOT).returncode
+    print(__doc__); return 2
+
+
+if __name__ == "__main__":
+    try: sys.exit(main(sys.argv[1:]))
+    except subprocess.CalledProcessError as e: sys.exit(f"failed: {e}")

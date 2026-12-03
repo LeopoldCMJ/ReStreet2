@@ -1,0 +1,51 @@
+# ReStreet 2
+
+Play FIFA Street 2 (PlayStation 2, 2006) natively on Linux, from your own disc: up to four players, 60 Hz, higher resolution, picture effects, and mods
+that add teams, players, stadiums and art.
+
+**You need your own copy of the game.** This repository holds no game code, art, sound or data. The setup reads your disc image, turns the game's program into
+C++ on your computer, and compiles it with the engine in this repository. See [LEGAL.md](LEGAL.md).
+
+## Start
+
+1. Make an `.iso` of your own PAL disc (SLES-53797, the six-language one). No other release works yet.
+2. Install what the build needs: clang, cmake, ninja, git, curl, unzip, SDL2 (development files), 32-bit C++ for g++, Python 3.11+ with numpy and Pillow.
+   - Arch: `clang cmake ninja git curl unzip sdl2-compat gcc lib32-gcc-libs lib32-glibc python-numpy python-pillow`
+   - Debian / Ubuntu: `clang cmake ninja-build git curl unzip libsdl2-dev g++-multilib python3-numpy python3-pil`
+3. Run:
+
+```sh
+./restreet doctor               # says what is missing
+./restreet setup YOUR_GAME.iso  # once; about 10 minutes, 5 GB
+./restreet play
+```
+
+A graphics chip with Vulkan and a processor with AVX2 are required. It is tuned for laptops with integrated graphics; it has been tried on one machine
+(Intel Core Ultra 7 155H, Arc), so reports from others are welcome.
+
+## In the game
+
+- Controllers: Pick Sides and Options show a **Controllers** prompt. Every controller is named and every player takes one; four can play.
+- Graphics: **Options > Graphics** has resolution, picture, full screen and effects. Select + Start (or F1) pauses with the same pages and quick saves.
+- Keyboard: the keys are in `~/.local/share/restreet/keys.ini`, changeable in the pause menu.
+
+## Mods
+
+```sh
+./restreet mod-add minecraft                              # a known mod, a Git address, or a folder
+./restreet mods                                           # check
+./restreet sdk new model my-team                          # make one: docs/sdk.md
+```
+
+## Where things are
+
+| | |
+|---|---|
+| `restreet` | the command: setup, build, play, mods, sdk |
+| `engine/` | the PS2 runtime, recompiler and window (modified MIT code, [ORIGIN.md](engine/ORIGIN.md)) |
+| `game/` | what is particular to this game: code changes, hooks |
+| `tools/` | disc, menu, mod and SDK tools |
+| `docs/` | [SDK](docs/sdk.md), [mods](docs/installing-mods.md), [how it works](docs/how-it-works.md) |
+| `AGENTS.md` | rules for coding agents (and people in a hurry) |
+
+Known gaps: online play, other discs and systems, career mode beyond short tests, long sessions on hot laptops. See the issues.

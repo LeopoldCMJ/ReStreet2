@@ -1,0 +1,21 @@
+/build/
+__pycache__/
+*.pyc
+/engine/third_party/
+# never commit anything of the game
+*.iso
+*.bin
+*.cue
+*.chd
+*.elf
+SLES_*
+*.viv
+*.VIV
+*.big
+*.BIG
+*.ssh
+*.ord
+*.orl
+*.ps2
+*.state
+/generated/
