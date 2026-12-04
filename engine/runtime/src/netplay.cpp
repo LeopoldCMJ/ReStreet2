@@ -47,7 +47,7 @@ bool Pad::operator==(const Pad &o) const {
 
 namespace {
 
-constexpr std::uint32_t kMagic = 0x4E325352;  // "RS2N"
+constexpr std::uint32_t kMagic = 0x4F325352;  // "RS2O" (protocol 3: delay changes in the host's packets; "RS2N" before)
 constexpr int kMaxFrames = 30;                // per packet: 30 frames of 4 ports = 1080 bytes, under any path's MTU
 constexpr int kSendEveryMs = 4;    // at most this often
 constexpr int kKeepAliveMs = 16;  // at least this often
@@ -155,6 +155,8 @@ bool Config::from_env(Config &c, std::string &why) {
     c.peers = env_int("PS2_NET_PEERS", 2);
     c.port = env_int("PS2_NET_PORT", 47652);
     c.delay = env_int("PS2_NET_DELAY", 3);
+    c.adaptive = env_int("PS2_NET_ADAPTIVE", 1) != 0;
+    c.max_delay = std::clamp(env_int("PS2_NET_MAX_DELAY", c.max_delay), 1, 30);
     c.token = static_cast<std::uint32_t>(std::strtoul(std::getenv("PS2_NET_TOKEN") ? std::getenv("PS2_NET_TOKEN") : "0", nullptr, 10));
     if (const char *a = std::getenv("PS2_NET_ADDRESS")) c.address = a;
     c.timeout_ms = env_int("PS2_NET_TIMEOUT_MS", c.timeout_ms);
@@ -190,6 +192,7 @@ Wait Session::exchange(std::uint64_t, const std::vector<Pad> &, Frame &, bool (*
 void Session::digest(std::uint64_t, std::uint64_t) {}
 std::string Session::waiting_for() const { return {}; }
 int Session::rtt_ms() const { return -1; }
+int Session::delay() const { return 0; }
 bool Session::ended(std::string &) const { return false; }
 std::vector<int> Session::local_ports() const { return {}; }
 Stats Session::stats() const { return {}; }
@@ -213,6 +216,44 @@ struct Session::Impl {
     std::uint64_t wait_frame = 0;
     std::uint32_t wait_since = 0;  // 0: not waiting
     int bye_left = 0;
+
+    // The delay: cfg.delay, then the changes the host made (inputs given at frame `from` and later travel `delay` frames). base_delay is
+    // the delay before the oldest change kept.
+    struct Change { std::uint64_t from; int delay; };
+    std::vector<Change> schedule;
+    int base_delay = 0;
+    std::uint64_t last_target = 0;  // the last frame this computer gave its players' input for
+    int delay_for(std::uint64_t t) const {
+        int d = base_delay;
+        for (const Change &c : schedule)
+            if (c.from <= t) d = c.delay;
+        return d;
+    }
+    // a frame a longer delay leaves without input: it repeats each player's previous input
+    bool gap(std::uint64_t f) const {
+        int previous = base_delay;
+        for (const Change &c : schedule) {
+            if (c.delay > previous && f >= c.from + static_cast<std::uint64_t>(previous) && f < c.from + static_cast<std::uint64_t>(c.delay)) return true;
+            previous = c.delay;
+        }
+        return false;
+    }
+    void add_change(std::uint64_t from, int delay) {
+        for (const Change &c : schedule)
+            if (c.from == from) return;
+        schedule.push_back({from, delay});
+        std::sort(schedule.begin(), schedule.end(), [](const Change &a, const Change &b) { return a.from < b.from; });
+        while (schedule.size() > 8) {
+            base_delay = schedule.front().delay;
+            schedule.erase(schedule.begin());
+        }
+        ++st.delay_changes;
+    }
+    // host: the round trip it decides on (smoothed, and its spread), and the last change
+    double rtt_avg = -1, rtt_dev = 0;
+    std::uint32_t rtt_sampled = 0, low_since = 0;
+    std::uint64_t last_change_frame = 0;
+    std::vector<Pad> last_in[kMaxPeers];
 
     struct Peer {
         sockaddr_storage addr{};
@@ -289,12 +330,15 @@ struct Session::Impl {
             const std::uint64_t f = frames.empty() ? first_frame : frames.rbegin()->first + 1;
             Frame out = neutral_frame();
             if (f >= first_frame + static_cast<std::uint64_t>(cfg.delay)) {
+                const bool filled = gap(f);  // nobody gave input for it: each player's previous input again
+                if (!filled)
+                    for (int p = 0; p < cfg.peers; ++p) {
+                        auto it = peers[p].inputs.find(f);
+                        if (it == peers[p].inputs.end()) return;
+                    }
                 for (int p = 0; p < cfg.peers; ++p) {
-                    auto it = peers[p].inputs.find(f);
-                    if (it == peers[p].inputs.end()) return;
-                }
-                for (int p = 0; p < cfg.peers; ++p) {
-                    const std::vector<Pad> &in = peers[p].inputs[f];
+                    if (!filled) last_in[p] = peers[p].inputs[f];
+                    const std::vector<Pad> &in = last_in[p];
                     std::size_t i = 0;
                     for (int port = 0; port < kPorts; ++port)
                         if (cfg.owner[port] == p && i < in.size()) {
@@ -303,11 +347,38 @@ struct Session::Impl {
                         }
                 }
                 for (int p = 0; p < cfg.peers; ++p) peers[p].inputs.erase(f);
+                // Nobody has frame f yet, so nobody gave input at frame f or later: a change from f on is the same for every computer.
+                adapt(f);
             }
             frames[f] = out;
             fresh = true;
             cv.notify_all();
         }
+    }
+
+    // host, under m: the delay the round trip needs (input goes to the host and the frame comes back: a whole round trip, plus twice its
+    // spread and a little for the frame being made)
+    int needed_delay() const {
+        if (rtt_avg < 0) return -1;
+        const double ms = rtt_avg + 2 * rtt_dev + 8;
+        return std::clamp(static_cast<int>(std::ceil(ms / (1000.0 / 60))), cfg.min_delay, cfg.max_delay);
+    }
+    void adapt(std::uint64_t f) {
+        if (!cfg.adaptive || !cfg.host) return;
+        if (last_change_frame && f < last_change_frame + static_cast<std::uint64_t>(std::min(180, cfg.adapt_down_ms * 60 / 1000))) return;  // at most every 3 seconds
+        const int now = delay_for(f), need = needed_delay();
+        if (need < 0) return;
+        const std::uint32_t t = now_ms();
+        int next = now;
+        if (need > now) next = need;  // up at once: a wait every frame is worse than a few frames more
+        else if (need < now - 1) {   // down one frame at a time, after ten seconds with room to spare
+            if (!low_since) low_since = t;
+            if (t - low_since >= static_cast<std::uint32_t>(cfg.adapt_down_ms)) next = now - 1, low_since = t;
+        } else low_since = 0;
+        if (next == now) return;
+        add_change(f, next);
+        last_change_frame = f;
+        std::fprintf(stderr, "[net] delay %d -> %d frames from frame %llu (round trip %.0f +- %.0f ms)\n", now, next, static_cast<unsigned long long>(f), rtt_avg, rtt_dev);
     }
 
     void send_raw(int peer, const std::vector<std::uint8_t> &data) {
@@ -390,6 +461,9 @@ struct Session::Impl {
                 }
                 w.u32(first); w.u8(static_cast<std::uint8_t>(list.size()));
                 w.u32(static_cast<std::uint32_t>(desync_frame));
+                const std::size_t nchanges = std::min<std::size_t>(schedule.size(), 2);  // the newest two delay changes
+                w.u8(static_cast<std::uint8_t>(nchanges));
+                for (std::size_t k = schedule.size() - nchanges; k < schedule.size(); ++k) { w.u32(static_cast<std::uint32_t>(schedule[k].from)); w.u8(static_cast<std::uint8_t>(schedule[k].delay)); }
                 Frame previous{};
                 for (const Frame *f : list)
                     for (int port = 0; port < kPorts; ++port) w.pad_after((*f)[port], previous[port]);
@@ -472,7 +546,15 @@ struct Session::Impl {
             const std::uint64_t first = r.u32();
             const int count = r.u8();
             const std::uint64_t desync = r.u32();
+            const int nchanges = r.u8();
+            std::vector<Change> changes;
+            for (int k = 0; k < nchanges; ++k) {
+                const std::uint64_t from = r.u32();
+                const int delay = r.u8();
+                changes.push_back({from, delay});
+            }
             if (!r.ok) return;
+            for (const Change &c : changes) add_change(c.from, c.delay);
             sent.erase(sent.begin(), sent.upper_bound(input_ack));
             Frame previous{};
             for (int i = 0; i < count; ++i) {
@@ -541,6 +623,15 @@ struct Session::Impl {
                     const std::uint32_t since = peers[p].heard ? peers[p].heard : started_at;
                     if (t - since > limit) end(p == 0 ? "no answer from the host" : "no answer from player computer " + std::to_string(p + 1));
                 }
+            if (cfg.host && t - rtt_sampled >= 100) {  // the round trip the delay follows: smoothed over about a second
+                rtt_sampled = t;
+                const int r = rtt_locked();
+                if (r >= 0) {
+                    if (rtt_avg < 0) rtt_avg = r;
+                    rtt_dev += (std::abs(r - rtt_avg) - rtt_dev) * 0.1;
+                    rtt_avg += (r - rtt_avg) * 0.1;
+                }
+            }
             if (t - last_log > 10000) {
                 last_log = t;
                 std::fprintf(stderr, "[net] frame %llu, round trip %d ms\n", static_cast<unsigned long long>(frames.empty() ? 0 : frames.rbegin()->first), rtt_locked());
@@ -565,6 +656,7 @@ bool Session::start(const Config &config, std::string &why) {
 #endif
     auto *s = new Impl;
     s->cfg = config;
+    s->base_delay = config.delay;
     for (int port = 0; port < kPorts; ++port)
         if (config.owner[static_cast<std::size_t>(port)] == config.peer) s->mine.push_back(port);
     addrinfo hints{}, *found = nullptr;
@@ -640,7 +732,9 @@ Session::~Session() { stop(); }
 Wait Session::exchange(std::uint64_t frame, const std::vector<Pad> &local, Frame &out, bool (*cancel)(), std::string &why) {
     Impl &s = *impl_;
     std::unique_lock<std::mutex> hold(s.m);
-    if (s.is_ended) { why = s.end_why; return Wait::ended; }
+    // An ended session still plays the frames it has (a host that leaves sends the last ones with its goodbye): the loop below says
+    // "ended" only for a frame that is not here.
+    if (s.is_ended && !s.frames.count(frame)) { why = s.end_why; return Wait::ended; }
     if (!s.started) {
         s.started = true;
         s.first_frame = frame;
@@ -655,20 +749,27 @@ Wait Session::exchange(std::uint64_t frame, const std::vector<Pad> &local, Frame
         if (i < local.size()) mine[i] = local[i];
         mine[i].connected = true;
     }
-    const std::uint64_t target = frame + static_cast<std::uint64_t>(s.cfg.delay);
-    if (s.cfg.host) {
-        s.peers[0].inputs[target] = mine;
-        s.merge();
-    } else {
-        s.sent[target] = mine;
-        s.fresh = true;
-    }
+    if (s.cfg.host) s.merge();  // the first frames need no input
     s.wait_frame = frame;
     ++s.st.frames;
     for (;;) {
         auto it = s.frames.find(frame);
         if (it != s.frames.end()) {
             out = it->second;
+            // The players' input of this frame goes `delay` frames ahead, with the delay of this frame: having the frame, this computer
+            // has every delay change up to it, like every other computer. A target at or before the last one (the delay went down) is
+            // dropped: that frame already has an input.
+            const std::uint64_t target = frame + static_cast<std::uint64_t>(s.delay_for(frame));
+            if (target > s.last_target) {
+                s.last_target = target;
+                if (s.cfg.host) {
+                    s.peers[0].inputs[target] = mine;
+                    s.merge();
+                } else {
+                    s.sent[target] = mine;
+                    s.fresh = true;
+                }
+            }
             if (s.wait_since) {
                 const double waited = now_ms() - s.wait_since;
                 ++s.st.waits;
@@ -723,6 +824,12 @@ std::string Session::waiting_for() const {
     return who.empty() ? std::string() : "Waiting for player computer " + who + "...";
 }
 
+int Session::delay() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> hold(impl_->m);
+    return impl_->delay_for(impl_->wait_frame);
+}
+
 int Session::rtt_ms() const {
     if (!impl_) return -1;
     std::lock_guard<std::mutex> hold(impl_->m);
@@ -741,7 +848,9 @@ std::vector<int> Session::local_ports() const { return impl_ ? impl_->mine : std
 Stats Session::stats() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> hold(impl_->m);
-    return impl_->st;
+    Stats st = impl_->st;
+    st.delay = impl_->delay_for(impl_->wait_frame);
+    return st;
 }
 
 #endif

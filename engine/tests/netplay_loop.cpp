@@ -152,6 +152,39 @@ static void profiles(const std::string &only = "") {
     }
 }
 
+// The delay follows the round trip (Config::adaptive): from a start that is too short (up) or too long (down). Every computer gets the same
+// frames, and the input of each port goes forward in time: a frame repeats the one before (a longer delay left it without input) or skips
+// some (a shorter delay dropped them), never back. Prints where the delay ended and how long the game waited.
+static void adaptive_match(const char *profile, int start_delay, int frames, int port, int want_low, int want_high) {
+    const std::vector<int> owner = {0, 1, -1, -1};
+    Config h = config(0, 2, port, owner, start_delay), c = config(1, 2, port, owner, start_delay);
+    CHECK(h.apply_test_profile(profile) && c.apply_test_profile(profile));
+    h.adaptive = c.adaptive = true;
+    h.adapt_down_ms = c.adapt_down_ms = 1000;
+    Result host, client;
+    std::thread a(play, h, frames, 1, std::ref(host), 0, true);
+    std::thread b(play, c, frames, 1, std::ref(client), 0, true);
+    a.join(); b.join();
+    CHECK(!host.ended && !client.ended);
+    CHECK(host.frames.size() == static_cast<std::size_t>(frames) && client.frames.size() == static_cast<std::size_t>(frames));
+    CHECK(host.frames == client.frames);
+    for (int p = 0; p < 2; ++p) {
+        int backwards = 0;
+        for (std::size_t i = 1; i < host.frames.size(); ++i) {
+            const Pad &x = host.frames[i - 1][static_cast<std::size_t>(p)], &y = host.frames[i][static_cast<std::size_t>(p)];
+            if (!x.connected || !y.connected || x.buttons == 0 && x.axes[2] == 0x80) continue;
+            const int step = (y.axes[2] - x.axes[2]) & 0xFF;  // pressed(): axes[2] is the frame it was pressed at (mod 256)
+            if (step >= 128) ++backwards;
+        }
+        CHECK(backwards == 0);
+    }
+    const Stats hs = host.stats, cs = client.stats;
+    std::printf("adaptive %-8s start %2d -> %2d frames (%d changes), waited host %.1f%% client %.1f%%, longest %.0f ms\n", profile, start_delay, hs.delay,
+                hs.delay_changes, hs.wait_ms_total / (frames * 16.67) * 100, cs.wait_ms_total / (frames * 16.67) * 100, std::max(hs.wait_ms_max, cs.wait_ms_max));
+    CHECK(hs.delay >= want_low && hs.delay <= want_high);
+    CHECK(cs.delay == hs.delay);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]) == "--profiles") {
         profiles(argc > 2 ? argv[2] : "");
@@ -181,6 +214,8 @@ int main(int argc, char **argv) {
         CHECK(host.ended && host.why.find("left") != std::string::npos);
         std::printf("leave: host \"%s\" after %zu frames\n", host.why.c_str(), host.frames.size());
     }
+    adaptive_match("far", 2, 900, 47730, 9, 15);  // 150-170 ms: up from 2
+    adaptive_match("lan", 10, 900, 47731, 1, 7);   // a few ms: down from 10, a frame a second here
     if (!(argc > 1 && std::string(argv[1]) == "--quick")) profiles();
     if (g_failures) { std::printf("FAILED: %d\n", g_failures.load()); return 1; }
     std::printf("all netplay tests passed\n");

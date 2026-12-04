@@ -99,6 +99,15 @@ void exchange(PadSample (&pads)[quick::kPlayers], unsigned &apply) {
         return;
     }
     if (w != net::Wait::ready) return;  // the window was closed
+    {  // the delay follows the network (net::Config::adaptive): say so when it changes
+        static int shown_delay = 0;
+        const int d = s->delay();
+        if (shown_delay && d != shown_delay) {
+            const int rtt = s->rtt_ms();
+            quick::notice(0, "Network " + std::string(d > shown_delay ? "slower" : "faster") + ": input delay " + std::to_string(d) + " frames" + (rtt >= 0 ? " (" + std::to_string(rtt) + " ms)" : ""));
+        }
+        shown_delay = d;
+    }
     apply = 0;
     for (int p = 0; p < quick::kPlayers; ++p) {
         pads[p] = from_net(frame[static_cast<std::size_t>(p)]);

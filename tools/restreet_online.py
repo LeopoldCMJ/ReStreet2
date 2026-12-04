@@ -21,7 +21,7 @@ import time
 import zlib
 from pathlib import Path
 
-PROTOCOL = 2  # 2: pads coded against the previous one (engine/runtime/src/netplay.cpp)
+PROTOCOL = 3  # 2: pads coded against the previous one; 3: the host changes the delay while playing (engine/runtime/src/netplay.cpp)
 DEFAULT_PORT = 47652
 FRAME_MS = 1000 / 60
 

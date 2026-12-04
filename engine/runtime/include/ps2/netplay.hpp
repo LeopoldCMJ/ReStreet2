@@ -6,7 +6,10 @@
 // pad states of a frame yet waits (lockstep).
 //
 // One computer hosts. The others send it their players' pad states; it puts the states of all players of a frame together and sends
-// that frame to everyone. Every 60 frames each computer also sends a digest of the game's memory, and the host compares them: a
+// that frame to everyone. The host also changes the delay while playing when the round trip changes (Config::adaptive): the change goes
+// out with the frames, as "inputs given from frame G on travel D frames", and every computer gives its input for frame t only once it has
+// frame t, so all of them switch at the same frame. Frames a longer delay leaves without input repeat each player's previous one; inputs
+// a shorter delay would put on frames that already have one are dropped. Every 60 frames each computer also sends a digest of the game's memory, and the host compares them: a
 // difference stops the game on every computer instead of playing two different matches.
 //
 // This header is free of the rest of the runtime so that tests/netplay_loop.cpp can run a host and clients in one process.
@@ -39,7 +42,10 @@ struct Config {
     int peers = 2;
     std::string address;             // client: the host's address (name or IP)
     int port = 47652;                // host: UDP port to listen on; client: the host's port
-    int delay = 3;                   // frames
+    int delay = 3;                   // frames (at the start; see adaptive)
+    bool adaptive = false;           // the host changes the delay to the round trip while playing (PS2_NET_ADAPTIVE, on unless 0)
+    int min_delay = 1, max_delay = 15;
+    int adapt_down_ms = 10000;       // the delay goes down a frame after this long with room to spare
     std::uint32_t token = 0;         // the session's number: packets of another session are ignored
     std::vector<int> owner;          // per port: the peer that plays it, -1 = nobody
     int timeout_ms = 15000;          // without a packet from a peer for this long, the session ends
@@ -63,6 +69,7 @@ struct Stats {
     std::uint64_t packets_sent = 0, bytes_sent = 0;  // bytes with the UDP and IP headers (28)
     std::uint64_t frames = 0, waits = 0;             // frames asked for; of them, those that had to wait
     double wait_ms_total = 0, wait_ms_max = 0;
+    int delay = 0, delay_changes = 0;                // the delay now, and how often it changed
 };
 
 class Session {
@@ -82,6 +89,7 @@ public:
     // What a player is waiting for, empty when nothing; "" also before the first wait of more than ~0.3 s.
     std::string waiting_for() const;
     int rtt_ms() const;  // newest round trip to the host (client) or the slowest client (host); -1 unknown
+    int delay() const;   // the delay of the frame being played
     bool ended(std::string &why) const;
     Stats stats() const;
     std::vector<int> local_ports() const;  // the ports this computer's players play, in order

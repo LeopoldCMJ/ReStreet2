@@ -51,6 +51,15 @@ virtual network, or let a player without it host. Codes hold IPv4 addresses only
 network, one frame more for every 17 ms of the slowest round trip measured, twelve at most. `--delay N` on the host chooses it. When a computer's presses
 are late the game waits for them and says who it waits for; after 15 seconds without an answer the session ends.
 
+**The delay follows the network.** While playing, the host keeps measuring the round trip and changes the delay when it changes: up at
+once when presses would arrive late, down one frame at a time after ten seconds with room to spare, at most every three seconds, between
+one and fifteen frames (`PS2_NET_ADAPTIVE=0` keeps the delay fixed, `PS2_NET_MAX_DELAY=N` caps it). The game shows "Network slower: input
+delay N frames". The change travels with the frames ("presses given from frame G on travel D frames") and a computer gives its presses
+for a frame only once it has that frame, so all computers switch at the same frame and the match stays the same everywhere. When the delay
+grows, the frames in between repeat each player's last presses; when it shrinks, the presses of a frame or two are dropped. Tests:
+`ps2netplaytest` (a 150 ms network starting at delay 2 goes to 11 at the first frames; a LAN starting at 10 comes down to 2; both
+computers get the same frames and every port's presses only go forward). Online protocol 3: an older build cannot join.
+
 **Same game.** Every computer needs the same disc (the PAL SLES-53797) and the same game mods; the host refuses one that differs and says
 so. Builds of the engine may differ. Every second the computers compare a digest of the game's memory; if they no longer play the same
 match, the game stops on every computer and says from which frame.
