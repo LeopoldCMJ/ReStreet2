@@ -377,7 +377,10 @@ struct Session::Impl {
                 Writer w;
                 header(w, kFrames, flags, c);
                 w.u32(static_cast<std::uint32_t>(c.input_ack));
-                const std::uint64_t due = first_due(std::ranges::subrange(frames.upper_bound(c.frames_ack), frames.end()), c.frames_sent_at, c.rtt, t);
+                const auto unconfirmed = frames.upper_bound(c.frames_ack);
+                // a goodbye carries every frame the client still lacks: there is no later packet to cover a lost one
+                const std::uint64_t due = (flags & kBye) && unconfirmed != frames.end() ? unconfirmed->first
+                                          : first_due(std::ranges::subrange(unconfirmed, frames.end()), c.frames_sent_at, c.rtt, t);
                 auto it = due ? frames.find(due) : frames.end();
                 const std::uint32_t first = it == frames.end() ? 0 : static_cast<std::uint32_t>(it->first);
                 std::vector<const Frame *> list;
@@ -398,7 +401,7 @@ struct Session::Impl {
             Writer w;
             header(w, kInput, flags, h);
             w.u32(static_cast<std::uint32_t>(frames_have));
-            const std::uint64_t due = first_due(sent, sent_at, h.rtt, t);
+            const std::uint64_t due = (flags & kBye) && !sent.empty() ? sent.begin()->first : first_due(sent, sent_at, h.rtt, t);
             auto it = due ? sent.find(due) : sent.end();
             const std::uint32_t first = it == sent.end() ? 0 : static_cast<std::uint32_t>(it->first);
             std::vector<const std::vector<Pad> *> list;
