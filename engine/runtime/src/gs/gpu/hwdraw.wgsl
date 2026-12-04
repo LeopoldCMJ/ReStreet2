@@ -26,8 +26,14 @@ struct VOut {
 
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
 @group(0) @binding(1) var<storage, read> decoded: array<u32>;
-@group(0) @binding(2) var<uniform> view: vec4<f32>;  // target width and height in pixels
-@group(0) @binding(3) var<storage, read> vram: array<u32>;  // graphics memory (the render passes never write it; scale 1 only)
+@group(0) @binding(2) var<uniform> view: vec4<f32>;  // target width and height in the chip's pixels; w: the internal scale (0 or 1: none)
+@group(0) @binding(3) var<storage, read> vram: array<u32>;  // graphics memory (the render passes never write it): scale x scale samples per word
+
+// The internal scale (gpu.cpp PS2_SCALE): every word of graphics memory is held as scale x scale samples, the render targets are scale times
+// the chip's size, and a target pixel (sample) sx, sy is the chip's point sx / scale, sy / scale (as the painter samples it, gs.wgsl).
+fn hscale() -> u32 {
+    return max(u32(view.w + 0.5), 1u);
+}
 @group(0) @binding(4) var<storage, read> tables: array<u32>;  // the swizzle tables of gs.wgsl
 @group(0) @binding(5) var<storage, read> clut: array<u32>;  // the palettes, 512 entries per slot
 @group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
@@ -55,7 +61,8 @@ const CLUT_ENTRIES: u32 = 512u;
 @vertex
 fn vs(v: VIn) -> VOut {
     var o: VOut;
-    o.pos = vec4<f32>((v.pos.x + 0.5) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + 0.5) / view.y * 2.0, v.z, 1.0);
+    let half = 0.5 / f32(hscale());  // the card samples at pixel centres, the chip (and the painter) at the pixel's corner
+    o.pos = vec4<f32>((v.pos.x + half) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + half) / view.y * 2.0, v.z, 1.0);
     o.col = v.col;
     o.st = v.st;
     o.fog = v.fog;
@@ -154,14 +161,27 @@ fn raw_axes(t: Tex, ax: Axis, ay: Axis) -> u32 {
     let nbit = (f.bits >> 10u) & 1u;
     let a = ax.page + ay.page + (n >> nbit);
     let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
-    return (vram[(a & 0x3FFFFFu) >> 2u] >> shift) & f.mask;
+    let sc = hscale();
+    return (vram[((a & 0x3FFFFFu) >> 2u) * sc * sc] >> shift) & f.mask;  // the first sample of the word (an uploaded texture has the same value in all)
+}
+
+// raw_axes on one sample k of the word (the depth load reads each sample of the depth buffer)
+fn raw_axes_k(t: Tex, ax: Axis, ay: Axis, k: u32) -> u32 {
+    let f = t.tf;
+    let n = tables[f.table + ay.lo + ax.lo];
+    let nbit = (f.bits >> 10u) & 1u;
+    let a = ax.page + ay.page + (n >> nbit);
+    let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
+    let sc = hscale();
+    return (vram[((a & 0x3FFFFFu) >> 2u) * sc * sc + k] >> shift) & f.mask;
 }
 
 // A texel of a picture the card holds (hw.cpp: same base address, same width, a format whose texel can be rebuilt from the four channels). The channels are
 // the raw texel as graphics memory would hold it: 32-bit colour as it is; 16-bit colour cut to 5/5/5/1 bits (what the chip stores, so a picture that was
 // blended in 8 bits reads as the chip would read it); then the usual convert() of the texture's own format (24-bit: texture alpha, 16-bit: expand16).
 fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
-    let p = min(vec2<i32>(x, y), vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1, 1));  // only reached past the edge with PS2_GPU_HW_OVERSHOOT=1
+    let sc = i32(hscale());  // the picture is at the internal scale: its first sample of the texel
+    let p = min(vec2<i32>(x, y) * sc, vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1, 1));  // only reached past the edge with PS2_GPU_HW_OVERSHOOT=1
     let c = vec4<u32>(clamp(textureLoad(src_tex, p, 0) * 255.0 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
     if (t.tpsm == 0x02u || t.tpsm == 0x0Au) {
         return ((c.x >> 3u) & 31u) | (((c.y >> 3u) & 31u) << 5u) | (((c.z >> 3u) & 31u) << 10u) | ((c.w >> 7u) << 15u);
@@ -181,7 +201,7 @@ fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
 
 // edge_mem (setup word 41 bit 1): a texel past the picture's edge is read from graphics memory (the card path made sure memory is current there), not clamped to the edge
 fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
-    let d = textureDimensions(src_tex);
+    let d = textureDimensions(src_tex) / hscale();
     if (edge_mem && (x >= d.x || y >= d.y)) {
         return texel_axes(t, axis_x(t, x), axis_y(t, y));
     }
@@ -532,6 +552,9 @@ fn fs_load_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
     let b = u32(view.z + 0.5) * STRIDE;
     var t: Tex;
     t.tf = Fmt(setups[b + 35u], setups[b + 36u], setups[b + 37u], setups[b + 38u], setups[b + 39u]);
-    let raw = raw_axes(t, axis_x(t, u32(pos.x)), axis_y(t, u32(pos.y)));
+    let sc = hscale();
+    let px = u32(pos.x);
+    let py = u32(pos.y);
+    let raw = raw_axes_k(t, axis_x(t, px / sc), axis_y(t, py / sc), (py % sc) * sc + px % sc);
     return f32(raw & 0xFFFFFFu) / 16777216.0;
 }

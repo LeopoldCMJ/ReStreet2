@@ -9,7 +9,8 @@
 // How to turn it on. Set the environment variable PS2_GPU_HW=1 before starting ps2run (nothing else; with it unset no code of this path runs, no shader of it is
 // compiled and the device does not ask for its extra feature). The start-up log then shows a "[hw-live]" line, and the program ends with a summary of what the card
 // drew and what stayed on the painter ("painter keeps: ..."). On Windows the path picks Vulkan (the card path was faster there than on Direct3D 12 in the one test made);
-// PS2_GPU_BACKEND still wins. It needs the internal scale 1 (no PS2_SCALE); at another scale the painter draws everything. The browser build compiles this file as empty stubs.
+// PS2_GPU_BACKEND still wins. The live path works at any internal scale (PS2_SCALE: targets at the scale, memory written per sample; a texture that is a
+// picture the game drew is read at its first sample, so drawn-on textures are not upscaled); the replay benchmark (PS2_GPU_BENCH) needs scale 1. The browser build compiles this file as empty stubs.
 //
 // What works. Plain shapes: textured (palettes included) or not, alpha test, depth test and write, the common blend forms, textures that are pictures the game drew itself
 // (sampled directly from the card's picture). Not on the card, drawn by the painter: lines and points, a blend factor taken from the destination alpha, colour
@@ -2948,8 +2949,9 @@ Rect clipped(const Gen &g, const Rect &r) {
 void sync_op(LOp::Kind kind, Tgt &t, const Rect &d) {
     LOp &o = push_op(kind, t.g.get());
     o.param = add_p({sync_rec(t) * kHwSetup, static_cast<std::uint32_t>(d.x0), static_cast<std::uint32_t>(d.y0), static_cast<std::uint32_t>(d.x1 - d.x0 + 1), static_cast<std::uint32_t>(d.y1 - d.y0 + 1)});
-    o.x = static_cast<std::uint32_t>((d.x1 - d.x0 + 8) / 8);
-    o.y = static_cast<std::uint32_t>((d.y1 - d.y0 + 8) / 8);
+    const int S = static_cast<int>(g_gpu.ctx->scale);  // one invocation per sample
+    o.x = static_cast<std::uint32_t>(((d.x1 - d.x0 + 1) * S + 7) / 8);
+    o.y = static_cast<std::uint32_t>(((d.y1 - d.y0 + 1) * S + 7) / 8);
     if (kind == LOp::LoadZ) o.rect[0] = static_cast<std::uint32_t>(d.x0), o.rect[1] = static_cast<std::uint32_t>(d.y0), o.rect[2] = static_cast<std::uint32_t>(d.x1 - d.x0 + 1), o.rect[3] = static_cast<std::uint32_t>(d.y1 - d.y0 + 1);
 }
 
@@ -3027,9 +3029,10 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     auto g = std::make_unique<Gen>();
     static std::uint64_t ids = 0;
     g->w = w, g->h = h, g->id = ++ids;
+    const std::uint32_t S = c.scale;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 1};
+    td.size = {static_cast<std::uint32_t>(w) * S, static_cast<std::uint32_t>(h) * S, 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = WGPUTextureFormat_RGBA8Unorm;
@@ -3041,7 +3044,7 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     g->color_view = wgpuTextureCreateView(g->color, nullptr);
     g->depth_view = wgpuTextureCreateView(g->depth, nullptr);
     g->view_buf = make_buffer(c, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
-    const float wh[4] = {static_cast<float>(w), static_cast<float>(h), 0, 0};
+    const float wh[4] = {static_cast<float>(w), static_cast<float>(h), 0, static_cast<float>(S)};
     wgpuQueueWriteBuffer(c.queue, g->view_buf, 0, wh, sizeof wh);
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     WGPUBindGroupEntry te = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -3056,7 +3059,7 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     te.textureView = g->depth_view;
     d.layout = G.store_z_layout;
     g->store_z_group = memlog::new_group(c.device, &d);
-    LV.bytes += static_cast<std::uint64_t>(w) * h * 8;
+    LV.bytes += static_cast<std::uint64_t>(w) * h * 8 * S * S;
     return g;
 }
 
@@ -3064,14 +3067,15 @@ void make_shadow(Gen &g) {
     if (g.shadow) return;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<std::uint32_t>(g.w), static_cast<std::uint32_t>(g.h), 1};
+    const std::uint32_t S = g_gpu.ctx->scale;
+    td.size = {static_cast<std::uint32_t>(g.w) * S, static_cast<std::uint32_t>(g.h) * S, 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = WGPUTextureFormat_RGBA8Unorm;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     g.shadow = memlog::new_texture(g_gpu.ctx->device, &td);
     g.shadow_view = wgpuTextureCreateView(g.shadow, nullptr);
-    LV.bytes += static_cast<std::uint64_t>(g.w) * g.h * 4;
+    LV.bytes += static_cast<std::uint64_t>(g.w) * g.h * 4 * S * S;
 }
 
 // Cached bind groups that sample picture `id` are dropped (the picture is going away; a cached group would keep its texture alive).
@@ -4014,8 +4018,8 @@ bool live_display(const LiveDisplay &d, const std::uint32_t *params, std::uint32
     for (std::uint32_t i = 0; i < count && i < 64; ++i) r[i] = params[i];
     LV.params.push_back(r);
     o.param = static_cast<std::uint32_t>(LV.params.size() - 1);
-    o.x = (d.width + 7) / 8;
-    o.y = (d.height + 7) / 8;
+    o.x = (d.width * g_gpu.ctx->scale + 7) / 8;
+    o.y = (d.height * g_gpu.ctx->scale + 7) / 8;
     best->used = ++LV.use;
     return true;
 }
@@ -4374,7 +4378,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         case LOp::LoadZ: {
             close();
             // the setup record that holds the depth buffer's format words is the first word of this op's parameters
-            const float vv[4] = {static_cast<float>(op.g->w), static_cast<float>(op.g->h), static_cast<float>(LV.params[op.param][0] / kHwSetup), 0.0f};
+            const float vv[4] = {static_cast<float>(op.g->w), static_cast<float>(op.g->h), static_cast<float>(LV.params[op.param][0] / kHwSetup), static_cast<float>(c.scale)};
             WGPUBuffer vb = make_buffer(c, 16, static_cast<WGPUBufferUsage>(WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst));
             wgpuQueueWriteBuffer(c.queue, vb, 0, vv, sizeof vv);
             WGPUBindGroup grp = render_group_of(*op.g, vb);
@@ -4389,7 +4393,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetPipeline(rp, LV.load_z);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, grp, 0, nullptr);
-            wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0], op.rect[1], op.rect[2], op.rect[3]);
+            wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0] * c.scale, op.rect[1] * c.scale, op.rect[2] * c.scale, op.rect[3] * c.scale);
             wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
             wgpuRenderPassEncoderEnd(rp);
             wgpuRenderPassEncoderRelease(rp);
@@ -4399,10 +4403,10 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             close();
             WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
             from.texture = op.g->color;
-            from.origin = {op.rect[0], op.rect[1], 0};
+            from.origin = {op.rect[0] * c.scale, op.rect[1] * c.scale, 0};
             to.texture = op.g->shadow;
             to.origin = from.origin;
-            const WGPUExtent3D size = {op.rect[2], op.rect[3], 1};
+            const WGPUExtent3D size = {op.rect[2] * c.scale, op.rect[3] * c.scale, 1};
             wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &size);
             break;
         }
@@ -4439,7 +4443,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
                 }
                 LV.st.runs += r.cuts.size();
                 if (std::memcmp(cur_sc, r.scissor, sizeof cur_sc) != 0) {
-                    wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
+                    wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0] * c.scale, r.scissor[1] * c.scale, r.scissor[2] * c.scale, r.scissor[3] * c.scale);
                     std::memcpy(cur_sc, r.scissor, sizeof cur_sc);
                 }
                 if (r.look.blend && (r.look.src == kConst || r.look.src == kInvConst || r.look.dst == kConst || r.look.dst == kInvConst) && cur_bc != r.look.constant) {
@@ -4687,10 +4691,8 @@ void memlog_report(void *instance, void *queue, std::uint64_t frame) {
 
 bool live_init(Context &ctx) {
     using namespace live;
-    if (ctx.scale != 1) {
-        std::fprintf(stderr, "[hw-live] needs the internal scale 1: the painter draws everything\n");
-        return false;
-    }
+    // At an internal scale S (PS2_SCALE) the targets are S times the chip's size and memory holds S x S samples per word (gs.wgsl): the
+    // rectangles of the bookkeeping stay in the chip's pixels, and only the card's work (texture sizes, scissors, copies, dispatches) is scaled.
     LV.ctx = ctx;
     g_gpu.ctx = &LV.ctx;
     g_dual = want_dual(ctx.device);
