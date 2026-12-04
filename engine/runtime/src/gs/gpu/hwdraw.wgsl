@@ -558,3 +558,17 @@ fn fs_load_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
     let raw = raw_axes_k(t, axis_x(t, px / sc), axis_y(t, py / sc), (py % sc) * sc + px % sc);
     return f32(raw & 0xFFFFFFu) / 16777216.0;
 }
+
+// ---- the stencil of a box (hw.cpp, LOp::Stencil): fs_stencil_all reaches every pixel (the pipeline writes 0), fs_stencil_top_bit only those whose
+// alpha in the copy of the box (src_tex, the same size as the target) has its top bit (the pipeline writes 1). No colour output.
+@fragment
+fn fs_stencil_all(@builtin(position) pos: vec4<f32>) {
+}
+
+@fragment
+fn fs_stencil_top_bit(@builtin(position) pos: vec4<f32>) {
+    let a = textureLoad(src_tex, vec2<i32>(pos.xy), 0).a;
+    if (a < 0.5) {  // 0x80 / 255 is 0.502, 0x7F / 255 is 0.498
+        discard;
+    }
+}

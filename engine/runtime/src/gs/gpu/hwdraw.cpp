@@ -283,6 +283,12 @@ bool g_linear = true;   // targets stay linear on the card, are sampled directly
 bool g_overshoot = true;  // PS2_GPU_HW_OVERSHOOT (on unless =0): ignore the one-texel overshoot of the bilinear taps past a target's valid area (the tap reads the edge texel, not the memory beyond)
 bool g_self = true;     // PS2_GPU_HW_SELF (on unless =0): a draw that reads the target it draws on reads a copy of the box made just before the draw (the trial wrote the box back and read memory instead)
 bool g_log = false;     // PS2_GPU_HW_LOG=1: why write-backs happen
+// The destination alpha test (TEST.DATE) on the card, live path only: the depth textures carry a stencil plane (Depth32FloatStencil8, asked for
+// when the adapter has it; PS2_GPU_HW_DATE=0 leaves the test to the painter). Before a run that tests it, the stencil of the run's box is set
+// to the top bit of the target's alpha (LOp::Stencil, from a copy of the box); the run then draws where the stencil equals DATM, and with FBA
+// (the written alpha gets its top bit) a passing pixel's stencil goes from 0 to 1, so a later shape of the run that covers it fails, as on the chip.
+bool g_stencil = false;
+WGPUTextureFormat depth_format() { return g_stencil ? WGPUTextureFormat_Depth32FloatStencil8 : WGPUTextureFormat_Depth32Float; }
 bool g_check = false;   // pipelines are made inside an error scope and a failure is reported (nullptr)
 bool g_eager = false;   // PS2_GPU_HW_EAGER=1: write back and reload every target after every batch (the slow, obviously right bookkeeping every lazy result is checked against)
 float g_round = 0.496f;  // PS2_GPU_HW_ROUND=<levels> (default just under half a level, 0 = off): the offset used to make the card's rounding to nearest come out as the chip's cut
@@ -505,8 +511,10 @@ struct Look {
     std::uint32_t ztest = 0;  // 0 always, 1 greater or equal, 2 greater
     std::uint32_t mask = 15;  // colour write mask: 1 red, 2 green, 4 blue, 8 alpha
     float constant = 0;
+    std::uint32_t date = 0;  // destination alpha test: 0 off, 1 passes where the alpha's top bit is 0, 2 where it is 1 (stencil, see g_stencil)
+    bool date_mark = false;  // DATM 0 with FBA: a pixel that passes gets its top bit, so the stencil goes to 1
     bool operator==(const Look &o) const {
-        return ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant;
+        return ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
     }
 };
 
@@ -566,7 +574,12 @@ bool blend_of(const std::uint32_t *s, Look &l) {
 Look classify(const std::uint32_t *s, bool decodable) {
     Look l;
     const std::uint32_t flags = s[0], modes = s[7], fpsm = s[3];
-    if (flags & 128u) { l.why = "destination alpha test"; return l; }
+    if (flags & 128u) {
+        // on the card with the stencil (live path, 32-bit or 16-bit frame: their alpha's top bit is the one the test reads)
+        if (!g_stencil || (fpsm != 0 && fpsm != 2)) { l.why = "destination alpha test"; return l; }
+        l.date = (flags & 256u) ? 2u : 1u;
+        l.date_mark = l.date == 1 && (flags & 4096u);
+    }
     if (flags & 1024u) { l.why = "per-pixel alpha blend"; return l; }
     if ((modes >> 28) & 3u) { l.why = "scan mask"; return l; }
     if (fpsm != 0 && fpsm != 1 && fpsm != 2 && fpsm != 0x0A) { l.why = "frame format"; return l; }
@@ -618,10 +631,12 @@ Look classify(const std::uint32_t *s, bool decodable) {
         if (!blend_of(s, l)) return l;
         if (!l.blend) l.alpha_out = false;  // a plain write (A = B = Cs...) uses no factor: the stored alpha is the raw one
     }
-    if (((l.alpha_out && l.blend) || keep_alpha) && (l.mask & 8u)) {  // the blend uses the shape alpha as its factor (a/128 here, the stored alpha is a/255), or a failed test keeps the old alpha: dual-source blending or a draw of its own writes the alpha channel
+    if (((l.alpha_out && l.blend) || keep_alpha) && (l.mask & 8u)) {
+        if (l.date && !g_dual) { l.why = "destination alpha test"; return l; }  // two draws of one shape would each move the stencil  // the blend uses the shape alpha as its factor (a/128 here, the stored alpha is a/255), or a failed test keeps the old alpha: dual-source blending or a draw of its own writes the alpha channel
         l.alpha_two = true;
         l.mask &= 7u;
     }
+    if (l.date && l.two_pass) { l.why = "destination alpha test"; return l; }
     l.ok = true;
     return l;
 }
@@ -1922,7 +1937,7 @@ WGPUBlendFactor factor_of(std::uint32_t f) {
 // the live path routes a shape to the painter meanwhile. The keys that were needed are written to games/<name>/hw/pipelines.txt and made at the next start.
 std::uint32_t pipe_key(const Look &l, bool depth_only, bool alpha_only) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
-    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22);
+    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25);
 }
 std::mutex g_scope_mutex;
 std::set<std::uint32_t> g_pending;  // keys whose creation was started
@@ -1975,8 +1990,17 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     ct.blend = ((l.blend || dual) && !depth_only && !alpha_only) ? &bs : nullptr;
     ct.writeMask = depth_only ? 0 : alpha_only ? 8 : dual ? (l.mask | 8u) : l.mask;
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-    ds.format = WGPUTextureFormat_Depth32Float;
+    ds.format = depth_format();
     ds.depthWriteEnabled = (depth_only ? true : alpha_only ? false : (l.zwrite && !l.two_pass)) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+    if (l.date && g_stencil) {  // the reference is DATM (set per run): pass where the stencil (the alpha's top bit) equals it; FBA marks a passing pixel
+        WGPUStencilFaceState f = WGPU_STENCIL_FACE_STATE_INIT;
+        f.compare = WGPUCompareFunction_Equal;
+        f.failOp = WGPUStencilOperation_Keep;
+        f.depthFailOp = WGPUStencilOperation_Keep;
+        f.passOp = l.date_mark ? WGPUStencilOperation_IncrementClamp : WGPUStencilOperation_Keep;
+        ds.stencilFront = ds.stencilBack = f;
+        ds.stencilReadMask = ds.stencilWriteMask = 0xFFu;
+    }
     ds.depthCompare = l.ztest == 0 ? WGPUCompareFunction_Always : l.ztest == 1 ? WGPUCompareFunction_GreaterEqual : WGPUCompareFunction_Greater;
     WGPUConstantEntry k[8];
     for (auto &e : k) e = WGPU_CONSTANT_ENTRY_INIT;
@@ -2828,7 +2852,7 @@ struct Gen {
     int w = 0, h = 0;
     std::uint64_t id = 0;  // never reused, so a cached bind group can name the picture it samples
     WGPUTexture color = nullptr, depth = nullptr;
-    WGPUTextureView color_view = nullptr, depth_view = nullptr;
+    WGPUTextureView color_view = nullptr, depth_view = nullptr, depth_sample_view = nullptr;
     WGPUTexture shadow = nullptr;  // a copy of a box of the colour picture, for batches that sample the picture they draw on (made on first use)
     WGPUTextureView shadow_view = nullptr;
     WGPUBuffer view_buf = nullptr;
@@ -2851,6 +2875,7 @@ struct Gen {
         if (view_buf) memlog::del_buffer(view_buf);
         if (color_view) wgpuTextureViewRelease(color_view);
         if (depth_view) wgpuTextureViewRelease(depth_view);
+        if (depth_sample_view) wgpuTextureViewRelease(depth_sample_view);
         if (color) memlog::del_texture(color);
         if (depth) memlog::del_texture(depth);
     }
@@ -2871,19 +2896,19 @@ struct Tgt {
 };
 
 struct LOp {
-    enum Kind { Load, Store, StoreZ, LoadZ, Draw, Display, Copy } kind = Load;
+    enum Kind { Load, Store, StoreZ, LoadZ, Draw, Display, Copy, Stencil } kind = Load;
     std::uint32_t after = 0;  // number of compute commands of the submit that run before it
     Gen *g = nullptr;
     Gen *src = nullptr;       // Draw: the picture the shapes marked in setup word 41 sample (g itself: its shadow copy), or none
     std::uint32_t param = 0, x = 0, y = 0, run_first = 0, run_count = 0;
-    std::uint32_t rect[4] = {};  // LoadZ, Copy: x, y, width, height
+    std::uint32_t rect[4] = {};  // LoadZ, Copy, Stencil: x, y, width, height
 };
 
 struct Stats {
     std::uint64_t card_batches = 0, card_shapes = 0, painter_batches = 0, painter_shapes = 0, runs = 0, draws = 0;
     std::uint64_t loads = 0, load_px = 0, stores = 0, store_px = 0, store_zs = 0, load_zs = 0, growths = 0, evictions = 0, display_card = 0, display_memory = 0, state_drops = 0;
     std::uint64_t by_reader = 0, by_writer = 0, by_overlap = 0, by_read = 0, by_load = 0, by_grow = 0, by_painter = 0, by_eager = 0, by_other = 0;
-    std::uint64_t fallbacks = 0;
+    std::uint64_t fallbacks = 0, stencil_preps = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> kinds;  // PS2_GPU_HW_LOG=1: what the card draws (target, depth use, texture, blend), batches and shapes
@@ -2908,7 +2933,7 @@ struct Live {
     WGPUBindGroup group = nullptr;
     WGPUTexture dummy_tex = nullptr;
     WGPUTextureView dummy_view = nullptr;
-    WGPURenderPipeline load_z = nullptr;
+    WGPURenderPipeline load_z = nullptr, st_clear = nullptr, st_mark = nullptr;
     std::uint64_t bytes = 0, cap_bytes = 768ull << 20;
     std::map<std::uint64_t, std::pair<int, std::uint64_t>> heights;  // (fbp, fbw, fpsm) -> the tallest picture seen and when ("height memory")
     Stats st;
@@ -3040,11 +3065,16 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     td.format = WGPUTextureFormat_RGBA8Unorm;
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     g->color = memlog::new_texture(c.device, &td);
-    td.format = WGPUTextureFormat_Depth32Float;
+    td.format = depth_format();
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     g->depth = memlog::new_texture(c.device, &td);
     g->color_view = wgpuTextureCreateView(g->color, nullptr);
     g->depth_view = wgpuTextureCreateView(g->depth, nullptr);
+    {  // the depth alone, for the store shader (a view of a depth-stencil texture that is bound must name one aspect)
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.aspect = WGPUTextureAspect_DepthOnly;
+        g->depth_sample_view = wgpuTextureCreateView(g->depth, &vd);
+    }
     g->view_buf = make_buffer(c, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     const float wh[4] = {static_cast<float>(w), static_cast<float>(h), 0, static_cast<float>(S)};
     wgpuQueueWriteBuffer(c.queue, g->view_buf, 0, wh, sizeof wh);
@@ -3058,7 +3088,7 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     g->load_group = memlog::new_group(c.device, &d);
     d.layout = G.store_layout;
     g->store_group = memlog::new_group(c.device, &d);
-    te.textureView = g->depth_view;
+    te.textureView = g->depth_sample_view;
     d.layout = G.store_z_layout;
     g->store_z_group = memlog::new_group(c.device, &d);
     LV.bytes += static_cast<std::uint64_t>(w) * h * 8 * S * S;
@@ -3827,6 +3857,19 @@ bool batch(const LiveBatch &b) {
         } else if (S) {
             ++LV.st.fed_other;
         }
+        bool date = false;
+        for (std::uint32_t ri = run_first; ri < run_first + run_count && !date; ++ri) date = LV.runs[ri].look.date != 0;
+        if (date) {  // the stencil of the batch's box from the top bit of the alpha as it is now (a copy of the box, then LOp::Stencil)
+            const Rect c = clipped(G, B);
+            if (!c.empty()) {
+                make_shadow(G);
+                LOp &cp = push_op(LOp::Copy, &G);
+                cp.rect[0] = static_cast<std::uint32_t>(c.x0), cp.rect[1] = static_cast<std::uint32_t>(c.y0), cp.rect[2] = static_cast<std::uint32_t>(c.x1 - c.x0 + 1), cp.rect[3] = static_cast<std::uint32_t>(c.y1 - c.y0 + 1);
+                LOp &st = push_op(LOp::Stencil, &G);
+                std::memcpy(st.rect, cp.rect, sizeof st.rect);
+                ++LV.st.stencil_preps;
+            }
+        }
         LOp &o = push_op(LOp::Draw, &G);
         o.src = S ? S->g.get() : nullptr;
         o.run_first = run_first;
@@ -4408,6 +4451,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             depth.view = op.g->depth_view;
             depth.depthLoadOp = WGPULoadOp_Load;
             depth.depthStoreOp = WGPUStoreOp_Store;
+            if (g_stencil) depth.stencilLoadOp = WGPULoadOp_Load, depth.stencilStoreOp = WGPUStoreOp_Store;
             WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
             rd.depthStencilAttachment = &depth;
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
@@ -4430,6 +4474,29 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &size);
             break;
         }
+        case LOp::Stencil: {  // the stencil of a box from the top bit of the alpha (the shadow copy made just before): 0 everywhere, then 1 where it is set
+            close();
+            WGPURenderPassDepthStencilAttachment depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+            depth.view = op.g->depth_view;
+            depth.depthLoadOp = WGPULoadOp_Load;
+            depth.depthStoreOp = WGPUStoreOp_Store;
+            depth.stencilLoadOp = WGPULoadOp_Load;
+            depth.stencilStoreOp = WGPUStoreOp_Store;
+            WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            rd.depthStencilAttachment = &depth;
+            WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
+            wgpuRenderPassEncoderSetBindGroup(rp, 0, src_group_of(*op.g, *op.g), 0, nullptr);
+            wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0] * c.scale, op.rect[1] * c.scale, op.rect[2] * c.scale, op.rect[3] * c.scale);
+            wgpuRenderPassEncoderSetPipeline(rp, LV.st_clear);
+            wgpuRenderPassEncoderSetStencilReference(rp, 0);
+            wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+            wgpuRenderPassEncoderSetPipeline(rp, LV.st_mark);
+            wgpuRenderPassEncoderSetStencilReference(rp, 1);
+            wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+            wgpuRenderPassEncoderEnd(rp);
+            wgpuRenderPassEncoderRelease(rp);
+            break;
+        }
         case LOp::Draw: {
             close();
             Gen &g = *op.g;
@@ -4441,6 +4508,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             depth.view = g.depth_view;
             depth.depthLoadOp = WGPULoadOp_Load;
             depth.depthStoreOp = WGPUStoreOp_Store;
+            if (g_stencil) depth.stencilLoadOp = WGPULoadOp_Load, depth.stencilStoreOp = WGPUStoreOp_Store;
             WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
             rd.colorAttachmentCount = 1;
             rd.colorAttachments = &color;
@@ -4466,6 +4534,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
                     wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0] * c.scale, r.scissor[1] * c.scale, r.scissor[2] * c.scale, r.scissor[3] * c.scale);
                     std::memcpy(cur_sc, r.scissor, sizeof cur_sc);
                 }
+                if (r.look.date) wgpuRenderPassEncoderSetStencilReference(rp, r.look.date - 1);  // DATM: 0 or 1
                 if (r.look.blend && (r.look.src == kConst || r.look.src == kInvConst || r.look.dst == kConst || r.look.dst == kInvConst) && cur_bc != r.look.constant) {
                     const WGPUColor bc = {r.look.constant, r.look.constant, r.look.constant, r.look.constant};
                     wgpuRenderPassEncoderSetBlendConstant(rp, &bc);
@@ -4610,6 +4679,7 @@ void live_stats() {
     std::fprintf(stderr, "[hw-live] batches: card %llu (%llu shapes, %llu runs, %llu draws), painter %llu (%llu shapes), fallbacks %llu\n", static_cast<unsigned long long>(s.card_batches),
                  static_cast<unsigned long long>(s.card_shapes), static_cast<unsigned long long>(s.runs), static_cast<unsigned long long>(s.draws), static_cast<unsigned long long>(s.painter_batches),
                  static_cast<unsigned long long>(s.painter_shapes), static_cast<unsigned long long>(s.fallbacks));
+    if (g_stencil) std::fprintf(stderr, "[hw-live] destination alpha test on the card: %llu stencil set-ups\n", static_cast<unsigned long long>(LV.st.stencil_preps));
     std::fprintf(stderr, "[hw-live] textures that are pictures on the card (PS2_GPU_HW_FEEDBACK=%d): %llu batches sampled another picture, %llu a copy of their own (%llu px copied), %llu refused (written back); %llu 24-bit pictures left on the card for textures of the top byte\n", g_feedback,
                  static_cast<unsigned long long>(s.fed_other), static_cast<unsigned long long>(s.fed_self), static_cast<unsigned long long>(s.copy_px), static_cast<unsigned long long>(s.fed_refused),
                  static_cast<unsigned long long>(s.top_byte_kept));
@@ -4716,6 +4786,7 @@ bool live_init(Context &ctx) {
     LV.ctx = ctx;
     g_gpu.ctx = &LV.ctx;
     g_dual = want_dual(ctx.device);
+    g_stencil = os::env("PS2_GPU_HW_DATE") != "0" && wgpuDeviceHasFeature(ctx.device, WGPUFeatureName_Depth32FloatStencil8);
     pal::on = g_pal_refine = os::env("PS2_GPU_HW_PAL") != "0";
     g_direct = true;
     g_linear = true;
@@ -4752,7 +4823,7 @@ bool live_init(Context &ctx) {
     // the depth load: a full-screen triangle writes the depth the memory holds
     {
         WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-        ds.format = WGPUTextureFormat_Depth32Float;
+        ds.format = depth_format();
         ds.depthWriteEnabled = WGPUOptionalBool_True;
         ds.depthCompare = WGPUCompareFunction_Always;
         WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
@@ -4790,6 +4861,38 @@ bool live_init(Context &ctx) {
         while (!done) wgpuDevicePoll(ctx.device, true, nullptr);
         if (bad || !LV.load_z) return false;
     }
+    // the stencil of a box from the top bit of the alpha (LOp::Stencil): one draw sets 0, one sets 1 where the copy's alpha has it
+    if (g_stencil) {
+        const auto stencil_pipe = [&](const char *entry) {
+            WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+            ds.format = depth_format();
+            ds.depthWriteEnabled = WGPUOptionalBool_False;
+            ds.depthCompare = WGPUCompareFunction_Always;
+            WGPUStencilFaceState f = WGPU_STENCIL_FACE_STATE_INIT;
+            f.compare = WGPUCompareFunction_Always;
+            f.passOp = WGPUStencilOperation_Replace;
+            ds.stencilFront = ds.stencilBack = f;
+            ds.stencilReadMask = ds.stencilWriteMask = 0xFFu;
+            WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+            fs.module = g_gpu.render_module;
+            fs.entryPoint = sv(entry);
+            fs.targetCount = 0;
+            WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+            d.layout = g_gpu.render_pl;
+            d.vertex.module = g_gpu.render_module;
+            d.vertex.entryPoint = sv("vs_full");
+            d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+            d.primitive.cullMode = WGPUCullMode_None;
+            d.depthStencil = &ds;
+            d.multisample.count = 1;
+            d.multisample.mask = 0xFFFFFFFFu;
+            d.fragment = &fs;
+            return memlog::new_rpipe(ctx.device, &d);
+        };
+        LV.st_clear = stencil_pipe("fs_stencil_all");
+        LV.st_mark = stencil_pipe("fs_stencil_top_bit");
+        if (!LV.st_clear || !LV.st_mark) g_stencil = false;
+    }
     LV.dummy_buf = make_buffer(ctx, 256, WGPUBufferUsage_Storage);
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
@@ -4803,7 +4906,7 @@ bool live_init(Context &ctx) {
     g_async_pipes = os::env("PS2_GPU_HW_ASYNC") != "0";
     if (g_async_pipes) load_pipeline_keys();
     LV.on = true;
-    std::fprintf(stderr, "[hw-live] the running game draws its plain shapes through the card path (PS2_GPU_HW=1)%s%s; dual-source blending %s\n", g_eager ? ", EAGER" : "", g_log ? ", LOG" : "", g_dual ? "on" : "off");
+    std::fprintf(stderr, "[hw-live] the running game draws its plain shapes through the card path (PS2_GPU_HW=1)%s%s; dual-source blending %s, destination alpha test %s\n", g_eager ? ", EAGER" : "", g_log ? ", LOG" : "", g_dual ? "on" : "off", g_stencil ? "on the card (stencil)" : "on the painter");
     return true;
 }
 
