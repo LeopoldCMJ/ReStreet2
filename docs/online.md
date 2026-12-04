@@ -4,17 +4,17 @@ Two to four computers play one match. Each runs the whole game; they only exchan
 
 ## Play
 
-The host (whose computer others can reach):
+The host:
 
 ```sh
-./restreet play --host            # waits for one other computer on port 47652 (TCP and UDP)
+./restreet play --host            # prints a code, then waits for one other computer on port 47652 (TCP and UDP)
 ./restreet play --host --computers 3 --players 2   # three computers, two players on this one
 ```
 
 The others:
 
 ```sh
-./restreet play --join HOST_ADDRESS        # or HOST_ADDRESS:PORT, [IPv6]:PORT
+./restreet play --join 7Q4M-K2XA-9B0C     # the host's code; an address works too: HOST, HOST:PORT, [IPv6]:PORT
 ```
 
 The host's players take the first controller ports, then each computer's players in the order they joined (four at most). Everyone
@@ -22,9 +22,19 @@ plays with a copy of the host's save card, so the game starts from the same sett
 progress made online is not kept. Saving and loading states (F5, F8) is off. Graphics settings, texture packs and picture effects can
 differ between computers.
 
-**Reaching the host.** The other computers connect to the host's port 47652, TCP and UDP. On a home network that works as it is. Over the
-internet, forward that port on the host's router, or put the computers on one virtual network (Tailscale, ZeroTier, WireGuard) and use
-the host's address there.
+**Codes.** A code is the host's address and port written short, with a check so a mistyped code is refused instead of
+reaching a stranger's computer (letters and digits, case, dashes, O for 0 and I or L for 1 do not matter). The host prints two: one for
+players on the internet and one for players on the same network. No server is involved: the code is the address.
+
+**Reaching the host.** The other computers connect to the host's port 47652, TCP and UDP. On a home network that works as it is. For the
+internet, the host's launcher asks the router to open the port (UPnP) and to say its internet address, and closes the port again when
+the game ends (or the router forgets it after 4 hours). `--no-upnp` skips that. When the router does not answer, forward the port on it
+yourself and give your internet address with `--public-ip ADDRESS`, or put the computers on one virtual network (Tailscale, ZeroTier,
+WireGuard) and share the code for this network.
+
+**Shared addresses.** Some providers give many homes one internet address (carrier-grade NAT, the router's address starts with 100.64 to
+100.127, or is private). Nobody on the internet can reach a computer behind it, so the launcher says so and prints no internet code; use a
+virtual network, or let a player without it host. Codes hold IPv4 addresses only; give an IPv6 address as it is.
 
 **Delay.** What you press reaches the game a few frames later on every computer, the same for everyone: two frames (33 ms) on a home
 network, one frame more for every 17 ms of round trip, eight at most. `--delay N` on the host chooses it. When a computer's presses
@@ -64,4 +74,6 @@ Rewinding and replaying frames (rollback) would hide the delay but costs 8-11 ms
 
 Test settings, for the side that sends: `PS2_NET_TEST_LAG_MS`, `PS2_NET_TEST_JITTER_MS`, `PS2_NET_TEST_LOSS` (percent).
 
-Not tested yet: two real computers, the internet, Windows and macOS.
+Codes and the router's port opening: `python3 -m unittest tests.test_lobby` (with a pretend router).
+
+Not tested yet: two real computers, the internet, a real router's port opening (UPnP), Windows and macOS.
