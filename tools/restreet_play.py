@@ -71,6 +71,22 @@ def graphics_env(choice: str) -> dict:
     return env
 
 
+# The graphics card's own rasterizer for the plain shapes (engine/runtime/src/gs/gpu/hwdraw.cpp): every shape it can draw, no minimum batch.
+GPU_RENDERER_ENV = {"PS2_GPU_HW": "1", "PS2_GPU_HW_INDEP_MAX": "all", "PS2_GPU_HW_SWITCH_MIN": "0"}
+
+
+def renderer_from_ini(path: Path) -> str:
+    """The renderer the in-game Graphics page chose ("renderer = 1" in graphics.ini): "gpu" or "classic"."""
+    try:
+        for line in path.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "renderer":
+                return "gpu" if value.strip() == "1" else "classic"
+    except OSError:
+        pass
+    return "classic"
+
+
 def player_env(multitap: bool, keyboard_player: bool) -> dict:
     """Up to four players: controller 1 in port 1, controllers 2 to 4 in a multitap in port 2 (docs/experiments/local-player-slot-audit.md)."""
     env = {}
@@ -152,6 +168,8 @@ def main(argv=None) -> int:
     ap.add_argument("--graphics", default=None, metavar="LIST",
                     help="picture effects: any of color,glow,shadows,distance, or off, for this run instead of the choices in the game's Options > Graphics ("
                          "shadows darkens creases and shows little at play distance; distance sharpens far ground and costs the most)")
+    ap.add_argument("--renderer", choices=("classic", "gpu"), help="classic: the exact PS2 drawing; gpu: the graphics card's rasterizer, faster at 3x "
+                    "(experimental). Default: the in-game Graphics page's choice")
     ap.add_argument("--no-multitap", action="store_true", help="two players only: no multitap in controller port 2")
     ap.add_argument("--keyboard-player", action="store_true", help="the keyboard is player 1 alone; controllers start at player 2")
     ap.add_argument("--no-mods", action="store_true", help="ignore DATA_DIR/mods")
@@ -219,6 +237,8 @@ def main(argv=None) -> int:
     env.update(graphics)
     if a.graphics is None:
         env["PS2_GRAPHICS_FILE"] = str(data / "graphics.ini")
+    if a.renderer == "gpu" or (a.renderer is None and renderer_from_ini(data / "graphics.ini") == "gpu"):
+        env.update(GPU_RENDERER_ENV)
     env["PS2_WINDOW_TITLE"] = WINDOW_TITLE
     env.update(player_env(not a.no_multitap, a.keyboard_player))
     env.update(PS2_EE_LIVE=str(data / "live" / "ee-live"), PS2_VU_LIVE=str(data / "live" / "vu-live"))

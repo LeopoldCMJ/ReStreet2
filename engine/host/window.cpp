@@ -656,8 +656,11 @@ void send_options() {
     ps2::set_video_options(static_cast<std::uint32_t>(g_look) | static_cast<std::uint32_t>(g_effects) << 16 | static_cast<std::uint32_t>(g_distance) << 20 | 1u << 24);
 }
 
-// PS2_GRAPHICS_FILE: where the Graphics page keeps the effects ("scene = 3", "distance = 0"); without it PS2_SCENE and PS2_TAPS decide alone.
+// PS2_GRAPHICS_FILE: where the Graphics page keeps the effects ("scene = 3", "distance = 0") and the renderer the launcher starts the game
+// with ("renderer = 1": the graphics card's hardware, PS2_GPU_HW); without it PS2_SCENE and PS2_TAPS decide alone.
+int g_renderer_now = 0, g_renderer_next = 0;
 void read_effects() {
+    g_renderer_now = g_renderer_next = ps2::os::env("PS2_GPU_HW") == "1" ? 1 : 0;
     g_effects = std::clamp(std::atoi(ps2::os::env("PS2_SCENE").c_str()), 0, 7);
     g_distance = std::atoi(ps2::os::env("PS2_TAPS").c_str()) > 1 ? 1 : 0;
     const std::string path = ps2::os::env("PS2_GRAPHICS_FILE");
@@ -668,6 +671,7 @@ void read_effects() {
             int v = 0;
             if (std::sscanf(line, "scene = %d", &v) == 1) g_effects = std::clamp(v, 0, 7);
             if (std::sscanf(line, "distance = %d", &v) == 1) g_distance = v ? 1 : 0;
+            if (std::sscanf(line, "renderer = %d", &v) == 1) g_renderer_next = v ? 1 : 0;
         }
         std::fclose(f);
     }
@@ -715,7 +719,7 @@ void write_effects() {
     const std::string path = ps2::os::env("PS2_GRAPHICS_FILE");
     if (path.empty()) return;
     if (std::FILE *f = ps2::os::open(path, "wb")) {
-        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\n", g_effects, g_distance);
+        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\n", g_effects, g_distance, g_renderer_next);
         std::fclose(f);
     }
 }
@@ -1163,6 +1167,9 @@ void menu_paint(bool show_again) {
                 {"Glow", on(g_effects & 2), "A soft glow around bright lights. Costs almost nothing."},
                 {"Contact shadows", on(g_effects & 4), "Darker creases and corners in close-ups. A small cost."},
                 {"Distant detail", on(g_distance), "Cleaner ground and walls far away. A high cost."},
+                {"Renderer", g_renderer_next ? "GPU" : "Classic",
+                 g_renderer_next != g_renderer_now ? "Used when the game starts the next time."
+                 : g_renderer_now ? "Draws with the graphics card's own hardware: faster at 3x. Experimental." : "The exact PS2 drawing. GPU is faster at 3x (experimental)."},
             };
         }
         if (g_menu.on_controllers_page()) controllers_values(v);
@@ -1410,7 +1417,7 @@ bool capture_event(const SDL_Event &e) {
     return true;
 }
 
-constexpr int kGraphicsRows = 8;
+constexpr int kGraphicsRows = 9;
 
 void open_choices(bool mods) {
     g_choice_mods = mods;
@@ -1440,6 +1447,11 @@ void graphics_row(int row, int step) {
         rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
         break;
     case 3: toggle_fullscreen(); break;
+    case 8:  // the renderer: the launcher reads graphics.ini when it starts the game (restreet_play.py, PS2_GPU_HW)
+        g_renderer_next = !g_renderer_next;
+        write_effects();
+        std::fprintf(stderr, "[menu] renderer %s for the next start\n", g_renderer_next ? "GPU" : "classic");
+        break;
     case 4: case 5: case 6: case 7:
         if (row == 7) g_distance = !g_distance;
         else g_effects ^= 1 << (row - 4);
