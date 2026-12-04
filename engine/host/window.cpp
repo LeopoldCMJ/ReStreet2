@@ -1149,6 +1149,7 @@ void menu_paint(bool show_again) {
             v.choices_title = "GRAPHICS";
             if (g_choice_online) {
                 v.choices_title = "ONLINE";
+                v.choices_act = true;
                 for (const OnlineRow &r : online_rows()) v.choices.push_back({r.label, r.value, r.note});
             } else if (g_choice_mods) {
                 v.choices_title = g_mods.empty() ? "NO MODS INSTALLED" : "MODS";
@@ -1500,6 +1501,7 @@ void open_online() {
     if (g_lobby.available()) g_lobby.send("players\t" + std::to_string(local_players()));
     g_choice_rows = static_cast<int>(online_rows().size());
     g_menu.show_graphics(g_choice_rows);
+    if (g_choice_rows > 1) g_menu.move(1);  // the first row only says where things stand
     g_lobby_shown = g_lobby.version();
 }
 

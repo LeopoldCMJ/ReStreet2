@@ -55,6 +55,7 @@ struct Values {
         std::string label, value, note;
     };
     std::string choices_title;
+    bool choices_act = false;  // the rows are actions (Enter does them), not values to go through with left and right
     std::vector<Choice> choices;
 };
 

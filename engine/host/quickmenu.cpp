@@ -413,7 +413,7 @@ void Menu::draw_graphics(int window_width, int window_height, const Values &valu
         const std::uint32_t color = lit ? kBarText : kText;
         c.text((pad + 6) * s, y + 3 * s, s, last ? "Back" : values.choices[i].label, color);
         if (!last) {
-            const std::string v = lit ? "< " + values.choices[i].value + " >" : values.choices[i].value;
+            const std::string v = lit && !values.choices_act ? "< " + values.choices[i].value + " >" : values.choices[i].value;
             c.text(out.width - (pad + 24) * s - Canvas::width(s, v), y + 3 * s, s, v, lit ? kBarText : kTitle);
         }
         y += row_h * s;
@@ -421,7 +421,8 @@ void Menu::draw_graphics(int window_width, int window_height, const Values &valu
     y += 8 * s;
     if (selected_ < static_cast<int>(values.choices.size())) c.text((pad + 6) * s, y, s, values.choices[selected_].note, kDim);
     y += 12 * s;
-    c.text((pad + 6) * s, y, s, "Left / Right: change     Circle / Esc: back     Start: done", kDim);
+    c.text((pad + 6) * s, y, s, values.choices_act ? "Enter / Cross: choose     Circle / Esc: back     Start: done"
+                                                   : "Left / Right: change     Circle / Esc: back     Start: done", kDim);
 }
 
 void Menu::draw_controllers(int window_width, int window_height, const Values &values, Picture &out) {
