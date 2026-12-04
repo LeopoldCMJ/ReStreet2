@@ -52,6 +52,6 @@ together from match to match. No server: the code is the host's address, and the
 | `game/` | what is particular to this game: code changes, hooks |
 | `tools/` | disc, menu, mod and SDK tools |
 | `docs/` | [SDK](docs/sdk.md), [mods](docs/installing-mods.md), [how it works](docs/how-it-works.md), [online](docs/online.md) |
-| `AGENTS.md` | rules for coding agents (and people in a hurry) |
+| `CONTRIBUTING.md` | how to change things, and the rules (for people and coding agents) |
 
 Known gaps: online play between real computers is untested, other discs and systems, career mode beyond short tests, long sessions on hot laptops. See the issues.

@@ -8,7 +8,7 @@ tab (a space also separates when a line has no tab). A client's first line is `s
   launcher -> client: a state block (state, role R, status TEXT, code_internet C, code_local C,
                       member NAME<tab>PLAYERS<tab>RTT<tab>PORTS<tab>ME ..., can_start 0|1, end) and `quit REASON`
 
-docs/design/online-lobby.md.
+docs/online.md.
 """
 from __future__ import annotations
 

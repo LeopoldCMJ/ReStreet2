@@ -19,3 +19,16 @@ SLES_*
 *.ps2
 *.state
 /generated/
+# no agent settings, agent notes or plans in this repository
+.claude/
+.codex/
+.cursor/
+.gemini/
+.aider*
+.superpowers/
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+/docs/design/
+/docs/plans/
+/docs/superpowers/

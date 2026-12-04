@@ -1,6 +1,6 @@
 #pragma once
 
-// The game's side of the launcher's control port (tools/restreet_control.py, docs/design/online-lobby.md): a background thread keeps
+// The game's side of the launcher's control port (tools/restreet_control.py, docs/online.md): a background thread keeps
 // the connection named by RESTREET_LOBBY=PORT:SECRET, keeps the latest lobby state and sends the Online page's choices. Nothing here
 // waits on the network from the caller's thread. No SDL in here (tests/lobby_link.cpp).
 

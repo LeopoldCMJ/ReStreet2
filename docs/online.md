@@ -60,8 +60,7 @@ match, the game stops on every computer and says from which frame.
 The game is deterministic: for a given disc, card, clock and pad states at every frame, it does the same on every computer and in
 every run (`docs/how-it-works.md`; recordings replay with all checkpoints equal). So the computers agree on those and nothing else.
 
-1. **Lobby** (`tools/restreet_party.py`, TCP, kept by each computer's launcher while its game starts again; design in
-   `docs/design/online-lobby.md`). Each joining computer sends the protocol version, a hash of the game program and of the layer files
+1. **Lobby** (`tools/restreet_party.py`, TCP, kept by each computer's launcher while its game starts again). Each joining computer sends the protocol version, a hash of the game program and of the layer files
    the game reads (pictures excluded) and its number of players; the host pings every computer every 2 s. At a start the host
    chooses the delay from the slowest round trip and sends everyone the session number, the ports of each computer, the delay, the
    console clock (`--rtc`) and its card; each launcher starts its game again with them (`tools/restreet_games.py`). The game shows

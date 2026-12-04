@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The launcher's game loop: runs the game, keeps the online lobby, restarts the game for online games (docs/design/online-lobby.md).
+"""The launcher's game loop: runs the game, keeps the online lobby, restarts the game for online games (docs/online.md).
 
   GameLoop(make, cwd, party_args, host_port, ...).run() -> exit code of the last game
 

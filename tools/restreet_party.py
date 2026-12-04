@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The online lobby between launchers (docs/design/online-lobby.md).
+"""The online lobby between launchers (docs/online.md).
 
 The host's launcher listens on TCP PORT; other launchers join with a code or an address and stay connected while their games restart.
 The host starts online games (each launcher then restarts its game with the start: restreet_play.py) and ends them for everyone when
