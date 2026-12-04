@@ -10,6 +10,7 @@
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
 #include "ipu/ipu.hpp"
+#include "ps2/netplay.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
@@ -96,6 +97,14 @@ void service();
 void finish();
 void on_present(const gs::DisplayRegs &regs);
 std::string card_note(const std::filesystem::path &state_file);
+}
+
+// online play (online.inc, ps2/netplay.hpp): the pad states of a frame are the same on every computer of the session
+namespace online {
+bool active();
+void exchange(PadSample (&pads)[quick::kPlayers], unsigned &apply);
+void after_frame();
+void finish();
 }
 
 namespace {
@@ -222,6 +231,7 @@ void latch_pads() {
         apply = g_pad_dirty;
         g_pad_dirty = 0;
     }
+    online::exchange(pads, apply);
     quick::pads_hook(pads, apply);
     if (std::getenv("PS2_INPUT_TRACE") && g_frames >= 3750 && g_frames <= 3900 && (apply & 1u))
         std::fprintf(stderr, "[input-trace] frame %llu latch mask %04X connected %d\n", (unsigned long long)g_frames, pads[0].buttons, pads[0].connected);
@@ -406,6 +416,7 @@ void vblank() {
     apply_presses();
     latch_pads();
     quick::frame_check();
+    online::after_frame();
     apply_patches(false);
     track_words();
     ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
@@ -681,7 +692,14 @@ bool load_state(const std::string &path) {
 
 #ifndef __EMSCRIPTEN__
 #include "quick_keys.inc"
+#include "online.inc"
 #else
+namespace online {
+bool active() { return false; }
+void exchange(PadSample (&)[quick::kPlayers], unsigned &) {}
+void after_frame() {}
+void finish() {}
+}
 namespace quick {
 void pads_hook(PadSample (&)[2], unsigned &) {}
 void frame_check() {}
@@ -968,6 +986,7 @@ int run() {
         if (c.budget <= 0) refill(c);
         dispatch(c, 0, 0);
     }
+    online::finish();  // goodbye to the other computers
     quick::finish();  // a quick save or a report that is still being written to the disk
     kernel::dump();
     iop::dump();

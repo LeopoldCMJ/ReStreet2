@@ -76,6 +76,7 @@ else()
         runtime/src/interp.cpp
         recomp/r5900.cpp
         runtime/src/system.cpp
+        runtime/src/netplay.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
@@ -189,6 +190,13 @@ if(NOT EMSCRIPTEN)
     add_executable(ps2trustedtest EXCLUDE_FROM_ALL tests/trusted_shader.cpp)
     target_include_directories(ps2trustedtest PRIVATE runtime/src)
     # the picture pace's hold (runtime/include/ps2/pace.hpp) with made-up games, no game and no runtime needed: ninja ps2pacetest
+    # online play without the game: host and clients on 127.0.0.1, lost and late packets (docs/online.md)
+    add_executable(ps2netplaytest EXCLUDE_FROM_ALL tests/netplay_loop.cpp runtime/src/netplay.cpp)
+    target_include_directories(ps2netplaytest PRIVATE runtime/include)
+    target_link_libraries(ps2netplaytest PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(ps2netplaytest PRIVATE ws2_32)
+    endif()
     add_executable(ps2pacetest EXCLUDE_FROM_ALL tests/pace.cpp)
     target_include_directories(ps2pacetest PRIVATE runtime/include)
     # the lines of the picture each video mode shows (480p must not be cut like a TV picture): ninja ps2displaylinestest

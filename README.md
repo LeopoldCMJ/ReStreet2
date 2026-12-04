@@ -29,6 +29,15 @@ A graphics chip with Vulkan and a processor with AVX2 are required. It is tuned 
 - Graphics: **Options > Graphics** has resolution, picture, full screen and effects. Select + Start (or F1) pauses with the same pages and quick saves.
 - Keyboard: the keys are in `~/.local/share/restreet/keys.ini`, changeable in the pause menu.
 
+## Online
+
+```sh
+./restreet play --host                 # on one computer
+./restreet play --join HOST_ADDRESS    # on the other
+```
+
+Two to four computers, up to four players; the same disc and game mods are needed. See [docs/online.md](docs/online.md).
+
 ## Mods
 
 ```sh
@@ -45,7 +54,7 @@ A graphics chip with Vulkan and a processor with AVX2 are required. It is tuned 
 | `engine/` | the PS2 runtime, recompiler and window (modified MIT code, [ORIGIN.md](engine/ORIGIN.md)) |
 | `game/` | what is particular to this game: code changes, hooks |
 | `tools/` | disc, menu, mod and SDK tools |
-| `docs/` | [SDK](docs/sdk.md), [mods](docs/installing-mods.md), [how it works](docs/how-it-works.md) |
+| `docs/` | [SDK](docs/sdk.md), [mods](docs/installing-mods.md), [how it works](docs/how-it-works.md), [online](docs/online.md) |
 | `AGENTS.md` | rules for coding agents (and people in a hurry) |
 
-Known gaps: online play, other discs and systems, career mode beyond short tests, long sessions on hot laptops. See the issues.
+Known gaps: online play between real computers is untested, other discs and systems, career mode beyond short tests, long sessions on hot laptops. See the issues.

@@ -35,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import restreet_mods  # noqa: E402
+import restreet_online  # noqa: E402
 import restreet_warm_up  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
@@ -152,6 +153,12 @@ def main(argv=None) -> int:
     ap.add_argument("--no-mods", action="store_true", help="ignore DATA_DIR/mods")
     ap.add_argument("--dump-textures", action="store_true", help="record this session's textures for restreet_remaster.py")
     ap.add_argument("--no-warm-up", action="store_true", help="do not prepare on-the-fly code before playing")
+    ap.add_argument("--host", nargs="?", type=int, const=restreet_online.DEFAULT_PORT, metavar="PORT",
+                    help=f"host an online game (TCP and UDP port, default {restreet_online.DEFAULT_PORT}); docs/online.md")
+    ap.add_argument("--join", metavar="ADDRESS[:PORT]", help="join the online game hosted at ADDRESS")
+    ap.add_argument("--computers", type=int, default=2, help="online: computers in the game, the host's included (2 to 4)")
+    ap.add_argument("--players", type=int, default=1, help="online: players on this computer (each with a controller)")
+    ap.add_argument("--delay", type=int, help="online (host): input delay in frames (default: from the round trip)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -233,8 +240,39 @@ def main(argv=None) -> int:
     if a.dump_textures:
         (data / "texture-dump").mkdir(exist_ok=True)
         env["PS2_TEX_DUMP"] = str(data / "texture-dump")
+    online = None
+    if a.host is not None or a.join:
+        if a.host is not None and a.join:
+            log(step="online", error="--host or --join, not both"); return 2
+        if a.dry_run:
+            online = {"env": restreet_online.net_env("host" if a.join is None else "join", 0 if a.join is None else 1,
+                                                     dict(computers=a.computers, port=a.host or 0, delay=a.delay or 3, token=1, owners="0,1,-,-"), a.join or ""),
+                      "card": None, "rtc": 0}
+        else:
+            game = restreet_online.game_identity(Path(a.elf), game_layer)
+            engine = restreet_online.engine_identity(Path(a.exe))
+            say = lambda text: log(step="online", status=text)
+            try:
+                if a.join:
+                    online = restreet_online.join_meeting(a.join, a.players, game, engine, say=say)
+                else:
+                    online = restreet_online.host_meeting(a.host, a.computers, a.players, game, engine, card, delay=a.delay, say=say)
+            except (restreet_online.MeetingError, OSError) as e:
+                log(step="online", error=str(e)); return 2
+        # The game plays with a copy of the host's card, so every computer starts from the same one; your own card is not changed.
+        session = data / "online"
+        session.mkdir(exist_ok=True)
+        card = session / "card.ps2"
+        if online["card"] is not None:
+            card.write_bytes(online["card"])
+        else:
+            card.unlink(missing_ok=True)
+        env.update(online["env"])
+        env.update({k: v for k, v in os.environ.items() if k.startswith("PS2_NET_TEST_")})
     cmd = [a.exe, a.elf, "--disc", str(game_layer), "--patches", str(play / "fe-table.patches"),
            "--memcard", str(card), "--game-dir", str(data / "game"), "--window"]
+    if online:
+        cmd += ["--rtc", str(online["rtc"])]
     if (game_layer / "layer.patches").is_file():
         cmd += ["--patches", str(game_layer / "layer.patches")]
     if a.widescreen:

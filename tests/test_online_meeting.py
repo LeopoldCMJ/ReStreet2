@@ -1,0 +1,86 @@
+"""The meeting before an online game (tools/restreet_online.py): two and three computers on 127.0.0.1, refusals."""
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+import restreet_online as ro  # noqa: E402
+
+
+def run_host(port, computers, players, game, card, out, **kw):
+    try:
+        out["host"] = ro.host_meeting(port, computers, players, game, "e1", card, say=lambda t: None, accept_timeout=20, **kw)
+    except Exception as e:  # noqa: BLE001
+        out["host"] = e
+
+
+class Meeting(unittest.TestCase):
+    port = 47811
+
+    def meet(self, computers, players, joiners, game="g", card=None, delay=None):
+        Meeting.port += 1
+        out, threads = {}, []
+        h = threading.Thread(target=run_host, args=(self.port, computers, players, "g", card, out), kwargs={"delay": delay})
+        h.start()
+        import time
+        time.sleep(0.3)
+        for i, (jp, jg) in enumerate(joiners):
+            def j(i=i, jp=jp, jg=jg):
+                try:
+                    out[i] = ro.join_meeting(f"127.0.0.1:{self.port}", jp, jg, "e2", say=lambda t: None, timeout=20)
+                except Exception as e:  # noqa: BLE001
+                    out[i] = e
+            t = threading.Thread(target=j); t.start(); threads.append(t); time.sleep(0.3)  # in this order
+        for t in threads: t.join(25)
+        h.join(25)
+        return out
+
+    def test_two_computers_get_the_same_start_and_card(self):
+        with tempfile.TemporaryDirectory() as td:
+            card = Path(td, "card.ps2"); card.write_bytes(bytes(range(256)) * 4000)
+            out = self.meet(2, 1, [(1, "g")], card=card)
+        h, c = out["host"], out[0]
+        self.assertEqual(h["env"]["PS2_NET_ROLE"], "host"); self.assertEqual(c["env"]["PS2_NET_ROLE"], "join")
+        for k in ("PS2_NET_TOKEN", "PS2_NET_DELAY", "PS2_NET_OWNERS", "PS2_NET_PEERS", "PS2_NET_PORT"):
+            self.assertEqual(h["env"][k], c["env"][k])
+        self.assertEqual(h["env"]["PS2_NET_OWNERS"], "0,1,-,-")
+        self.assertEqual(c["env"]["PS2_NET_PEER"], "1"); self.assertEqual(c["env"]["PS2_NET_ADDRESS"], "127.0.0.1")
+        self.assertEqual(h["rtc"], c["rtc"]); self.assertEqual(h["card"], c["card"]); self.assertEqual(len(c["card"]), 1024000)
+        self.assertEqual(int(h["env"]["PS2_NET_DELAY"]), 2)  # loopback: the smallest delay
+
+    def test_three_computers_and_ports(self):
+        out = self.meet(3, 2, [(1, "g"), (1, "g")], delay=5)
+        self.assertEqual(out["host"]["env"]["PS2_NET_OWNERS"], "0,0,1,2")
+        self.assertEqual([out[i]["env"]["PS2_NET_PEER"] for i in (0, 1)], ["1", "2"])
+        self.assertEqual(out[1]["env"]["PS2_NET_DELAY"], "5")
+        self.assertIsNone(out[0]["card"])
+
+    def test_other_game_files_are_refused_then_a_good_one_joins(self):
+        out = self.meet(2, 1, [(1, "other"), (1, "g")])
+        self.assertIsInstance(out[0], ro.MeetingError); self.assertIn("same disc", str(out[0]))
+        self.assertEqual(out[1]["env"]["PS2_NET_PEER"], "1")
+
+    def test_too_many_players_is_refused(self):
+        out = self.meet(2, 2, [(3, "g"), (2, "g")])
+        self.assertIn("port", str(out[0])); self.assertEqual(out["host"]["env"]["PS2_NET_OWNERS"], "0,0,1,1")
+
+    def test_addresses_and_delay(self):
+        self.assertEqual(ro.split_address("example.org"), ("example.org", ro.DEFAULT_PORT))
+        self.assertEqual(ro.split_address("10.0.0.2:5000"), ("10.0.0.2", 5000))
+        self.assertEqual(ro.split_address("[::1]:7"), ("::1", 7))
+        self.assertEqual(ro.split_address("[fe80::1]"), ("fe80::1", ro.DEFAULT_PORT))
+        self.assertEqual([ro.choose_delay(r) for r in (1, 30, 60, 500)], [2, 3, 5, 8])
+
+    def test_game_identity_ignores_pictures(self):
+        with tempfile.TemporaryDirectory() as td:
+            elf, layer = Path(td, "elf"), Path(td, "layer"); elf.write_bytes(b"x"); (layer / "textures").mkdir(parents=True)
+            (layer / "FE.VIV").write_bytes(b"a"); a = ro.game_identity(elf, layer)
+            (layer / "textures" / "t.png").write_bytes(b"p"); (layer / "stamp").write_text("s")
+            self.assertEqual(ro.game_identity(elf, layer), a)
+            (layer / "FE.VIV").write_bytes(b"b"); self.assertNotEqual(ro.game_identity(elf, layer), a)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1068,6 +1068,10 @@ bool replay_begin() {
 }
 
 void quick_request(QuickKey key) {
+    if (online::active() && key != QuickKey::report) {  // a state of one computer would leave the others behind
+        quick::notice(4, "Saving and loading states is off in online play");
+        return;
+    }
     unsigned bit = quick::kSave;
     const char *text = "Saving (F5)...";
     if (key == QuickKey::load) {
