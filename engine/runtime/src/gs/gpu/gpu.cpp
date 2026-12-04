@@ -3226,7 +3226,102 @@ bool upload_in_squares(const std::uint32_t *q) {
     return hi - lo < 512;
 }
 
+// Uploads and palette loads that wait may change places when none touches what the other reads or writes: uploads together, then palette loads
+// together, are far fewer commands than one by one (each is a barrier). PS2_GPU_PRE_SORT=0 turns this off.
+Range precise(const PreOp &op) {  // bytes; a palette of 16 x 16 32-bit colours is four blocks, where `range` holds whole pages
+    if (op.clut) {
+        if (op.rec[4] == 0 && (op.rec[3] == PSMCT32 || op.rec[3] == PSMCT24)) {
+            Range r;
+            r.add(static_cast<std::uint64_t>(op.rec[2]) * 256, (static_cast<std::uint64_t>(op.rec[2]) + 4) * 256);
+            return r;
+        }
+        return op.range;
+    }
+    if (op.rec[2] == PSMCT32 && op.x0 == 0 && op.y0 == 0 && op.x1 < 16 && op.y1 < 16) {
+        Range r;
+        r.add(static_cast<std::uint64_t>(op.rec[0]) * 256, (static_cast<std::uint64_t>(op.rec[0]) + 4) * 256);
+        return r;
+    }
+    return op.range;
+}
+
+bool g_pre_direct = true;  // the shader can read a palette from uploaded bytes (a shader from a file may not)
+
+void sort_pre() {
+    static const bool on = os::env("PS2_GPU_PRE_SORT") != "0";
+    const std::size_t n = g_pre.size();
+    if (!on || n < 3 || n > 512 || g_live || hwcache::g_on) return;
+    static std::vector<std::uint32_t> phase;
+    static std::vector<Range> reach;
+    static std::vector<char> whole, dead;
+    phase.assign(n, 0);
+    reach.resize(n);
+    whole.assign(n, 0);
+    dead.assign(n, 0);
+    for (std::size_t j = 0; j < n; ++j) {
+        PreOp &op = g_pre[j];
+        reach[j] = precise(op);
+        if (!op.clut) {
+            const std::uint32_t height = op.y1 - op.y0 + 1;
+            whole[j] = op.rec[6] == 0 && op.rec[9] == 0 && op.rec[7] == op.rec[5] * height;
+            // A picture that a later one replaces entirely, with nothing reading it in between, is not written (a palette's place is reused for
+            // every palette of a player).
+            for (std::size_t i = j; whole[j] && i-- > 0;) {
+                const PreOp &was = g_pre[i];
+                if (was.clut) {
+                    if (was.rec[4] != 2 && reach[i].overlaps(reach[j].lo, reach[j].hi)) break;
+                    continue;
+                }
+                if (dead[i] || !reach[i].overlaps(reach[j].lo, reach[j].hi)) continue;
+                if (whole[i] && was.rec[0] == op.rec[0] && was.rec[1] == op.rec[1] && was.rec[2] == op.rec[2] && was.x0 == op.x0 && was.x1 == op.x1 &&
+                    was.y0 == op.y0 && was.y1 == op.y1)
+                    dead[i] = 1;
+                break;
+            }
+            continue;
+        }
+        if (!g_pre_direct || op.rec[4] != 0 || op.rec[3] != PSMCT32) continue;
+        // A palette that came with an upload still waiting here is read from the uploaded bytes, not from graphics memory (record: 4 = 2, 7 = where,
+        // 8 = pixels of a row and whether it is in the cache; clut_read in gs.wgsl).
+        for (std::size_t i = j; i-- > 0;) {
+            const PreOp &up = g_pre[i];
+            if (up.clut || !reach[i].overlaps(reach[j].lo, reach[j].hi)) continue;
+            const std::uint32_t side = op.rec[6] ? 16u : 8u, rows = op.rec[6] ? 16u : 2u, rrw = up.rec[5];
+            if (whole[i] && up.rec[0] == op.rec[2] && up.rec[2] == PSMCT32 && up.x0 == 0 && up.y0 == 0 && (up.rec[10] & 0xFFu) == 32u && rrw >= side && rrw <= 64u &&
+                up.y1 + 1 >= rows && up.y1 < 32u) {
+                op.rec[4] = 2;
+                op.rec[7] = up.rec[8];
+                op.rec[8] = rrw | (up.rec[10] & 0x80000000u);
+            }
+            break;
+        }
+    }
+    std::uint32_t last_clut = 1, most = 0;
+    for (std::size_t j = 0; j < n; ++j) {
+        if (dead[j]) continue;
+        std::uint32_t p = g_pre[j].clut ? last_clut : 0u;  // even: uploads, odd: palette loads (in their order)
+        for (std::size_t i = 0; i < j; ++i) {
+            if (dead[i] || phase[i] < p) continue;
+            if (g_pre[i].clut == g_pre[j].clut) {
+                if (!g_pre[j].clut && uploads_overlap(g_pre[i], g_pre[j])) p = phase[i] + 2;
+            } else if (!((g_pre[i].clut ? g_pre[i] : g_pre[j]).rec[4] == 2u) && reach[i].overlaps(reach[j].lo, reach[j].hi)) {
+                p = phase[i] + 1;
+            }
+        }
+        phase[j] = p;
+        if (g_pre[j].clut) last_clut = p;
+        most = std::max(most, p);
+    }
+    static std::vector<PreOp> sorted;
+    sorted.clear();
+    for (std::uint32_t p = 0; p <= most; ++p)
+        for (std::size_t j = 0; j < n; ++j)
+            if (!dead[j] && phase[j] == p) sorted.push_back(g_pre[j]);
+    g_pre.swap(sorted);
+}
+
 void emit_pre() {
+    sort_pre();
     std::size_t i = 0;
     while (i < g_pre.size()) {
         const bool clut = g_pre[i].clut;
@@ -5228,6 +5323,7 @@ static bool compile_pipelines() {
     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
     // lists per strip (STRIPS in gs.wgsl, PS2_GPU_STRIPS)
     const bool has_scene = shader_text.empty() || shader_text.find("override SCENE") != std::string::npos;
+    g_pre_direct = shader_text.empty() || shader_text.find("PALETTE_FROM_UPLOAD") != std::string::npos;
     const bool has_taps = shader_text.empty() || shader_text.find("override TAPS") != std::string::npos;
     const auto number = [](const char *name, int low, int high) {
         const std::string v = os::env(name);
@@ -5325,6 +5421,29 @@ static bool compile_pipelines() {
     return true;
 }
 
+// A triangle so small that it lies between the samples draws nothing (a far player is thousands of them). PS2_GPU_CULL=0 turns this off.
+// True only when no sample can be inside: every one is clearly outside an edge. Two-dimensional pieces (one depth) are never dropped here:
+// the shader has rules of its own for them.
+bool g_cull_empty = os::env("PS2_GPU_CULL") != "0";
+
+bool covers_no_sample(const std::uint32_t *rec, float samples) {
+    if (rec[25] == 0 && rec[26] == 0) return false;
+    const double s = samples;
+    const double x0 = u2f(rec[4]) * s, y0 = u2f(rec[5]) * s, x1 = u2f(rec[6]) * s, y1 = u2f(rec[7]) * s, x2 = u2f(rec[8]) * s, y2 = u2f(rec[9]) * s;
+    const double lx = std::ceil(std::min({x0, x1, x2}) - 1e-4), hx = std::floor(std::max({x0, x1, x2}) + 1e-4);
+    const double ly = std::ceil(std::min({y0, y1, y2}) - 1e-4), hy = std::floor(std::max({y0, y1, y2}) + 1e-4);
+    if (lx > hx || ly > hy) return true;
+    if ((hx - lx + 1) * (hy - ly + 1) > 12.0) return false;
+    const double sign = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0) < 0 ? -1.0 : 1.0;
+    for (double y = ly; y <= hy; ++y)
+        for (double x = lx; x <= hx; ++x) {
+            const double a = ((x1 - x) * (y2 - y) - (x2 - x) * (y1 - y)) * sign, b = ((x2 - x) * (y0 - y) - (x0 - x) * (y2 - y)) * sign,
+                         c = ((x0 - x) * (y1 - y) - (x1 - x) * (y0 - y)) * sign;
+            if (a > -1e-3 && b > -1e-3 && c > -1e-3) return false;
+        }
+    return true;
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
@@ -5382,6 +5501,7 @@ void draw(const State &st, const Vertex *v, int count) {
         miny = box[1];
         maxx = box[2];
         maxy = box[3];
+        if (g_cull_empty && covers_no_sample(rec, samples)) return;
         break;
     }
     case 6: {
@@ -5478,7 +5598,10 @@ void draw(const State &st, const Vertex *v, int count) {
             const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
-            if (written(tex) && cache.mip_top) {
+            // The scene pass reads the frame it draws on, strip beside strip, each the place it draws to: one batch with one copy of the frame, not one a strip.
+            const bool strips_of_scene = (key & kSceneKey) && b.key == key && (minx > b.maxx || maxx < b.minx || miny > b.maxy || maxy < b.miny);
+            if (strips_of_scene) {
+            } else if (written(tex) && cache.mip_top) {
                 // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
                 g_why = kWhyTexel;
                 emit_all();

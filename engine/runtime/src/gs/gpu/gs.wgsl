@@ -432,7 +432,7 @@ fn copy_write(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn clut_read(r: u32, k: u32) -> u32 {
     let cbp = data[r + 2u];
     let cpsm = data[r + 3u];
-    if (data[r + 4u] != 0u) {
+    if (data[r + 4u] == 1u) {
         return read_pixel(cpsm, cbp, data[r + 7u], data[r + 8u] * 16u + k, data[r + 9u]);
     }
     var x = k & 7u;
@@ -441,6 +441,13 @@ fn clut_read(r: u32, k: u32) -> u32 {
         let j = (k & ~0x18u) | ((k & 0x08u) << 1u) | ((k & 0x10u) >> 1u);
         x = j & 15u;
         y = j >> 4u;
+    }
+    if (data[r + 4u] == 2u) {  // PALETTE_FROM_UPLOAD: straight from the bytes of the upload that brought it (gpu.cpp, sort_pre)
+        let bit = (y * (data[r + 8u] & 0x7FFFFFFFu) + x) * 32u;
+        if ((data[r + 8u] & 0x80000000u) != 0u) {
+            return cache_bits_at(data[r + 7u], bit, 32u);
+        }
+        return bits_at(data[r + 7u], bit, 32u);
     }
     return read_pixel(cpsm, cbp, 1u, x, y);
 }
