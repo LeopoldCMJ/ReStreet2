@@ -73,6 +73,15 @@ class Meeting(unittest.TestCase):
         self.assertEqual(ro.split_address("[fe80::1]"), ("fe80::1", ro.DEFAULT_PORT))
         self.assertEqual([ro.choose_delay(r) for r in (1, 30, 60, 500)], [2, 4, 6, 12])
 
+    def test_simulated_networks_match_the_engine(self):
+        import re
+        src = (Path(__file__).resolve().parent.parent / "engine/runtime/src/netplay.cpp").read_text()
+        engine = {m[0]: (int(m[1]), int(m[2])) for m in re.findall(r'\{"([a-z-]+)", (\d+), (\d+), \d+, \d+, \d+\}', src)}
+        self.assertEqual(engine, ro.TEST_PROFILES)
+        self.assertEqual(ro.simulated_rtt_ms({"PS2_NET_TEST_PROFILE": "mobile"}), 160)
+        self.assertEqual(ro.simulated_rtt_ms({"PS2_NET_TEST_LAG_MS": "20"}), 40)
+        self.assertEqual(ro.simulated_rtt_ms({}), 0)
+
     def test_game_identity_ignores_pictures(self):
         with tempfile.TemporaryDirectory() as td:
             elf, layer = Path(td, "elf"), Path(td, "layer"); elf.write_bytes(b"x"); (layer / "textures").mkdir(parents=True)

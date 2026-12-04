@@ -310,7 +310,7 @@ class Party:
                 owners += [str(i)] * m.players
             owners += ["-"] * (4 - len(owners))
             worst = max((m.rtt() for m in self.members), default=-1)
-            delay = self.fixed_delay or ro.choose_delay(max(worst, 1))
+            delay = self.fixed_delay or ro.choose_delay(max(worst, 1) + ro.simulated_rtt_ms())
             token, rtc = secrets.randbelow(1 << 31) + 1, int(time.time())
             data = Path(self.card).read_bytes() if self.card and Path(self.card).is_file() else None
             packed = base64.b64encode(zlib.compress(data, 6)).decode() if data else None

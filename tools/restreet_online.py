@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import secrets
 import socket
 import time
@@ -44,6 +45,20 @@ def game_identity(elf: Path, layer: Path) -> str:
 
 def engine_identity(exe: Path) -> str:
     return hashlib.sha256(Path(exe).read_bytes()).hexdigest()
+
+
+# The simulated networks of engine/runtime/src/netplay.cpp (kProfiles): name -> one-way lag, jitter (ms). tests/test_online_meeting.py
+# checks that both tables agree.
+TEST_PROFILES = {"lan": (1, 1), "wifi": (12, 8), "bad-wifi": (30, 40), "far": (75, 10), "mobile": (45, 35), "slow": (25, 5), "awful": (110, 80)}
+
+
+def simulated_rtt_ms(env=None) -> float:
+    """The worst round trip a simulated network (PS2_NET_TEST_*) adds: the lobby's pings go over TCP and do not meet it."""
+    env = os.environ if env is None else env
+    lag, jitter = TEST_PROFILES.get(env.get("PS2_NET_TEST_PROFILE", ""), (0, 0))
+    lag = int(env.get("PS2_NET_TEST_LAG_MS", lag) or 0)
+    jitter = int(env.get("PS2_NET_TEST_JITTER_MS", jitter) or 0)
+    return 2.0 * (lag + jitter)
 
 
 def choose_delay(rtt_ms: float) -> int:
