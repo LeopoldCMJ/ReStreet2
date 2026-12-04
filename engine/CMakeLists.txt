@@ -119,7 +119,7 @@ else()
         # (runtime/src/ee_live.cpp, docs/ee-live.md): the translator is the one of the eerecomp tool, and the headers its output includes
         # are embedded in the runner as well.
         target_sources(ps2runtime PRIVATE recomp/eerecomp_gen.cpp recomp/codegen.cpp recomp/analysis.cpp recomp/elf.cpp recomp/snr2.cpp)
-        foreach(entry "cpu:Cpu" "fpu:Fpu" "vu:Vu" "vu_ops:VuOps" "memory:Memory" "mmi:Mmi" "generated:Generated" "ee_live_abi:EeLiveAbi")
+        foreach(entry "cpu:Cpu" "fpu:Fpu" "vu:Vu" "vu_ops:VuOps" "vu_kernels:VuKernels" "memory:Memory" "mmi:Mmi" "generated:Generated" "ee_live_abi:EeLiveAbi")
             string(REPLACE ":" ";" pair "${entry}")
             list(GET pair 0 hdr)
             list(GET pair 1 sym)
@@ -330,6 +330,14 @@ if(NOT EMSCRIPTEN)
     target_include_directories(ps2vucliptest PRIVATE runtime/include)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
         target_compile_options(ps2vucliptest PRIVATE -msse4.1)
+    endif()
+    # the eight-lane helpers of the hand-written VU1 loop kernels (ps2/vu_kernels.hpp) against the helpers of the generated code,
+    # lane by lane on edge and random values, no game needed: ninja ps2vukernelstest
+    add_executable(ps2vukernelstest EXCLUDE_FROM_ALL tests/test_vu_kernels.cpp)
+    target_include_directories(ps2vukernelstest PRIVATE runtime/include)
+    target_compile_definitions(ps2vukernelstest PRIVATE PS2_VU_INT_CLAMP=1)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+        target_compile_options(ps2vukernelstest PRIVATE -mavx2)
     endif()
     # the decode cache's blocks (runtime/src/gs/gpu/gpu.cpp, for_cells) against the drawing program's address tables, no game needed: ninja ps2decodecachetest
     add_executable(ps2decodecachetest EXCLUDE_FROM_ALL tests/decode_cache.cpp)

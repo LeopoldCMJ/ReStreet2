@@ -42,6 +42,44 @@ std::uint32_t word(const std::vector<std::uint8_t> &code, std::uint32_t at) {
 
 std::string label(std::uint32_t pc) { return std::format("L_{:04X}", pc); }
 
+// Hand-written kernels for the hottest loops (runtime/include/ps2/vu_kernels.hpp): at the head of the loop
+// of the program with this key (`at` bytes after its entry; a VU1 key does not hold the address, so the place is counted from the
+// entry), the body calls the kernel when it falls into the loop, before the loop's first instruction. The kernel runs most of the
+// loop and hands the rest to the code that follows. It relies on the body's local names (shadows nX, integer registers iX, the
+// FlagPipeV `fl`) and on the body being a template on kSticky; a program that does not come out that way gets no call.
+struct LoopKernel {
+    std::uint64_t key;
+    std::uint32_t at;
+    const char *call;
+};
+#define PS2_SKIN_LOCALS "n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n14, n15, n16, n17, n21, nacc, n12, n13, n18, n19, n20, n22, n23, n24, n25, n26, n27, n28, n29, i1, i4, i5, i9, i10, i11, i13"
+constexpr LoopKernel kLoopKernels[] = {
+    {0xC1245A2613AA7924ull, 0x558u, "ps2::vuk::skin_loop(r, mem, fl, 490u, ps2::vuk::SkinLocals{" PS2_SKIN_LOCALS "})"},
+    {0xC1245A2613AA7924ull, 0xC68u, "ps2::vuk::skin_loop(r, mem, fl, 843u, ps2::vuk::SkinLocals{" PS2_SKIN_LOCALS "})"},
+};
+#undef PS2_SKIN_LOCALS
+constexpr const char *kKernelMark = "    /*loop kernel ";
+
+// The marks the body got at its loop heads become kernel calls when the body has what they need, else they go.
+void place_kernels(std::string &o, bool usable) {
+    for (std::size_t at; (at = o.find(kKernelMark)) != std::string::npos;) {
+        const std::size_t end = o.find("*/\n", at);
+        const std::size_t index = std::stoul(o.substr(at + std::strlen(kKernelMark), end - at - std::strlen(kKernelMark)));
+        std::string call = kLoopKernels[index].call;
+        bool ok = usable;
+        // every local the call names must be declared in the body
+        const std::size_t open = call.find('{'), close = call.find('}');
+        for (std::size_t from = open + 1; ok && from < close;) {
+            const std::size_t to = std::min(call.find(',', from), close);
+            std::string name = call.substr(from, to - from);
+            name.erase(0, name.find_first_not_of(' '));
+            ok = o.find((name[0] == 'i' ? "std::uint16_t " : "v4u ") + name + " = ") != std::string::npos;
+            from = to + 1;
+        }
+        o.replace(at, end + 3 - at, ok ? std::format("    if constexpr (!kSticky) {};\n", call) : std::string());
+    }
+}
+
 const char *const kLane = "xyzw";
 
 bool lane(unsigned dest, int i) { return dest & (8u >> i); }
@@ -1079,6 +1117,9 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (!in.count(next_pc)) o += std::format("}}{}vu::interpret(1, {});\n    return;\n", meet(pc, next_pc), addr(resume));
             else o += std::format("}}{}{}goto {};\n", meet(pc, next_pc), edge(next_pc), label(next_pc));
         }
+        if (p.unit == 1 && !split_slot.count(pc))
+            for (std::size_t k = 0; k < std::size(kLoopKernels); ++k)
+                if (kLoopKernels[k].key == p.key && ((pc - p.entry) & kMask) == kLoopKernels[k].at) o += std::format("{}{}*/\n", kKernelMark, k);
         o += std::format("{}: {{ {}{}{}", split_slot.count(pc) ? std::format("LF_{:04X}", pc) : label(pc), stop, pro, qread);
         o += body;
         const int lower_write = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
@@ -1138,12 +1179,14 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     }
     // Keep VI state in the register file for VU0 early-stop/budget exits.
     if (p.unit == 0) return o;
+    if (!late_flags) place_kernels(o, false);
     if (!lazy) {
         // the clean-up at once (see `worth` above): every operand and every result goes through the whole vfix
         for (const auto &[from, to] : std::initializer_list<std::pair<const char *, const char *>>{
                  {"vaddd(", "vaddn("}, {"vsubd(", "vsubn("}, {"vmuld(", "vmuln("}, {"vmaddd(", "vmaddn("}, {"vmsubd(", "vmsubn("}, {"vshadow(", "vshadow_eager("}, {"vqd(", "vqd_eager("}})
             replace_all(o, from, to);
         o = local_vi(o);
+        place_kernels(o, false);  // the kernels compute as the late clean-up does
         if (sticky_split) {
             o.replace(0, head.size(), std::format("template <bool kSticky>\nstatic void {}_s(Vu0Regs &r, std::uint8_t *mem) {{\n", name));
             o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem) {{ {0}_s<true>(r, mem); }}\n\n", name);
@@ -1152,6 +1195,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         return o;
     }
     o = local_vi(o);
+    place_kernels(o, sticky_split);
     if (sticky_split) o.insert(0, "template <bool kSticky>\n");
     replace_all(o, "vu::interpret(1, ", "vhop(hop, ");
     if (any_arith) {
@@ -1178,7 +1222,8 @@ namespace ps2::vurecomp {
 // Bump this when the generated code changes in a way the headers do not show (a change in this file): libraries made earlier
 // are then left alone and built again (vu_live.cpp). 16: VU1 programs keyed by program_key_moved, with the shift `sh` in them.
 // 17: a read of Q decided from the program's own pairs only (q_read_kind with the entry), so one key always means one result.
-const char *const kGeneratorVersion = "vurecomp 18";
+// 19: hand-written loop kernels (kLoopKernels, ps2/vu_kernels.hpp).
+const char *const kGeneratorVersion = "vurecomp 19";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
@@ -1294,7 +1339,7 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
     std::map<std::size_t, std::string> files;
     for (std::size_t i = 0; i < programs.size(); ++i) files[programs[i].group] += bodies[i];
     for (const auto &[group, bodies_text] : files) {
-        std::string text = "#include \"ps2/vu_ops.hpp\"\n#include <cstdio>\n\nnamespace gen {\n\nusing namespace ps2;\nusing namespace ps2::vuops;\n\n";
+        std::string text = "#include \"ps2/vu_ops.hpp\"\n#include \"ps2/vu_kernels.hpp\"\n#include <cstdio>\n\nnamespace gen {\n\nusing namespace ps2;\nusing namespace ps2::vuops;\n\n";
         text += bodies_text;
         text += "}\n";
         put(std::format("vu1_{:03}.cpp", group), text);

@@ -11,6 +11,14 @@
 
 The program is the PAL release; its code addresses are used throughout. Code the analysis cannot see ahead is compiled while playing, which needs clang then too.
 
+## Vector unit programs
+
+VU1 programs are turned into C++ by `engine/recomp/vurecomp_gen.cpp` and compiled while playing. The hottest loop, the vertex loop of
+the EAGL skinning program (key C1245A2613AA7924), also has a hand-written kernel in `ps2/vu_kernels.hpp`: eight vertices per AVX2
+register, the same float operations lane by lane, so the results are the same bits. The generated code calls it at the loop head and
+finishes the last vertex itself. `PS2_VU_KERNELS=0` turns it off. Checks: `ninja ps2vukernelstest` (no game data) and
+`tools/vu1_native.py` on calls captured with `PS2_VU1_DUMP` (400 of 400 the same; 2.06 against 2.72 us per call on a Core Ultra 7 155H on battery).
+
 ## Picture effects
 
 Before the score is drawn the game tints the finished 3D picture with one full-screen sprite that reads the frame onto itself. That sprite gets its own draw program
