@@ -197,6 +197,8 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2netplaytest PRIVATE ws2_32)
     endif()
+    # the Online page's code entry and the game's side of the launcher's control port, without a window
+    add_executable(ps2codeentrytest EXCLUDE_FROM_ALL tests/code_entry.cpp)
     add_executable(ps2pacetest EXCLUDE_FROM_ALL tests/pace.cpp)
     target_include_directories(ps2pacetest PRIVATE runtime/include)
     # the lines of the picture each video mode shows (480p must not be cut like a TV picture): ninja ps2displaylinestest
