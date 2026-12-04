@@ -50,6 +50,8 @@ extern "C" int __llvm_profile_write_file(void);
 
 #include "keymap.hpp"
 #include "quickmenu.hpp"
+#include "code_entry.hpp"
+#include "lobby_link.hpp"
 #include "controllers.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
@@ -174,6 +176,19 @@ std::atomic<bool> g_menu_hold{false};
 std::string g_key_note;  // the keys page's message line: what the last change did
 int g_choice_rows = 0;      // rows of the open page of choices
 bool g_choice_mods = false;  // it is the list of mods, not the graphics page
+bool g_choice_online = false;  // it is the Online page (docs/online.md): the lobby the launcher keeps, through g_lobby
+lobby::Link g_lobby;           // the launcher's control port (RESTREET_LOBBY); not available when the game was started by hand
+std::uint64_t g_lobby_shown = 0;  // the lobby state the page shows
+std::string g_lobby_note;      // the page's own message ("Code copied"); the launcher's status comes with the state
+CodeEntry g_code;              // the code typed on the page
+bool g_code_editing = false;   // the code row takes the keys
+enum class OnlineAction { none, host, join, copy_internet, copy_local, start, leave };
+struct OnlineRow {
+    std::string label, value, note;
+    OnlineAction action = OnlineAction::none;
+};
+std::vector<OnlineRow> online_rows();
+void stop_code_editing();
 bool g_menu_direct = false;  // the graphics page was opened from the game's own menu: back leaves to the game
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
@@ -1132,7 +1147,10 @@ void menu_paint(bool show_again) {
             static const char *const kSharp[] = {"Soft", "Sharp", "Sharpest"};
             const auto on = [](bool b) { return std::string(b ? "On" : "Off"); };
             v.choices_title = "GRAPHICS";
-            if (g_choice_mods) {
+            if (g_choice_online) {
+                v.choices_title = "ONLINE";
+                for (const OnlineRow &r : online_rows()) v.choices.push_back({r.label, r.value, r.note});
+            } else if (g_choice_mods) {
                 v.choices_title = g_mods.empty() ? "NO MODS INSTALLED" : "MODS";
                 for (const Mod &m : g_mods) v.choices.push_back({m.title, on(m.on), g_mods_changed ? "Used when the game starts the next time." : m.folder});
             } else v.choices = {
@@ -1219,6 +1237,7 @@ void open_menu(const char *why) {
 
 void close_menu(const char *why) {
     if (!g_menu.is_open()) return;
+    stop_code_editing();
     g_menu.close();
     g_menu_direct = false;
     for (bool &block : g_block_input) block = true;
@@ -1394,6 +1413,7 @@ constexpr int kGraphicsRows = 8;
 
 void open_choices(bool mods) {
     g_choice_mods = mods;
+    g_choice_online = false;
     if (mods) read_mods();
     g_choice_rows = mods ? static_cast<int>(g_mods.size()) : kGraphicsRows;
     g_menu.show_graphics(g_choice_rows);
@@ -1430,6 +1450,173 @@ void graphics_row(int row, int step) {
     }
 }
 
+// --- the Online page ---------------------------------------------------------------------------------------------------------
+
+int local_players() {  // the players who have a controller (or the keyboard) on the controllers page, at least one
+    int n = 0;
+    for (int p = 0; p < g_players; ++p) n += g_seats.at(p) >= 0 || g_keyboard_seat == p;
+    return std::max(n, 1);
+}
+
+std::vector<OnlineRow> online_rows() {
+    std::vector<OnlineRow> rows;
+    if (!g_lobby.available()) {
+        rows.push_back({"Online play needs the launcher", "", "Start the game with ./restreet play to host or join.", OnlineAction::none});
+        return rows;
+    }
+    const lobby::State st = g_lobby.state();
+    const std::string status = !g_lobby_note.empty() ? g_lobby_note : !st.status.empty() ? st.status : "Not in a lobby";
+    rows.push_back({status, "", "", OnlineAction::none});
+    if (st.role == "none") {
+        rows.push_back({"Host a lobby", "", "Friends join with the code this shows.", OnlineAction::host});
+        rows.push_back({"Join with a code", g_code.shown(),
+                        g_code_editing ? "Type it (Ctrl+V pastes) or Up / Down / Left / Right; Enter joins, Esc stops."
+                                       : "Enter or Cross, then type the host's code.", OnlineAction::join});
+        return rows;
+    }
+    if (st.role == "joining") {
+        rows.push_back({"Stop joining", "", "", OnlineAction::leave});
+        return rows;
+    }
+    const bool host = !st.members.empty() && st.members[0].me;
+    if (!st.code_internet.empty()) rows.push_back({"Code for the internet", st.code_internet, "Enter copies it.", OnlineAction::copy_internet});
+    if (!st.code_local.empty()) rows.push_back({"Code for this network", st.code_local, "Enter copies it.", OnlineAction::copy_local});
+    for (const lobby::Member &m : st.members) {
+        std::string value = std::to_string(m.players) + (m.players == 1 ? " player" : " players");
+        if (m.rtt >= 0) value += ", " + std::to_string(m.rtt) + " ms";
+        rows.push_back({m.name + (m.me ? " (you)" : ""), value, m.ports.empty() ? "" : "Controller ports " + m.ports + ".", OnlineAction::none});
+    }
+    if (host && st.role != "online")
+        rows.push_back({"Start online game", "", st.can_start ? "Every computer starts the game again at the title, together." : "Needs 2 to 4 computers, 4 players at most.",
+                        OnlineAction::start});
+    rows.push_back({host ? "Close the lobby" : "Leave the lobby", "", st.role == "online" ? "Ends the online game for everyone." : "", OnlineAction::leave});
+    return rows;
+}
+
+void open_online() {
+    g_choice_mods = false;
+    g_choice_online = true;
+    g_code_editing = false;
+    if (g_lobby.available()) g_lobby.send("players\t" + std::to_string(local_players()));
+    g_choice_rows = static_cast<int>(online_rows().size());
+    g_menu.show_graphics(g_choice_rows);
+    g_lobby_shown = g_lobby.version();
+}
+
+void refresh_online() {  // the lobby changed: new rows, same highlight
+    g_choice_rows = static_cast<int>(online_rows().size());
+    g_menu.set_rows(g_choice_rows);
+    g_lobby_shown = g_lobby.version();
+    menu_paint(true);
+}
+
+void stop_code_editing() {
+    if (!g_code_editing) return;
+    g_code_editing = false;
+    SDL_StopTextInput();
+}
+
+void online_row(int row) {
+    const std::vector<OnlineRow> rows = online_rows();
+    if (row < 0 || row >= static_cast<int>(rows.size())) return;
+    const lobby::State st = g_lobby.state();
+    g_lobby_note.clear();
+    switch (rows[static_cast<std::size_t>(row)].action) {
+    case OnlineAction::none: break;
+    case OnlineAction::host: g_lobby.send("host\t" + std::to_string(local_players())); break;
+    case OnlineAction::join:
+        g_code_editing = true;
+        SDL_StartTextInput();
+        break;
+    case OnlineAction::copy_internet: case OnlineAction::copy_local:
+        SDL_SetClipboardText((rows[static_cast<std::size_t>(row)].action == OnlineAction::copy_internet ? st.code_internet : st.code_local).c_str());
+        g_lobby_note = "Code copied: paste it to your friends";
+        break;
+    case OnlineAction::start: g_lobby.send("start"); break;
+    case OnlineAction::leave: g_lobby.send("leave"); break;
+    }
+    refresh_online();
+}
+
+void join_with_code() {
+    if (!g_code.complete()) {
+        g_lobby_note = "A code has 12 letters and digits";
+        refresh_online();
+        return;
+    }
+    stop_code_editing();
+    g_lobby.send("join\t" + g_code.letters + "\t" + std::to_string(local_players()));
+    refresh_online();
+}
+
+// keys and buttons while the code row takes them
+bool code_event(const SDL_Event &e) {
+    switch (e.type) {
+    case SDL_TEXTINPUT:
+        for (const char *c = e.text.text; *c; ++c) g_code.type(*c);
+        refresh_online();
+        return true;
+    case SDL_KEYDOWN: {
+        const SDL_Scancode k = e.key.keysym.scancode;
+        const bool ctrl = (e.key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) != 0;
+        if (ctrl && k == SDL_SCANCODE_V) {
+            if (char *text = SDL_GetClipboardText()) {
+                g_code.paste(text);
+                SDL_free(text);
+            }
+        } else if (k == SDL_SCANCODE_BACKSPACE) g_code.backspace();
+        else if (k == SDL_SCANCODE_LEFT) g_code.left();
+        else if (k == SDL_SCANCODE_RIGHT) g_code.right();
+        else if (k == SDL_SCANCODE_UP) g_code.up();
+        else if (k == SDL_SCANCODE_DOWN) g_code.down();
+        else if (k == SDL_SCANCODE_RETURN || k == SDL_SCANCODE_KP_ENTER) { if (!e.key.repeat) join_with_code(); return true; }
+        else if (k == SDL_SCANCODE_ESCAPE) stop_code_editing();
+        refresh_online();
+        return true;
+    }
+    case SDL_KEYUP: case SDL_TEXTEDITING: case SDL_CONTROLLERBUTTONUP: return true;
+    case SDL_CONTROLLERBUTTONDOWN:
+        switch (e.cbutton.button) {
+        case SDL_CONTROLLER_BUTTON_DPAD_UP: g_code.up(); break;
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: g_code.down(); break;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: g_code.left(); break;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: g_code.right(); break;
+        case SDL_CONTROLLER_BUTTON_A: join_with_code(); return true;
+        case SDL_CONTROLLER_BUTTON_B: stop_code_editing(); break;
+        case SDL_CONTROLLER_BUTTON_X: g_code.backspace(); break;
+        default: break;
+        }
+        refresh_online();
+        return true;
+    default: return false;
+    }
+}
+
+// once a frame of the window: the lobby's news, and the launcher asking the game to end so that it starts it again
+void lobby_tick() {
+    if (!g_lobby.available()) return;
+    static bool quitting = false;
+    std::string reason;
+    if (!quitting && g_lobby.quit_requested(reason)) {
+        quitting = true;
+        std::fprintf(stderr, "[online] the launcher starts the game again (%s): the memory card is written, the game ends\n", reason.c_str());
+        ps2::flush_memory_card();
+        ps2::halt("the launcher starts the game again");
+        close_menu("the launcher starts the game again");
+        return;
+    }
+    static bool noted = false;
+    if (!noted && g_window) {  // the last online game ended: the page says why
+        noted = true;
+        if (const char *note = std::getenv("RESTREET_LOBBY_NOTE"); note && *note) {
+            open_menu("the last online game ended");
+            open_online();
+            menu_paint(true);
+        }
+    }
+    if (g_menu.is_open() && g_choice_online && g_menu.on_graphics_page() && g_lobby.version() != g_lobby_shown) refresh_online();
+}
+
 // what an entry does; step is -1 or 1 for left and right (Enter and a click go forward)
 void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
@@ -1451,7 +1638,9 @@ void menu_command(quickmenu::Command c, int step) {
     case Command::fullscreen: toggle_fullscreen(); break;
     case Command::graphics: open_choices(false); break;
     case Command::mods: open_choices(true); break;
+    case Command::online: open_online(); break;
     case Command::graphics_row:
+        if (g_choice_online) { online_row(g_menu.key_row()); return; }
         if (g_choice_mods) toggle_mod(g_menu.key_row());
         else graphics_row(g_menu.key_row(), step);
         break;
@@ -1556,7 +1745,10 @@ bool menu_event(const SDL_Event &e) {
         }
         return false;
     }
-    const auto side = [](int step) { menu_command(g_menu.side(), step); };
+    if (g_code_editing && g_choice_online && g_menu.on_graphics_page() && code_event(e)) return true;
+    const auto side = [](int step) {
+        if (!g_choice_online) menu_command(g_menu.side(), step);  // (left and right do nothing on the Online page: no row is a value)
+    };
     const auto move = [](int step) {
         g_menu.move(step);
         menu_paint(true);
@@ -1761,6 +1953,7 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < g_players; ++port) poll_port(port);
     show_notice();
+    lobby_tick();
     if (g_page_lit && g_menu.is_open() && g_menu.on_controllers_page()) {  // a lit row goes dark again
         static Uint32 painted = 0;
         if (SDL_GetTicks() - painted > 100) {
@@ -2477,6 +2670,8 @@ void watchdog() {
 #endif
 
 int run_window(const std::function<int()> &emulate) {
+    if (g_lobby.start_from_env())  // started by the launcher: its lobby is on the Online page, and an online game's end goes back to it
+        ps2::g_options.on_online_end = [](const std::string &why) { g_lobby.send("ended\t" + why); };
     ps2::init_graphics();
     g_gpu_present = attach_gpu();
     std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");

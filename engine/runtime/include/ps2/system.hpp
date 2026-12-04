@@ -65,6 +65,8 @@ struct Options {
     std::function<void(const std::string &name, const std::uint8_t *code, std::size_t size)> on_vu_program;
     std::string memcard_path;
     std::function<void()> on_memcard_saved;
+    // the online game ended (online.inc): the launcher's lobby takes over and starts the game again; without it the game stops
+    std::function<void(const std::string &why)> on_online_end;
     std::string save_state_path;
     std::uint64_t save_state_frame = 0;
     // for the keys of a window run (F5, F8, F9; docs/play-keys.md)

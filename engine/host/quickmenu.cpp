@@ -8,11 +8,11 @@
 namespace quickmenu {
 namespace {
 
-constexpr int kEntries = 9;
-constexpr Command kCommands[kEntries] = {Command::resume, Command::graphics, Command::controllers, Command::mods, Command::save,
-                                         Command::load,   Command::keys,     Command::change_keys, Command::quit};
+constexpr int kEntries = 10;
+constexpr Command kCommands[kEntries] = {Command::resume, Command::graphics, Command::controllers, Command::online, Command::mods,
+                                         Command::save,   Command::load,     Command::keys,        Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "", "F3", "", "F5", "F8", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "", "F3", "", "", "F5", "F8", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -132,6 +132,7 @@ std::string entry_text(int i, const Values &, bool quit_armed) {
     case Command::load: return "Quick load";
     case Command::graphics: return "Graphics";
     case Command::mods: return "Mods";
+    case Command::online: return "Online";
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
     case Command::quit: return quit_armed ? "Really quit?  Enter / Cross again" : "Quit the game";
@@ -149,6 +150,11 @@ void Menu::show_graphics(int rows) {
     graphics_rows_ = rows;
     capturing_ = false;
     selected_ = 0;
+}
+
+void Menu::set_rows(int rows) {
+    graphics_rows_ = rows;
+    selected_ = std::min(selected_, rows);  // (row `rows` is Back)
 }
 
 void Menu::show_controllers() {
@@ -218,7 +224,7 @@ Command Menu::choose() {
         return Command::none;
     }
     const Command c = kCommands[selected_];
-    if (c == Command::graphics || c == Command::mods) return c;  // (the window opens the page: it knows how many rows there are)
+    if (c == Command::graphics || c == Command::mods || c == Command::online) return c;  // (the window opens the page: it knows how many rows there are)
     if (c == Command::controllers) {
         show_controllers();
         return c;

@@ -18,6 +18,7 @@ enum class Command {
     graphics,      // the main menu's entry that opens the graphics page
     graphics_row,  // graphics page: the highlighted row goes to its next value
     controllers,   // the main menu's entry that opens the controllers page
+    online,        // the main menu's entry that opens the Online page (a page of choices, like graphics)
     change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
     key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
     key_defaults   // keys page: put back the default keys (asked once, like Quit)
@@ -77,6 +78,7 @@ public:
     bool on_controllers_page() const { return page_ == Page::controllers; }
     bool on_graphics_page() const { return page_ == Page::graphics; }
     void show_graphics(int rows);                        // opens the page (the menu is open)
+    void set_rows(int rows);                             // the page of choices now has this many rows (the highlight stays)
     void show_controllers();                             // opens the page (the menu is open)
     bool on_keys_page() const { return page_ == Page::keys; }
     void set_key_rows(int count) { key_rows_ = count; }  // how many lines the page has (the window knows)

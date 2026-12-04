@@ -6,6 +6,21 @@
 namespace online {
 
 net::Session *g_session = nullptr;
+
+// The online game is over for this computer. With the launcher's lobby (window.cpp), the game says why and waits to be started again
+// (the frame never ends, so no computer plays on alone); without it, it stops.
+void end_online(const std::string &why) {
+    quick::notice(4, "Online play ended: " + why);
+    if (!g_options.on_online_end) {
+        halt("online play ended: " + why);
+        return;
+    }
+    g_options.on_online_end(why);
+    while (!g_halted.load()) {
+        if (g_options.keep_alive) g_options.keep_alive();  // one thread: the window's messages (and the launcher's quit) still come
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
 bool g_tried = false;
 bool g_first = true;
 PadSample g_last[quick::kPlayers];
@@ -45,8 +60,7 @@ net::Session *session() {
     auto *s = new net::Session;
     if (!s->start(config, why)) {
         delete s;
-        quick::notice(4, "Online play: " + why);
-        halt("online play: " + why);
+        end_online("cannot start: " + why);
         return nullptr;
     }
     g_session = s;
@@ -81,8 +95,7 @@ void exchange(PadSample (&pads)[quick::kPlayers], unsigned &apply) {
     std::string why;
     const net::Wait w = s->exchange(g_frames, local, frame, waiting, why);
     if (w == net::Wait::ended) {
-        quick::notice(4, "Online play ended: " + why);
-        halt("online play ended: " + why);
+        end_online(why);
         return;
     }
     if (w != net::Wait::ready) return;  // the window was closed
