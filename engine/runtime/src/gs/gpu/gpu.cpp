@@ -3456,11 +3456,25 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     if (g_tex_overrides_enabled || g_tex_dump_enabled) {
         for (std::uint64_t at = op.range.lo & ~8191ull; at < op.range.hi; at += 8192) g_mirrored[(at >> 13) & 511u] = false;
         if (op.range.lo < op.range.hi) {
-            const std::uint32_t b0 = static_cast<std::uint32_t>(op.range.lo >> 8) & 0x3FFFu;
-            const std::uint32_t b1 = static_cast<std::uint32_t>((op.range.hi - 1) >> 8) & 0x3FFFu;
-            for (std::uint32_t b = b0; b <= b1; ++b) {
+            // exactly the 256-byte blocks the upload writes: its range is whole pages, and what lies beside it there keeps its name
+            const auto forget = [&](std::uint32_t b) {
                 g_dbp_tex_key[b] = 1ull;
                 if (im.done == 0 || b != im.dbp) g_upload_rect[b] = {};
+            };
+            if (g_swizzle.empty()) {
+                for (std::uint64_t at = op.range.lo; at < op.range.hi; at += 256) forget(static_cast<std::uint32_t>(at >> 8) & 0x3FFFu);
+            } else {
+                std::uint32_t f[5];
+                fmt_words(im.dpsm, im.dbp, im.dbw, f);
+                const std::uint32_t pws = f[3] & 15u, phs = (f[3] >> 4) & 15u, nbit = (f[3] >> 10) & 1u;
+                const std::uint32_t across = im.dpsm == PSMT4 ? 32u : im.dpsm == PSMT8 || im.dpsm == PSMCT16 || im.dpsm == PSMCT16S ? 16u : 8u;
+                const std::uint32_t down = im.dpsm == PSMT4 || im.dpsm == PSMT8 ? 16u : 8u;
+                for (std::uint32_t y = op.y0 / down * down; y <= op.y1; y += down)
+                    for (std::uint32_t x = op.x0 / across * across; x <= op.x1; x += across) {
+                        const std::uint32_t n = g_swizzle[f[2] + ((y & ((1u << phs) - 1u)) << pws) + (x & ((1u << pws) - 1u))];
+                        const std::uint32_t a = (f[0] + (y >> phs) * f[1] * 8192u + (x >> pws) * 8192u + (n >> nbit)) & (kMemorySize - 1u);
+                        forget(a >> 8);
+                    }
             }
             if (im.done == 0 && im.dsax == 0 && im.dsay == 0) g_upload_rect[im.dbp] = {im.rrw, im.total / im.rrw, im.dbw, im.dpsm};
         }
