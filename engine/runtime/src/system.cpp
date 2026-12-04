@@ -122,6 +122,7 @@ std::int64_t g_given = 0;
 std::vector<Event> g_events;
 std::atomic<bool> g_halted{false};  // set by the window thread when it is closed, read by the emulation thread (and the vector unit loops)
 std::string g_halt_reason;
+bool g_halt_failed = false;
 std::uint64_t g_frames = 0;
 std::uint64_t g_iop_synced = 0;
 bool g_state_request = false;
@@ -441,7 +442,7 @@ void idle(Cpu &c) {
     if (gif::path1_live() && gs::path1_may_interrupt() && gif::deliver_path1_live()) return;
     std::uint64_t next = next_event_time();
     if (next == UINT64_MAX && iop::idle()) {
-        halt("deadlock: every thread waits and no event is pending");
+        fail("deadlock: every thread waits and no event is pending");
         return;
     }
     next = std::min(next, now() + kEeClock / 2000);
@@ -519,6 +520,11 @@ void halt(const std::string &reason) {
     if (!g_halted) std::fprintf(stderr, "[ee] halted: %s\n", reason.c_str());
     g_halted = true;
     g_halt_reason = reason;
+}
+
+void fail(const std::string &reason) {
+    if (!g_halted) g_halt_failed = true;
+    halt(reason);
 }
 
 bool halted() { return g_halted; }
@@ -964,7 +970,7 @@ int run() {
             g_state_operation.store(0, std::memory_order_release);
             if (complete) complete(loading, success);
             // A malformed state may have partially replaced machine memory.
-            if (loading && !success) halt("Quick load failed. Reload the player to continue safely.");
+            if (loading && !success) fail("Quick load failed. Reload the player to continue safely.");
             if (g_halted) break;
         }
         if (g_state_request) {
@@ -1021,7 +1027,7 @@ int run() {
                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
     std::fprintf(stderr, "[ee] stopped after %llu frames, %llu cycles: %s\n",
                  static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(now()), g_halt_reason.c_str());
-    return 0;
+    return g_halt_failed ? kFailedExit : 0;
 }
 
 bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return gs::display(rgba, width, height); }

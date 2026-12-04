@@ -653,7 +653,7 @@ void load() {
             machine_state(back);
             notice(4, "Could not load the quick save; the game goes on where it was");
         } catch (const std::exception &) {
-            halt("a quick load failed and could not be undone");
+            fail("a quick load failed and could not be undone");
             notice(4, "The quick load failed and the game cannot go on");
         }
         return;

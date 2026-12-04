@@ -130,6 +130,10 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry);
 void boot(std::uint32_t entry, const std::vector<std::string> &args);
 int run();
 void halt(const std::string &reason);
+// halt because something went wrong (missing code, a deadlock, a failed load...): the program then exits with kFailedExit, so the
+// launcher can tell a crash from the player quitting
+void fail(const std::string &reason);
+constexpr int kFailedExit = 70;
 bool save_state(const std::string &path);
 bool load_state(const std::string &path);
 bool load_state(const std::uint8_t *data, std::size_t size);
