@@ -43,6 +43,7 @@ struct Cfg {
     std::string family, row;
     int fpsm = 0;  // 0 PSMCT32, 1 PSMCT24, 2 PSMCT16
     bool zte = true, zmsk = false;
+    std::uint32_t zpsm = 0x31;  // depth buffer: 0x31 PSMZ24, 0x3A PSMZ16S (depths then 16 bits: every depth below is shifted down by 8)
     int ztst = 2;  // 0 never, 1 always, 2 greater or equal, 3 greater
     bool ate = false;
     int atst = 1, afail = 0, aref = 0x40;
@@ -136,7 +137,7 @@ void set_state(const Cfg &c) {
     std::memset(&s.ctx[0], 0, sizeof(Context));
     Context &x = s.ctx[0];
     x.frame = kFbp | (1ull << 16) | (static_cast<std::uint64_t>(c.fpsm) << 24) | (static_cast<std::uint64_t>(c.fbmask) << 32);
-    x.zbuf = kZbp | (1ull << 24) | (static_cast<std::uint64_t>(c.zmsk) << 32);  // Z24
+    x.zbuf = kZbp | (static_cast<std::uint64_t>(c.zpsm & 0xFu) << 24) | (static_cast<std::uint64_t>(c.zmsk) << 32);
     x.test = (c.ate ? 1u : 0u) | (static_cast<std::uint64_t>(c.atst) << 1) | (static_cast<std::uint64_t>(c.aref) << 4) | (static_cast<std::uint64_t>(c.afail) << 12) |
              ((c.zte ? 1ull : 0ull) << 16) | (static_cast<std::uint64_t>(c.ztst) << 17);
     x.tex0 = kTbp | (1ull << 14) | (static_cast<std::uint64_t>(c.tpsm) << 20) | (5ull << 26) | (5ull << 30) | ((c.tcc ? 1ull : 0ull) << 34) | (static_cast<std::uint64_t>(c.tfx) << 35) |
@@ -164,6 +165,8 @@ bool g_csv = false;  // --csv: one flat sprite per frame, prints the colour, the
 std::uint32_t g_last_rgba = 0;
 int g_shapes_override = 0;  // --shapes N: N shapes per frame in every row (1 = no stacking: one blend over the clear colour)
 
+int zshift(const Cfg &c) { return c.zpsm == 0x3A ? 8 : 0; }
+
 // Draw one frame: the clear, then random shapes with the setting `c`.
 void draw_case(const Cfg &c) {
     g_alpha_hi = c.alpha_max > 0x80;
@@ -174,12 +177,21 @@ void draw_case(const Cfg &c) {
     {
         if (c.fpsm == 2) upload(kFbp * 32, 1, PSMCT16, kSize, kSize, random_bytes(kSize * kSize * 2));
         else upload(kFbp * 32, 1, PSMCT32, kSize, kSize, random_bytes(kSize * kSize * 4, 3));
-        std::vector<std::uint8_t> z(kSize * kSize * 4, 0);
-        for (std::size_t i = 0; i < z.size(); i += 4) {
-            const std::uint32_t zv = rnd(0x1000000);
-            std::memcpy(&z[i], &zv, 4);
+        if (c.zpsm == 0x3A) {
+            std::vector<std::uint8_t> z(kSize * kSize * 2, 0);
+            for (std::size_t i = 0; i < z.size(); i += 2) {
+                const std::uint16_t zv = static_cast<std::uint16_t>(rnd(0x10000));
+                std::memcpy(&z[i], &zv, 2);
+            }
+            upload(kZbp * 32, 1, PSMZ16S, kSize, kSize, z);
+        } else {
+            std::vector<std::uint8_t> z(kSize * kSize * 4, 0);
+            for (std::size_t i = 0; i < z.size(); i += 4) {
+                const std::uint32_t zv = rnd(0x1000000);
+                std::memcpy(&z[i], &zv, 4);
+            }
+            upload(kZbp * 32, 1, PSMZ32, kSize, kSize, z);
         }
-        upload(kZbp * 32, 1, PSMZ32, kSize, kSize, z);
         const int tw = 32, th = 32;
         switch (c.tpsm) {
         case 0: g_tex = random_bytes(tw * th * 4, 3); upload(kTbp, 1, PSMCT32, tw, th, g_tex); break;
@@ -198,9 +210,9 @@ void draw_case(const Cfg &c) {
     {
         Cfg k;
         k.fpsm = c.fpsm;
-        k.tme = false, k.zte = true, k.ztst = 1, k.prim = 6, k.shapes = 1, k.tpsm = c.tpsm;
+        k.tme = false, k.zte = true, k.ztst = 1, k.prim = 6, k.shapes = 1, k.tpsm = c.tpsm, k.zpsm = c.zpsm;
         set_state(k);
-        g_clear_z = rnd(0x200000, 0xE00000);
+        g_clear_z = rnd(0x200000, 0xE00000) >> zshift(c);
         Vertex v[2];
         v[0] = make_vertex(k, 0, 0, g_clear_z, false, nullptr);
         v[1] = make_vertex(k, kSize * 16, kSize * 16, g_clear_z, false, nullptr);
@@ -212,11 +224,11 @@ void draw_case(const Cfg &c) {
     set_state(c);
     if (c.tme && (c.tpsm == 0x13 || c.tpsm == 0x14)) gpu::load_clut(s.ctx[0].tex0, s.texclut);
 
-    const std::uint32_t zflat = rnd(0x200000, 0xE00000);
+    const std::uint32_t zflat = rnd(0x200000, 0xE00000) >> zshift(c);
     for (int n = 0; n < (g_shapes_override ? g_shapes_override : c.shapes); ++n) {
         Vertex v[3];
         const int count = c.prim == 6 ? 2 : 3;
-        const std::uint32_t z = c.flat ? zflat : rnd(0x100000, 0xF00000);
+        const std::uint32_t z = c.flat ? zflat : rnd(0x100000, 0xF00000) >> zshift(c);
         if (c.prim == 6) {
             int x0 = static_cast<int>(rnd(2, 40)), y0 = static_cast<int>(rnd(2, 40));
             int w = static_cast<int>(rnd(4, 24)), h = static_cast<int>(rnd(4, 24));
@@ -224,7 +236,7 @@ void draw_case(const Cfg &c) {
             v[0] = make_vertex(c, x0 * 16 + static_cast<int>(rnd(16)) * 0, y0 * 16, z, false, nullptr);
             v[1] = make_vertex(c, (x0 + w) * 16, (y0 + h) * 16, z, false, nullptr);
         } else {
-            for (int i = 0; i < 3; ++i) v[i] = make_vertex(c, static_cast<int>(rnd(2 * 16, 62 * 16)), static_cast<int>(rnd(2 * 16, 62 * 16)), c.flat ? z : rnd(0x100000, 0xF00000), false, nullptr);
+            for (int i = 0; i < 3; ++i) v[i] = make_vertex(c, static_cast<int>(rnd(2 * 16, 62 * 16)), static_cast<int>(rnd(2 * 16, 62 * 16)), c.flat ? z : rnd(0x100000, 0xF00000) >> zshift(c), false, nullptr);
         }
         const int u0 = c.probe ? c.probe_u0 : static_cast<int>(rnd(0, 20)), v0 = c.probe ? c.probe_v0 : static_cast<int>(rnd(0, 20));
         for (int i = 0; i < count; ++i) {
@@ -268,7 +280,7 @@ void compare(const Cfg &c, Stat &st) {
         for (int y = 0; y < kSize; ++y)
             for (int x = 0; x < kSize; ++x) {
                 col[m].push_back(read_pixel(cpsm, kFbp * 32, 1, x, y));
-                dep[m].push_back(read_pixel(PSMZ24, kZbp * 32, 1, x, y));
+                dep[m].push_back(read_pixel(c.zpsm == 0x3A ? PSMZ16S : PSMZ24, kZbp * 32, 1, x, y));
             }
     }
     if (g_dump < 0)
@@ -394,6 +406,9 @@ std::vector<Row> make_rows() {
                 static const char *names[] = {"NEVER", "ALWAYS", "GEQUAL", "GREATER"};
                 add("depth", zte ? std::string(names[zt]) + (zm ? " no write" : " write") : std::string("test off") + (zm ? " no write" : " write"),
                     [=](Cfg &c) { c.zte = zte, c.ztst = zt, c.zmsk = zm; });
+                // the same on a 16-bit depth buffer (PSMZ16S, as FIFA Street 2's matches use)
+                add("depth-z16s", zte ? std::string(names[zt]) + (zm ? " no write" : " write") : std::string("test off") + (zm ? " no write" : " write"),
+                    [=](Cfg &c) { c.zte = zte, c.ztst = zt, c.zmsk = zm, c.zpsm = 0x3A; });
             }
     // coverage (the card's top-left rule against the chip's at pixel centres) and equal depths (decals at one depth): untextured, flat colour, so a pixel covered by only one of the two shows as far off
     for (int snap = 0; snap < 3; ++snap)

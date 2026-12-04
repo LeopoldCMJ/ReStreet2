@@ -568,7 +568,11 @@ Look classify(const std::uint32_t *s, bool decodable) {
     if ((modes >> 28) & 3u) { l.why = "scan mask"; return l; }
     if (fpsm != 0 && fpsm != 1 && fpsm != 2 && fpsm != 0x0A) { l.why = "frame format"; return l; }
     const bool zte = flags & 512u;
-    if (zte && s[6] != 0x31) { l.why = "depth format"; return l; }
+    // 24-bit depth, and the 16-bit depth formats (PSMZ16, PSMZ16S): their memory layout comes from the format words like any other, and the
+    // depth of a shape is cut to 0xFFFF as the chip cuts it (corner(); per vertex here, per pixel on the chip: the same while no vertex is above).
+    // Any format when the depth is neither compared nor written (ALWAYS, no write: the game's shadow and reflection pictures on a 32-bit buffer).
+    const bool z_unused = ((modes >> 8) & 3u) == 1u && (flags & 32u);
+    if (zte && !z_unused && s[6] != 0x31 && s[6] != 0x32 && s[6] != 0x3A) { l.why = "depth format"; return l; }
     if ((flags & 2u) && !decodable) { l.why = "texture window or size"; return l; }
     l.mask = 0;
     if (fpsm <= 1) {
@@ -1111,10 +1115,16 @@ double shape_pixels(const std::uint32_t *r) {
     return (r[1] & 3u) == 0 ? std::fabs(0.5 / f(r[10])) : w * h;
 }
 
+// The largest depth of the depth buffer being drawn (corner() cuts to it): 0xFFFFFF for 24 bits, 0xFFFF for 16.
+double g_corner_zmax = 16777215.0;
+std::uint64_t g_corner_cut = 0;  // vertices above it (their shapes may differ from the chip's per-pixel cut; PS2_GPU_HW_LOG prints the count)
+void set_corner_zmax(std::uint32_t zpsm) { g_corner_zmax = (zpsm == 0x32 || zpsm == 0x3A || zpsm == 0x02 || zpsm == 0x0A) ? 65535.0 : 16777215.0; }
+
 void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si) {
     Vtx v;
     v.x = x, v.y = y;
-    v.z = static_cast<float>(std::clamp(z, 0.0, 16777215.0) / 16777216.0);
+    if (z > g_corner_zmax) ++g_corner_cut;
+    v.z = static_cast<float>(std::clamp(z, 0.0, g_corner_zmax) / 16777216.0);
     v.r = static_cast<float>(colour & 0xFFu), v.g = static_cast<float>((colour >> 8) & 0xFFu), v.b = static_cast<float>((colour >> 16) & 0xFFu), v.a = static_cast<float>(colour >> 24);
     v.s = s, v.t = t, v.q = q, v.fog = fog;
     v.si = si;
@@ -1427,6 +1437,7 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
             }
             const std::uint32_t si = base + r[0];
             const std::size_t before = P.vertices.size();
+            set_corner_zmax(s[6]);
             if (kind == 0) {
                 for (int k = 0; k < 3; ++k) {
                     const double dz = k == 0 ? 0.0 : f(r[24 + k]);
@@ -2654,6 +2665,7 @@ void run(Context &ctx, std::vector<Sub> &subs, unsigned reps, void (*wait)(), vo
     for (const Op &o : P.ops)
         for (std::uint32_t i = 0; o.kind == kDecode && i < o.decodes; ++i) decode_words += P.params[o.param + i][2];
     std::fprintf(stderr, "[hw] decoded textures: %zu, %llu texels in all (%.1f MB)\n", decodes, static_cast<unsigned long long>(decode_words), static_cast<double>(decode_words) * 4.0 / 1048576.0);
+    std::fprintf(stderr, "[hw] depth above the buffer's largest value, cut per vertex: %llu vertices\n", static_cast<unsigned long long>(g_corner_cut));
     std::fprintf(stderr, "[hw] covered: %llu of %llu shapes (%.1f%%), %.0f of %.0f pixels (%.1f%%)\n", static_cast<unsigned long long>(P.shapes_ok), static_cast<unsigned long long>(P.shapes), 100.0 * static_cast<double>(P.shapes_ok) / static_cast<double>(std::max<std::uint64_t>(1, P.shapes)), P.pixels_ok, P.pixels,
                  100.0 * P.pixels_ok / std::max(1.0, P.pixels));
     for (const auto &[why, t] : P.left_out) std::fprintf(stderr, "[hw] left out: %-40s shapes %6llu pixels %10.0f (%.1f%%)\n", why.c_str(), static_cast<unsigned long long>(t.shapes), t.pixels, 100.0 * t.pixels / std::max(1.0, P.pixels));
@@ -3769,6 +3781,7 @@ bool batch(const LiveBatch &b) {
         }
         const std::uint32_t si = base + r[0];
         const std::size_t before = LV.vertices.size();
+        set_corner_zmax(b.zpsm);
         if (kind == 0) {
             for (int k = 0; k < 3; ++k) {
                 const double dz = k == 0 ? 0.0 : f(r[24 + k]);
