@@ -24,8 +24,12 @@ def main():
     data = a.data_dir.expanduser().resolve()
     catalog, dump, pack = data / "texture-catalog", data / "texture-dump", data / "mods" / "remaster"
     subprocess.run([sys.executable, str(TOOLS / "texture_catalog.py"), str(a.disc.expanduser()), str(catalog), "--skip", NOT_DRAWN], check=True)
+    layer = data / "layers" / "play"  # the edited menus (the RE Street 2 logo) have pictures of their own
+    edited = data / "texture-catalog-menus"
+    if (layer / "DATA").is_dir():
+        subprocess.run([sys.executable, str(TOOLS / "texture_catalog.py"), str(layer), str(edited), "--skip", NOT_DRAWN], check=True)
     dumps = sorted(p.parent for p in dump.glob("**/textures_index.tsv"))  # one per recorded session or team tour
-    sources = [*dumps, catalog] if (catalog / "textures_index.tsv").is_file() else dumps
+    sources = [*dumps, *([edited] if (edited / "textures_index.tsv").is_file() else []), catalog] if (catalog / "textures_index.tsv").is_file() else dumps
     subprocess.run([sys.executable, str(TOOLS / "make_hd_pack.py"), *map(str, sources), str(pack), "--scale", str(a.scale),
                     "--model", str(a.model.expanduser())], check=True)
     print(json.dumps({"pack": str(pack), "player_textures_from_play": len(dumps)}))

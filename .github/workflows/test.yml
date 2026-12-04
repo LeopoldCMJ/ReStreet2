@@ -7,3 +7,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y clang python3-numpy python3-pil
       - run: ./restreet test
+  engine:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libsdl2-dev unzip curl g++-multilib
+      - run: sh engine/scripts/fetch_wgpu.sh
+      - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
+      - run: cmake --build b --target eerecomp ps2runtime -j 4
+      - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include -I/usr/include/SDL2 engine/host/$f.cpp; done
+      - run: bash tools/apt/build_aptconvert.sh "$PWD/apt"

@@ -2483,7 +2483,9 @@ bool unpack_sprite(const std::uint32_t *w, std::uint32_t prim, const Vertex *v, 
 std::uint64_t lookup_drawn_tex_key(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     std::uint64_t ident = 0;
-    const Range in = pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1);
+    std::uint32_t used_w = base_w, used_h = base_h;  // beside the uploaded part the power-of-two texture may lie over pictures the game draws
+    uploaded_part(w, used_w, used_h);
+    const Range in = pages(w[12], w[13], w[14], 0, 0, static_cast<int>(used_w) - 1, static_cast<int>(used_h) - 1);
     bool all = in.lo < in.hi, any = false;
     std::uint64_t made = mix64(mix64(w[13], w[14]), w[15]);
     for (std::uint64_t at = in.lo; at < in.hi; at += 8192) {
@@ -2503,7 +2505,7 @@ std::uint64_t lookup_drawn_tex_key(const std::uint32_t *w, std::uint32_t base_w,
         return key;
     }
     if (g_dec_on && tw <= 10 && th <= 10) {
-        if (!texture_id(w, ident)) return 1ull;
+        if (!texture_id(w, ident)) return used_w < base_w || used_h < base_h ? recover_state_vram_tex_key(w, base_w, base_h) : 1ull;
         auto it = g_ident_tex_key.find(ident);
         if (it != g_ident_tex_key.end()) return it->second;
     }
@@ -2712,7 +2714,9 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     if (!g_tex_overrides_enabled) return 0xFFFFFFFFu;
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     if (tw > 10 || th > 10 || !g_tex_size_in_index[tw][th]) return 0xFFFFFFFFu;
-    if (picture(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) return 0xFFFFFFFFu;
+    std::uint32_t used_w = base_w, used_h = base_h;
+    uploaded_part(w, used_w, used_h);
+    if (picture(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(used_w) - 1, static_cast<int>(used_h) - 1))) return 0xFFFFFFFFu;
     const std::uint64_t base_key = lookup_drawn_tex_key(w, base_w, base_h);
     if (!base_key || base_key == 1ull) return 0xFFFFFFFFu;
     const std::uint64_t pal_key = clut_tex_key(w, base_key);
