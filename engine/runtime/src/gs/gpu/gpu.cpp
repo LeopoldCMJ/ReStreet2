@@ -3903,6 +3903,26 @@ void bench_capture() {
 }
 
 // Browsers copy writes above about 1 MiB through a slower path, so large uploads go in pieces.
+// PS2_STALL_LOG=<ms>: prints "[stall] <step> <ms> frame <n>" whenever one of the waits of the drawing thread on wgpu (the frames-ahead limit, finish,
+// submit, the next swap chain picture, present) took longer than that. A diagnostic for stutters; nothing is timed without it.
+double stall_ms() {
+    static const double ms = [] {
+        const std::string e = os::env("PS2_STALL_LOG");
+        return e.empty() ? 0.0 : std::atof(e.c_str());
+    }();
+    return ms;
+}
+struct StallTimer {
+    const char *what;
+    std::chrono::steady_clock::time_point t0;
+    explicit StallTimer(const char *w) : what(w), t0(stall_ms() > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    ~StallTimer() {
+        if (stall_ms() <= 0) return;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms > stall_ms()) std::fprintf(stderr, "[stall] %s %.1f ms frame %llu\n", what, ms, static_cast<unsigned long long>(frame_count()));
+    }
+};
+
 // Lets at most PS2_GPU_FRAMES_AHEAD (default 3, 0: no limit) frames of work wait on the chip. Without it a chip slower than the game
 // collects frames until wgpu drains them all at once, which stops the picture for seconds. The work of a frame is marked at the first
 // submit of the next one, after the submit thread has handed it over.
@@ -3923,6 +3943,7 @@ void limit_frames_ahead() {
     cb.userdata1 = &ahead;
     wgpuQueueOnSubmittedWorkDone(g_queue, cb);
     wgpuDevicePoll(g_device, false, nullptr);
+    StallTimer stall("frames-ahead limit");
     while (ahead > limit) {  // not pump(): that waits for everything handed over, not only for the oldest frame
         std::this_thread::sleep_for(std::chrono::microseconds(200));
         wgpuDevicePoll(g_device, false, nullptr);
@@ -4100,11 +4121,13 @@ void submit(WGPUTextureView present_view = nullptr) {
     WGPUCommandBuffer cmd;
     {
         wt::Scope s(wt::kFinish);
+        StallTimer stall("encoder finish");
         cmd = wgpuCommandEncoderFinish(enc, nullptr);
     }
     const std::uint64_t t_submit = g_live ? hw::live_clock() : 0;
     {
         wt::Scope s(wt::kSubmit);
+        StallTimer stall("queue submit");
         wgpuQueueSubmit(g_queue, 1, &cmd);
     }
     if (g_live) hw::live_wgpu_time(card_work, t_finish, t_submit, hw::live_clock());
@@ -6667,7 +6690,7 @@ bool present(const DisplaySource &src) {
     if (faked && fake.status) st.status = static_cast<WGPUSurfaceGetCurrentTextureStatus>(fake.status);
     else {
         wt::Scope s(wt::kAcquire);
-        wgpuSurfaceGetCurrentTexture(g_surface, &st);
+        { StallTimer stall("next swap chain picture"); wgpuSurfaceGetCurrentTexture(g_surface, &st); }
     }
     ps2::hitch::enter_present_stage(nullptr);
     const double acquire_ms = std::chrono::duration<double, std::milli>(PresentLog::Clock::now() - acquire_from).count();
@@ -6692,7 +6715,7 @@ bool present(const DisplaySource &src) {
         ps2::hitch::enter_present_stage("presenting the picture (wgpuSurfacePresent)");
         {
             wt::Scope s(wt::kPresent);
-            wgpuSurfacePresent(g_surface);
+            { StallTimer stall("present"); wgpuSurfacePresent(g_surface); }
         }
 #endif
         ps2::hitch::enter_present_stage(nullptr);

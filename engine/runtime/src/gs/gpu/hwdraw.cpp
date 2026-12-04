@@ -519,6 +519,7 @@ struct Look {
 //   (0,Cs,Cd) = Cd - Cs*c              -> src c, dst 1, reverse subtract
 //   (Cs,Cd,0) = Cs*c - Cd*c            -> src c, dst c, subtract
 //   (Cs,0,0) = Cs*c                    -> src c, dst 0, add
+//   (Cd,0,Cs) = Cd*c + Cs              -> src 1, dst c, add
 // and the ones that do not change anything (A = B). Everything else, and C = Ad (the card's alpha factor would be a/255, the chip's a/128), is left out.
 bool blend_of(const std::uint32_t *s, Look &l) {
     const std::uint32_t modes = s[7], a = (modes >> 12) & 3u, b = (modes >> 14) & 3u, c = (modes >> 16) & 3u, d = (modes >> 18) & 3u;
@@ -553,6 +554,7 @@ bool blend_of(const std::uint32_t *s, Look &l) {
     else if (a == 2 && b == 0 && d == 1) exact ? (void)(l.src = kOne, l.dst = kOne, l.op = 2, l.premul = 2) : (void)(l.src = cf, l.dst = kOne, l.op = 2);
     else if (a == 0 && b == 1 && d == 2) l.src = cf, l.dst = cf, l.op = 1;
     else if (a == 0 && b == 2 && d == 2) exact ? (void)(l.src = kOne, l.dst = kZero, l.premul = 1) : (void)(l.src = cf, l.dst = kZero);
+    else if (a == 1 && b == 2 && d == 0) l.src = kOne, l.dst = cf;  // (Cd - 0) * c + Cs: the target scaled, the source added (FIFA Street 2's pitch floor)
     else {
         l.why = "blend equation";
         return false;
@@ -3963,6 +3965,18 @@ void live_painter(const LiveBatch &b) {
     g_last_card = false;
     ++LV.st.painter_batches;
     LV.st.painter_shapes += b.prim_count;
+    if (g_log && b.setup_count) {
+        const Look lk = classify(b.setups, decodable_of(b.setups));
+        const char *why = lk.why;
+        int ps[3] = {9, 9, 9};
+        if (lk.ok && !lk.skip) {
+            ps[0] = pipe_state(lk, false, false);
+            if (lk.two_pass) ps[1] = pipe_state(lk, true, false);
+            if (lk.alpha_two && !g_dual) ps[2] = pipe_state(lk, false, true);
+        }
+        std::fprintf(stderr, "[hw-live] painter batch fbp %u fpsm %02X zbp %u zte %d box %d,%d-%d,%d shapes %u reads %u why %s ok %d pipes %d %d %d key %08X\n", b.fbp, b.fpsm, b.zbp, b.zte ? 1 : 0, b.minx, b.miny,
+                     b.maxx, b.maxy, b.prim_count, b.read_count, why ? why : "-", lk.ok ? 1 : 0, ps[0], ps[1], ps[2], lk.ok ? pipe_key(lk, false, false) : 0u);
+    }
     for (std::uint32_t i = 0; i < b.read_count; ++i) write_back(pages_bytes(b.reads[2 * i], b.reads[2 * i + 1]), LV.st.by_painter);
     Rect B;
     B.add(std::max(b.minx, 0), std::max(b.miny, 0), std::min(b.maxx, 2047), std::min(b.maxy, 2047));
@@ -4184,7 +4198,13 @@ bool stage_write(std::uint64_t vb, std::uint64_t sb, std::uint64_t pb) {
     const int i = g_stage_next;
     Stage &s = g_stage[i];
     if (s.buf && s.cap >= need) {
+        const auto t0 = std::chrono::steady_clock::now();
         while (!s.mapped && !s.lost) wgpuDevicePoll(c.device, true, nullptr);  // the card is still reading it (three submits ago)
+        static const double stall = std::atof(os::env("PS2_STALL_LOG").c_str());
+        if (stall > 0) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > stall) std::fprintf(stderr, "[stall] card staging buffer reuse %.1f ms (%llu bytes)\n", ms, static_cast<unsigned long long>(need));
+        }
         if (s.lost) return false;
     } else {
         if (s.buf) {
