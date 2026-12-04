@@ -59,6 +59,7 @@ class Party:
         self.game, self.engine, self.card = game, engine, card
         self.on_change, self.on_start, self.on_end, self.say = on_change, on_start, on_end, say
         self.ping_every, self.silent_after = ping_every, silent_after
+        self.fixed_delay: int | None = None  # --delay
         self.lock = threading.RLock()
         self.role = "none"          # none | joining | host | member
         self.status = "Not in a lobby"
@@ -293,7 +294,7 @@ class Party:
                 owners += [str(i)] * m.players
             owners += ["-"] * (4 - len(owners))
             worst = max((m.rtt() for m in self.members), default=-1)
-            delay = ro.choose_delay(max(worst, 1))
+            delay = self.fixed_delay or ro.choose_delay(max(worst, 1))
             token, rtc = secrets.randbelow(1 << 31) + 1, int(time.time())
             data = Path(self.card).read_bytes() if self.card and Path(self.card).is_file() else None
             packed = base64.b64encode(zlib.compress(data, 6)).decode() if data else None

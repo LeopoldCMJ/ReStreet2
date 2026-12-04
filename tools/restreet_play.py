@@ -24,7 +24,6 @@ The extracted disc comes from `ps2_disc_toolkit extract` and is only read. Print
 from __future__ import annotations
 
 import argparse
-import atexit
 import fcntl
 import hashlib
 import json
@@ -37,7 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import restreet_mods  # noqa: E402
 import restreet_online  # noqa: E402
-import restreet_lobby  # noqa: E402
+import restreet_games  # noqa: E402
 import restreet_warm_up  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
@@ -132,27 +131,6 @@ def default_scale_in_keys(keys: Path) -> bool:
             return True
     keys.write_text("".join(lines) + f"\nscale = {DEFAULT_SCALE}\n")
     return True
-
-
-def announce_codes(a, say):
-    """Opens the host's port on the router when it can (closed again when the launcher ends) and says the codes to share."""
-    public = a.public_ip
-    if not a.no_upnp:
-        router, found = restreet_lobby.open_port(a.host, say=say)
-        if router:
-            atexit.register(router.close)
-            say(f"The router opened port {a.host} (TCP and UDP) until the game ends")
-            if found and not restreet_lobby.reachable_from_internet(found):
-                say(f"The router's internet address {found} is shared by your provider: players on the internet cannot reach "
-                    "this computer (docs/online.md, Shared addresses)")
-            public = public or found
-        else:
-            say(f"No router answered: open port {a.host} (TCP and UDP) on it yourself for players on the internet")
-    if public and restreet_lobby.reachable_from_internet(public):
-        say(f"Code for players on the internet: {restreet_lobby.encode(public, a.host)}")
-    elif not public:
-        say("Internet code unknown: give --public-ip YOUR_ADDRESS")
-    say(f"Code for players on this network: {restreet_lobby.encode(restreet_lobby.local_ip(), a.host)}")
 
 
 def main(argv=None) -> int:
@@ -265,64 +243,61 @@ def main(argv=None) -> int:
     if a.dump_textures:
         (data / "texture-dump").mkdir(exist_ok=True)
         env["PS2_TEX_DUMP"] = str(data / "texture-dump")
-    online = None
-    if a.host is not None or a.join:
-        if a.host is not None and a.join:
-            log(step="online", error="--host or --join, not both"); return 2
-        if a.join and restreet_lobby.decode(a.join):
-            found = restreet_lobby.decode(a.join)
-            a.join = f"{found[0]}:{found[1]}"
-        if a.dry_run:
-            online = {"env": restreet_online.net_env("host" if a.join is None else "join", 0 if a.join is None else 1,
-                                                     dict(computers=a.computers, port=a.host or 0, delay=a.delay or 3, token=1, owners="0,1,-,-"), a.join or ""),
-                      "card": None, "rtc": 0}
-        else:
-            game = restreet_online.game_identity(Path(a.elf), game_layer)
-            engine = restreet_online.engine_identity(Path(a.exe))
-            say = lambda text: log(step="online", status=text)
-            try:
-                if a.join:
-                    online = restreet_online.join_meeting(a.join, a.players, game, engine, say=say)
-                else:
-                    announce_codes(a, say)
-                    online = restreet_online.host_meeting(a.host, a.computers, a.players, game, engine, card, delay=a.delay, say=say)
-            except (restreet_online.MeetingError, OSError) as e:
-                log(step="online", error=str(e)); return 2
-        # The game plays with a copy of the host's card, so every computer starts from the same one; your own card is not changed.
-        session = data / "online"
-        session.mkdir(exist_ok=True)
-        card = session / "card.ps2"
-        if online["card"] is not None:
-            card.write_bytes(online["card"])
-        else:
-            card.unlink(missing_ok=True)
-        env.update(online["env"])
-        env.update({k: v for k, v in os.environ.items() if k.startswith("PS2_NET_TEST_")})
-    cmd = [a.exe, a.elf, "--disc", str(game_layer), "--patches", str(play / "fe-table.patches"),
-           "--memcard", str(card), "--game-dir", str(data / "game"), "--window"]
-    if online:
-        cmd += ["--rtc", str(online["rtc"])]
-    if (game_layer / "layer.patches").is_file():
-        cmd += ["--patches", str(game_layer / "layer.patches")]
-    if a.widescreen:
-        cmd.append("--widescreen")
-    if a.frames:
-        cmd += ["--frames", str(a.frames)]
-    if a.frames_dir:
-        cmd += ["--frames-dir", a.frames_dir]
-        if a.frame_every:
-            cmd += ["--frame-every", str(a.frame_every)]
-    for p in a.press:
-        cmd += ["--press", p]
-    log(step="play", command=cmd, scale_default=env.get("PS2_SCALE"))
+    if a.host is not None and a.join:
+        log(step="online", error="--host or --join, not both"); return 2
+    own_card = card
+
+    def make(online, note):
+        """The command and environment of one game: local with the player's card, or online with a copy of the host's."""
+        e, c = dict(env), own_card
+        if online:
+            # every computer starts from the same card; the player's own card is not changed and online progress is not kept
+            session = data / "online"
+            session.mkdir(exist_ok=True)
+            c = session / "card.ps2"
+            if online["card"] is not None:
+                c.write_bytes(online["card"])
+            else:
+                c.unlink(missing_ok=True)
+            e.update(online["env"])
+            e.update({k: v for k, v in os.environ.items() if k.startswith("PS2_NET_TEST_")})
+        cmd = [a.exe, a.elf, "--disc", str(game_layer), "--patches", str(play / "fe-table.patches"),
+               "--memcard", str(c), "--game-dir", str(data / "game"), "--window"]
+        if online:
+            cmd += ["--rtc", str(online["rtc"])]
+        if (game_layer / "layer.patches").is_file():
+            cmd += ["--patches", str(game_layer / "layer.patches")]
+        if a.widescreen:
+            cmd.append("--widescreen")
+        if a.frames:
+            cmd += ["--frames", str(a.frames)]
+        if a.frames_dir:
+            cmd += ["--frames-dir", a.frames_dir]
+            if a.frame_every:
+                cmd += ["--frame-every", str(a.frame_every)]
+        for p in a.press:
+            cmd += ["--press", p]
+        return cmd, e
+
     if a.dry_run:
+        cmd, _ = make(None, None)
+        log(step="play", command=cmd, scale_default=env.get("PS2_SCALE"))
         return 0
-    rc = subprocess.run(cmd, cwd=a.cwd, env=env).returncode
+    # The game runs as a child of this launcher, which keeps the online lobby (the game's Online page, or --host / --join) and starts
+    # the game again for each online game and after it (tools/restreet_games.py).
+    loop = restreet_games.GameLoop(make, a.cwd, restreet_online.game_identity(Path(a.elf), game_layer),
+                                   restreet_online.engine_identity(Path(a.exe)), own_card, a.host or restreet_online.DEFAULT_PORT,
+                                   upnp=not a.no_upnp, public_ip=a.public_ip, delay=a.delay, log=log)
+    if a.host is not None:
+        loop.auto_start = a.computers
+        loop.host(a.players)
+    elif a.join:
+        loop.join(a.join, a.players)
+    rc = loop.run()
     if first_session and default_scale_in_keys(keys):
         log(step="keys", scale=DEFAULT_SCALE)
     log(step="exit", game_exit=rc)
     return rc
-
 
 if __name__ == "__main__":
     sys.exit(main())
