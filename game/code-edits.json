@@ -150,5 +150,17 @@
     "front_screen(3u); c.r[4].d[0] = c.r[17].d[0] + 0ull;"
    ]
   ]
+ },
+ {
+  "unit": "unit_0086.cpp",
+  "why": "texture upload (0x319500): a texture whose bytes per row come out 0 (width 0 at a mip level) trips the game's divide-by-zero check; on a PS2 the game would stop there, here the packet writer ran on past its buffer into the timer callbacks at 0x4867f0 and the game jumped to 0x10000006. Skip that upload instead (docs/how-it-works.md, Crashes)",
+  "after": "L_003195C8:",
+  "before": "L_003195D0:",
+  "edits": [
+   [
+    "if (c.r[14].d[0] == 0ull) { breakpoint(c, 0x003195CCu);  goto L_003195D0; }",
+    "if (c.r[14].d[0] == 0ull) { breakpoint(c, 0x003195CCu);  goto L_00319758; }"
+   ]
+  ]
  }
 ]

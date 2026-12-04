@@ -383,8 +383,31 @@ void probe(Cpu &c, std::uint32_t pc) {
                  c.r[7].w[0], c.r[31].w[0], c.r[2].w[0]);
 }
 
+// PS2_BREAK_REGS=N: the first N breaks also print every register (a game's assertions: what it found wrong)
 void breakpoint(Cpu &c, std::uint32_t pc) {
     std::fprintf(stderr, "[ee] break at 0x%08X (ra 0x%08X)\n", pc, c.r[31].w[0]);
+    static const long regs = [] { const char *v = std::getenv("PS2_BREAK_REGS"); return v ? std::atol(v) : 0L; }();
+    static long shown = 0;
+    if (shown >= regs) return;
+    ++shown;
+    for (int i = 0; i < 32; i += 8) {
+        std::fprintf(stderr, "[ee]   r%-2d", i);
+        for (int j = i; j < i + 8; ++j) std::fprintf(stderr, " %08X", c.r[j].w[0]);
+        std::fprintf(stderr, "\n");
+    }
+    const std::uint32_t sp = c.r[29].w[0] & 0x01FFFFF0u;  // the stack above: what the function saved of its caller
+    for (std::uint32_t at = sp; at < sp + 0x100; at += 32) {
+        std::fprintf(stderr, "[ee]   sp+%03X", at - sp);
+        for (std::uint32_t k = 0; k < 32; k += 4) std::fprintf(stderr, " %08X", ld32(at + k));
+        std::fprintf(stderr, "\n");
+    }
+    for (std::uint32_t at = sp; at < sp + 0x100; at += 16) {  // what the saved registers point at
+        const std::uint32_t p = ld32(at) & 0x1FFFFFFFu;
+        if (p < 0x00100000u || p >= 0x02000000u) continue;
+        std::fprintf(stderr, "[ee]   at %08X (sp+%03X):", p, at - sp);
+        for (std::uint32_t k = 0; k < 64; k += 4) std::fprintf(stderr, " %08X", ld32((p & ~3u) + k));
+        std::fprintf(stderr, "\n");
+    }
 }
 
 void trap(Cpu &c, std::uint32_t pc) {
