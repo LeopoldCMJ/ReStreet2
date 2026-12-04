@@ -8,11 +8,11 @@
 namespace quickmenu {
 namespace {
 
-constexpr int kEntries = 8;
-constexpr Command kCommands[kEntries] = {Command::resume, Command::graphics, Command::controllers, Command::save,
+constexpr int kEntries = 9;
+constexpr Command kCommands[kEntries] = {Command::resume, Command::graphics, Command::controllers, Command::mods, Command::save,
                                          Command::load,   Command::keys,     Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "", "F3", "F5", "F8", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "", "F3", "", "F5", "F8", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -131,6 +131,7 @@ std::string entry_text(int i, const Values &, bool quit_armed) {
     case Command::save: return "Quick save";
     case Command::load: return "Quick load";
     case Command::graphics: return "Graphics";
+    case Command::mods: return "Mods";
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
     case Command::quit: return quit_armed ? "Really quit?  Enter / Cross again" : "Quit the game";
@@ -217,7 +218,7 @@ Command Menu::choose() {
         return Command::none;
     }
     const Command c = kCommands[selected_];
-    if (c == Command::graphics) return c;  // (the window opens the page: it knows how many rows there are)
+    if (c == Command::graphics || c == Command::mods) return c;  // (the window opens the page: it knows how many rows there are)
     if (c == Command::controllers) {
         show_controllers();
         return c;
@@ -394,7 +395,7 @@ void Menu::draw_graphics(int window_width, int window_height, const Values &valu
     c.paper(s);
     int y = pad * s;
     c.brush(pad * s - 2 * s, y, units_w * s * 2 / 5, 13 * s, kBar, 0.3f);
-    c.text((pad + 4) * s, y + 2 * s, s, "GRAPHICS", kBarText);
+    c.text((pad + 4) * s, y + 2 * s, s, values.choices_title, kBarText);
     y += 20 * s;
     entry_x_ = out.x + pad * s;
     entry_w_ = out.width - 2 * pad * s;

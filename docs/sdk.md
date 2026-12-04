@@ -78,9 +78,10 @@ compare them, or read the program with a MIPS disassembler.
 
 ## Menus
 
-The game's menus are EA's Flash-like APT movies inside `DATA/APTANIMS/FE.VIV`. `tools/apt/make_fe_override_layer.py` turns a screen into XML, runs an edit
-script, and puts it back. Edits are small Python scripts in `tools/apt/edits/`; `menu_prompts.py` (a new button prompt) and `options_list_autosave.py` (bytecode) are
-examples. Rules: branch offsets are raw bytes, so add code at the end of an action or keep sizes equal; about 2 KB of room is left in FE.VIV.
+The game's menus are EA's Flash-like APT movies inside `DATA/APTANIMS/FE.VIV`. `tools/apt/make_fe_override_layer.py` gives a screen to an edit script
+and puts it back. Edits are small Python files in `tools/apt/edits/` with one function `edit(movie, screen)`; `menu_prompts.py` (a new button prompt) and
+`options_list_autosave.py` (bytecode) are examples, and `tools/apt/movie.py` says what a movie offers: its frames, placed clips, code and strings. Rules:
+branch offsets are raw bytes, so add code at the end of an action or keep sizes equal; about 2 KB of room is left in FE.VIV.
 Add the script to `LAYERS` in `tools/restreet_play.py`. A prompt the engine should answer: see `front_screen` in `game/hooks.inc` and `menu_prompt` in
 `engine/host/window.cpp`.
 

@@ -6,7 +6,7 @@
   screenshots of extracted art to issues or pull requests.
 - **No keys, no protection broken.** The setup reads a plain disc image made by you. It does not contain or download one, and needs no console BIOS.
 - Licence of this repository: MIT ([LICENSE](LICENSE)). `engine/` keeps the copyright of its authors ([engine/LICENSE](engine/LICENSE)).
-- Fetched at setup: wgpu-native (MIT / Apache-2.0, checked by SHA-256) and aptconverter (GPL-3, built as a separate program, never linked or shipped).
+- Fetched at setup: wgpu-native (MIT / Apache-2.0, checked by SHA-256).
 - Mods: share your own work. If a mod needs somebody else's files, let the player's computer fetch or make them from the official source, as
   the Minecraft mod does with Mojang's server. `./restreet sdk pack` refuses files and unchanged pictures of the game.
 - Contributions must be your own and come without code from leaked sources or from tools with an incompatible licence.

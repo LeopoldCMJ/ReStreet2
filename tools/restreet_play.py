@@ -19,8 +19,7 @@ Then it starts the game in a window with the play layer, the card and the live-c
   restreet_play.py --exe PS2RUN --elf SLES_537.97 --disc EXTRACTED_DISC --cwd RUNTIME_ROOT [--data-dir DIR]
       [--frames N --press F:BTN:LEN ...]   (bounded test runs)   [--dry-run]
 
-The extracted disc comes from `ps2_disc_toolkit extract` and is only read. Building layers needs the
-community APT converter (tools/apt/build_aptconvert.sh). Prints JSON progress lines.
+The extracted disc comes from `ps2_disc_toolkit extract` and is only read. Prints JSON progress lines.
 """
 from __future__ import annotations
 
@@ -85,7 +84,7 @@ def stamp(disc: Path, screens) -> str:
     h = hashlib.sha256((disc / "disc_manifest.tsv").read_bytes())
     for name, script in screens:
         h.update(name.encode()); h.update(script.read_bytes())
-    for code in [*sorted(EDITS.glob("*.py")), TOOLS / "apt" / "make_fe_override_layer.py", TOOLS / "title_art.py"]:  # (edits run one another)
+    for code in [*sorted(EDITS.glob("*.py")), TOOLS / "apt" / "make_fe_override_layer.py", TOOLS / "apt" / "movie.py", TOOLS / "title_art.py"]:  # (edits run one another)
         h.update(code.read_bytes())
     return h.hexdigest()
 
@@ -220,7 +219,9 @@ def main(argv=None) -> int:
     game_layer, mods = play, data / "mods"
     if not a.no_mods and mods.is_dir() and any(mods.iterdir()):
         try:
-            report = restreet_mods.build(play, mods, data / "layers" / "modded")
+            off = restreet_mods.switches(mods, data / "mods.list")
+            env["PS2_MODS_FILE"] = str(data / "mods.list")
+            report = restreet_mods.build(play, mods, data / "layers" / "modded", off)
             game_layer = data / "layers" / "modded"
             if report["texture_overrides"] and not a.dump_textures:
                 env["PS2_TEX_OVERRIDE_DIR"] = str(game_layer / "textures")

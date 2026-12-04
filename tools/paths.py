@@ -8,4 +8,3 @@ BUILD = Path(os.environ.get("RESTREET_BUILD", ROOT / "build")).expanduser()
 DISC = HOME / "disc"
 GENERATED = BUILD / "generated"
 EXE = Path(os.environ.get("RESTREET_EXE", BUILD / "game" / "ps2run"))
-APTCONVERT = Path(os.environ.get("RESTREET_APTCONVERT", BUILD / "apt" / "build" / "aptconvert"))

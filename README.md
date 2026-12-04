@@ -9,9 +9,9 @@ C++ on your computer, and compiles it with the engine in this repository. See [L
 ## Start
 
 1. Make an `.iso` of your own PAL disc (SLES-53797, the six-language one). No other release works yet.
-2. Install what the build needs: clang, cmake, ninja, git, curl, unzip, SDL2 (development files), 32-bit C++ for g++, Python 3.11+ with numpy and Pillow.
-   - Arch: `clang cmake ninja git curl unzip sdl2-compat gcc lib32-gcc-libs lib32-glibc python-numpy python-pillow`
-   - Debian / Ubuntu: `clang cmake ninja-build git curl unzip libsdl2-dev g++-multilib python3-numpy python3-pil`
+2. Install what the build needs: clang, cmake, ninja, curl, unzip, SDL2 (development files), Python 3.11+ with numpy and Pillow.
+   - Arch: `clang cmake ninja curl unzip sdl2-compat python-numpy python-pillow`
+   - Debian / Ubuntu: `clang cmake ninja-build curl unzip libsdl2-dev python3-numpy python3-pil`
 3. Run:
 
 ```sh

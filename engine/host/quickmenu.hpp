@@ -14,6 +14,7 @@ namespace quickmenu {
 
 enum class Command {
     none, resume, save, load, look, scale, sharp_2d, fullscreen, keys, quit,
+    mods,          // the main menu's entry that opens the list of mods
     graphics,      // the main menu's entry that opens the graphics page
     graphics_row,  // graphics page: the highlighted row goes to its next value
     controllers,   // the main menu's entry that opens the controllers page
@@ -52,6 +53,7 @@ struct Values {
     struct Choice {
         std::string label, value, note;
     };
+    std::string choices_title;
     std::vector<Choice> choices;
 };
 

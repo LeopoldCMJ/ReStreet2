@@ -1,17 +1,13 @@
-#!/usr/bin/env python3
-"""Edit for f_MAIN_i_0100 XML: send visual option 3 (PAL60) = 1 whenever the main menu loads.
+"""f_MAIN_i_0100 (main menu): send visual option 3 (PAL60) = 1 whenever the main menu loads.
 
-The game stores PAL60 but its boot path never re-applies it (2026-12-01). Appends
-`pushstring url; pushone; geturl2` (the game's own command pattern) just before the
-`end` of the last frame-0 action block, after all branches, so no offsets move.
+The game stores PAL60 but its boot path never applies it again. The command goes before the end of the last action of the first
+frame, after all branches.
 """
-import sys
+from movie import ACTION, GET_URL2, LABEL, PUSH_ONE, PUSH_STRING
 
-p = sys.argv[1]
-s = open(p).read()
-anchor = '                    <end/>\n                </action>\n                <framelabel label="timer_mc" frame="0"/>'
-assert s.count(anchor) == 1, s.count(anchor)
-cmd = ('                    <pushstring str="visualoptions?sub=setoptions&amp;option=3&amp;value=1"/>\n'
-       '                    <pushone/>\n'
-       '                    <geturl2/>\n')
-open(p, "w").write(s.replace(anchor, cmd + anchor))
+
+def edit(m, screen):
+    items = m.items(m._frames(m.movie)[0])
+    k = next(k for k, i in enumerate(items) if i.kind == LABEL and m.string(m.u(i.at + 4)) == "timer_mc")
+    assert items[k - 1].kind == ACTION
+    m.append_code(items[k - 1], [(PUSH_STRING, "visualoptions?sub=setoptions&option=3&value=1"), (PUSH_ONE, None), (GET_URL2, None)])

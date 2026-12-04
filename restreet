@@ -45,16 +45,13 @@ def disc_kind():
 def doctor():
     problems = []
     if sys.version_info < (3, 11): problems.append("Python 3.11 or newer")
-    for tool, why in (("clang++", "compiler (also used while playing)"), ("cmake", "build"), ("ninja", "build"), ("git", "fetches the menu converter"),
-                      ("curl", "fetches wgpu-native"), ("unzip", "unpacks it"), ("g++", "builds the menu converter")):
+    for tool, why in (("clang++", "compiler (also used while playing)"), ("cmake", "build"), ("ninja", "build"),
+                      ("curl", "fetches wgpu-native"), ("unzip", "unpacks it")):
         if not shutil.which(tool): problems.append(f"{tool}: {why}")
     for module in ("numpy", "PIL"):
         try: __import__(module)
         except ImportError: problems.append(f"Python package {'Pillow' if module == 'PIL' else module}")
     if not shutil.which("sdl2-config") and subprocess.run(["pkg-config", "--exists", "sdl2"], capture_output=True).returncode: problems.append("SDL2 development files")
-    if shutil.which("g++"):
-        r = subprocess.run(["g++", "-m32", "-x", "c++", "-", "-o", "/dev/null"], input=b"#include <string>\nint main(){std::string s;return s.size();}", capture_output=True)
-        if r.returncode: problems.append("32-bit C++ (Arch: lib32-gcc-libs; Debian/Ubuntu: g++-multilib; Fedora: libstdc++-devel.i686)")
     if sys.platform != "linux": problems.append("Linux (other systems are not supported yet)")
     print("\n".join(["Missing:"] + [f"  - {p}" for p in problems]) if problems else "Everything needed is here.")
     return 1 if problems else 0
@@ -78,7 +75,6 @@ def setup(iso):
         run(*PY, "-c", "from ps2_disc_toolkit.cli import main; import sys; sys.exit(main(sys.argv[1:]))", "extract", iso, tmp, env={**os.environ, "PYTHONPATH": str(ROOT / "engine" / "tools")})
         os.replace(tmp, paths.DISC)
     if not (ROOT / "engine/third_party/wgpu-native/lib/libwgpu_native.a").is_file(): run("sh", ROOT / "engine/scripts/fetch_wgpu.sh")
-    if not paths.APTCONVERT.is_file(): run("bash", ROOT / "tools/apt/build_aptconvert.sh", paths.BUILD / "apt")
     build()
     print("Ready. Play with:  ./restreet play")
 

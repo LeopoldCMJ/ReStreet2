@@ -152,7 +152,26 @@ def texture_rows(textures: dict[str, Path], problem, warn) -> dict[int, tuple[in
     return rows
 
 
-def load_packs(mods: Path, rows: dict | None, base: Path | None) -> tuple[list[dict], list[str], list[str]]:
+def switches(mods: Path, listing: Path) -> set[str]:
+    """Folders of the mods that are switched off in the game's Mods page; the list (on, folder, title) is written again for it."""
+    off = set()
+    if listing.is_file():
+        for line in listing.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3 and parts[0] == "0":
+                off.add(parts[1])
+    rows = []
+    for d in sorted(p for p in mods.iterdir() if (p / "mod.json").is_file() and not p.name.startswith(".") and not p.name.casefold().endswith(".off")):
+        try:
+            title = str(json.loads((d / "mod.json").read_text(encoding="utf-8-sig")).get("name", d.name))
+        except (OSError, ValueError, AttributeError):
+            title = d.name
+        rows.append(f"{0 if d.name in off else 1}\t{d.name}\t" + title.replace("\t", " ").replace("\n", " "))
+    listing.write_text("".join(r + "\n" for r in rows), encoding="utf-8")
+    return off
+
+
+def load_packs(mods: Path, rows: dict | None, base: Path | None, skip=frozenset()) -> tuple[list[dict], list[str], list[str]]:
     """Read every pack of a folder (or the one pack the folder is); returns packs, errors and warnings, none of them fatal here."""
     packs, errors, warnings = [], [], []
     if not mods.is_dir():
@@ -162,7 +181,7 @@ def load_packs(mods: Path, rows: dict | None, base: Path | None) -> tuple[list[d
         label = directory.resolve().name
         problem = lambda text, label=label: errors.append(f"{label}: {text}")
         warn = lambda text, label=label: warnings.append(f"{label}: {text}")
-        if label.startswith(".") or label.casefold().endswith(".off") or directory.name.casefold() in OS_FILES:
+        if label.startswith(".") or label.casefold().endswith(".off") or directory.name.casefold() in OS_FILES or label in skip:
             continue
         if directory.is_symlink():
             problem("symlink is not allowed; copy the pack folder itself")
@@ -301,12 +320,12 @@ class PackErrors(ValueError):
         self.errors = errors
 
 
-def build(base: Path, mods: Path, output: Path) -> dict:
+def build(base: Path, mods: Path, output: Path, skip=frozenset()) -> dict:
     base = base.resolve(); output = output.expanduser().absolute()
     if output.resolve() == base:
         raise ValueError("output must not be the base layer")
     lines, rows = base_rows(base)
-    packs, errors, warnings = load_packs(mods, rows, base)
+    packs, errors, warnings = load_packs(mods, rows, base, skip)
     if not errors:
         layer, patches, errors = apply_content(base, packs)
     if errors:

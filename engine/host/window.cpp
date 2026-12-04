@@ -172,6 +172,8 @@ bool g_beep_on = true;
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 std::atomic<bool> g_menu_hold{false};
 std::string g_key_note;  // the keys page's message line: what the last change did
+int g_choice_rows = 0;      // rows of the open page of choices
+bool g_choice_mods = false;  // it is the list of mods, not the graphics page
 bool g_menu_direct = false;  // the graphics page was opened from the game's own menu: back leaves to the game
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
@@ -659,6 +661,41 @@ void read_effects() {
     send_options();
 }
 
+// PS2_MODS_FILE: the installed mods, one line each: 1 or 0, the folder, the title (tab between). The launcher writes it and follows it.
+struct Mod {
+    bool on;
+    std::string folder, title;
+};
+std::vector<Mod> g_mods;
+bool g_mods_changed = false;
+
+void read_mods() {
+    if (g_mods_changed) return;
+    g_mods.clear();
+    const std::string path = ps2::os::env("PS2_MODS_FILE");
+    std::FILE *f = path.empty() ? nullptr : ps2::os::open(path, "rb");
+    if (!f) return;
+    char line[512];
+    while (std::fgets(line, sizeof line, f) && g_mods.size() < 24) {
+        std::string s = line;
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        const std::size_t a = s.find('\t'), b = a == std::string::npos ? a : s.find('\t', a + 1);
+        if (b != std::string::npos) g_mods.push_back({s[0] == '1', s.substr(a + 1, b - a - 1), s.substr(b + 1, 34)});
+    }
+    std::fclose(f);
+}
+
+void toggle_mod(int row) {
+    if (row < 0 || row >= static_cast<int>(g_mods.size())) return;
+    g_mods[row].on = !g_mods[row].on;
+    g_mods_changed = true;
+    if (std::FILE *f = ps2::os::open(ps2::os::env("PS2_MODS_FILE"), "wb")) {
+        for (const Mod &m : g_mods) std::fprintf(f, "%d\t%s\t%s\n", m.on ? 1 : 0, m.folder.c_str(), m.title.c_str());
+        std::fclose(f);
+    }
+    std::fprintf(stderr, "[menu] mod %s %s for the next start\n", g_mods[row].folder.c_str(), g_mods[row].on ? "on" : "off");
+}
+
 void write_effects() {
     const std::string path = ps2::os::env("PS2_GRAPHICS_FILE");
     if (path.empty()) return;
@@ -1094,7 +1131,11 @@ void menu_paint(bool show_again) {
         if (g_menu.on_graphics_page()) {
             static const char *const kSharp[] = {"Soft", "Sharp", "Sharpest"};
             const auto on = [](bool b) { return std::string(b ? "On" : "Off"); };
-            v.choices = {
+            v.choices_title = "GRAPHICS";
+            if (g_choice_mods) {
+                v.choices_title = g_mods.empty() ? "NO MODS INSTALLED" : "MODS";
+                for (const Mod &m : g_mods) v.choices.push_back({m.title, on(m.on), g_mods_changed ? "Used when the game starts the next time." : m.folder});
+            } else v.choices = {
                 {"Resolution", std::to_string(g_scale_now) + "x", "How finely the 3D picture is drawn. 2x suits integrated graphics."},
                 {"Picture", keymap::look_name(g_look), "How the picture is enlarged to the window."},
                 {"Text and menus", kSharp[std::clamp(g_sharp_next, 0, 2)], g_sharp_next != g_sharp_now ? "Used when the game starts the next time." : "The filter of flat artwork."},
@@ -1351,6 +1392,13 @@ bool capture_event(const SDL_Event &e) {
 
 constexpr int kGraphicsRows = 8;
 
+void open_choices(bool mods) {
+    g_choice_mods = mods;
+    if (mods) read_mods();
+    g_choice_rows = mods ? static_cast<int>(g_mods.size()) : kGraphicsRows;
+    g_menu.show_graphics(g_choice_rows);
+}
+
 void graphics_row(int row, int step) {
     switch (row) {
     case 0:
@@ -1401,8 +1449,12 @@ void menu_command(quickmenu::Command c, int step) {
     case Command::look: cycle_look(step); break;
     case Command::scale: case Command::sharp_2d: break;  // (rows of the Graphics page)
     case Command::fullscreen: toggle_fullscreen(); break;
-    case Command::graphics: g_menu.show_graphics(kGraphicsRows); break;
-    case Command::graphics_row: graphics_row(g_menu.key_row(), step); break;
+    case Command::graphics: open_choices(false); break;
+    case Command::mods: open_choices(true); break;
+    case Command::graphics_row:
+        if (g_choice_mods) toggle_mod(g_menu.key_row());
+        else graphics_row(g_menu.key_row(), step);
+        break;
     case Command::controllers: break;  // (the menu has switched to its controllers page)
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
@@ -1474,7 +1526,7 @@ bool menu_event(const SDL_Event &e) {
             if (asked == 1) open_controllers("the game's Controllers prompt");
             else {
                 open_menu("the game's Graphics prompt");
-                g_menu.show_graphics(kGraphicsRows);
+                open_choices(false);
                 g_menu_direct = true;
                 menu_paint(true);
             }
@@ -1516,7 +1568,7 @@ bool menu_event(const SDL_Event &e) {
     };
     if (g_menu.on_controllers_page()) return controllers_event(e);
     const auto choose_entry = []() {
-        if (g_menu_direct && g_menu.on_graphics_page() && g_menu.key_row() == kGraphicsRows) close_menu("Back");
+        if (g_menu_direct && g_menu.on_graphics_page() && g_menu.key_row() == g_choice_rows) close_menu("Back");
         else menu_command(g_menu.choose(), 1);
     };
     if (g_menu.capturing()) return capture_event(e);

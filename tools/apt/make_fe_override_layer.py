@@ -18,17 +18,77 @@ A screen without `=edit.py` is rebuilt unchanged (useful as a control). Prints o
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
-import shutil
 import struct
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 import refpack  # noqa: E402
-from make_fe_override_disc import read_big, rebuild_screen, sha, SECTOR, FE_TABLE_SIZE_ADDR  # noqa: E402
+from movie import Movie  # noqa: E402
+
+SECTOR = 2048
+# The game finds FE.VIV through its own table in SLES_537.97 .data (sector at 0x47cd60, size at 0x47cd64), not through the ISO directory,
+# and finds screens through FE.BH: VivF header, then per member big-endian (offset, stored size, unpacked size, name hash), then
+# FE.VIV's total size (big-endian) at the end.
+FE_TABLE_SIZE_ADDR = 0x47CD64
+
+
+def read_big(b: bytes):
+    count = struct.unpack(">I", b[8:12])[0]
+    q, rows = 16, []
+    for _ in range(count):
+        off, size = struct.unpack(">II", b[q:q + 8])
+        end = b.index(b"\0", q + 8)
+        rows.append({"name": b[q + 8:end].decode(), "off": off, "size": size, "entry": q})
+        q = end + 1
+    return rows
+
+
+def pack_big(template: bytes, members: list[tuple[str, bytes]]) -> bytes:
+    """Repack an inner BIGF keeping the template's header layout and member order."""
+    rows = read_big(template)
+    assert [r["name"] for r in rows] == [n for n, _ in members]
+    head = rows[0]["off"] if rows else 16
+    out = bytearray(template[:head])
+    for (name, data), r in zip(members, rows):
+        while len(out) % 128:  # original packages align every member to 128 bytes (PS2 DMA)
+            out.append(0)
+        struct.pack_into(">II", out, r["entry"], len(out), len(data))
+        out += data
+    total = len(out)
+    if template[4:8] == struct.pack("<I", len(template)):
+        out[4:8] = struct.pack("<I", total)
+    elif template[4:8] == struct.pack(">I", len(template)):
+        out[4:8] = struct.pack(">I", total)
+    return bytes(out)
+
+
+def rebuild_screen(packed: bytes, stem: str, script: str | None, art=None) -> bytes:
+    """`script`: a file with `edit(movie, screen)`. `art`: a function (ssh bytes, stem) -> ssh bytes of the same length."""
+    inner = refpack.decode(packed) if packed[:2] == b"\x10\xfb" else packed
+    members = {r["name"]: inner[r["off"]:r["off"] + r["size"]] for r in read_big(inner)}
+    if art:
+        members[f"{stem}.ssh"] = art(members[f"{stem}.ssh"], stem)
+    if script:
+        sys.path.insert(0, str(Path(script).parent))
+        spec = importlib.util.spec_from_file_location(Path(script).stem, script)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        movie = Movie(members[f"{stem}.apt"], members[f"{stem}.const"])
+        module.edit(movie, stem)
+        members[f"{stem}.apt"] = movie.save()
+    return refpack.encode(pack_big(inner, list(members.items())))
+
+
+def sha(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for c in iter(lambda: f.read(1 << 20), b""):
+            h.update(c)
+    return h.hexdigest()
 
 
 def main(argv=None):
@@ -68,11 +128,9 @@ def main(argv=None):
         raise SystemExit(f"unknown screens: {sorted(unknown)}")
 
     new_data = {}
-    with tempfile.TemporaryDirectory() as td:
-        for name, script in edits.items():
-            r = next(x for x in rows if x["name"] == name)
-            work = Path(td, name); work.mkdir()
-            new_data[name] = rebuild_screen(fe[r["off"]:r["off"] + r["size"]], name[:-4], script, work, brand.get(name))
+    for name, script in edits.items():
+        r = next(x for x in rows if x["name"] == name)
+        new_data[name] = rebuild_screen(fe[r["off"]:r["off"] + r["size"]], name[:-4], script, brand.get(name))
 
     first = min(i for i, r in enumerate(rows) if r["name"] in edits)
     buf = bytearray(fe[:rows[first]["off"]])

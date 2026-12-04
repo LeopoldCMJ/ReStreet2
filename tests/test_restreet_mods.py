@@ -167,5 +167,19 @@ class ModLayerTests(unittest.TestCase):
         self.assertEqual(restreet_mods.main([str(p), "--check", "--base-layer", str(self.base)]), 1)
 
 
+class Switches(unittest.TestCase):
+    def test_switched_off_in_the_game(self):
+        with tempfile.TemporaryDirectory() as td:
+            mods, listing = Path(td, "mods"), Path(td, "mods.list")
+            for n in ("a", "b", "c.off"):
+                (mods / n).mkdir(parents=True); (mods / n / "mod.json").write_text(json.dumps({"name": f"Mod {n}", "version": "1", "priority": 1}))
+            self.assertEqual(restreet_mods.switches(mods, listing), set())
+            self.assertEqual(listing.read_text(), "1\ta\tMod a\n1\tb\tMod b\n")
+            listing.write_text("1\ta\tMod a\n0\tb\tMod b\n0\tgone\tx\n")
+            self.assertEqual(restreet_mods.switches(mods, listing), {"b", "gone"})
+            self.assertEqual(listing.read_text(), "1\ta\tMod a\n0\tb\tMod b\n")
+            errors = restreet_mods.load_packs(mods, None, None, {"b"})[1]  # (both are empty packs: an error each, if they are looked at)
+            self.assertEqual([e.split(":")[0] for e in errors], ["a"])
+
 if __name__ == "__main__":
     unittest.main()

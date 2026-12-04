@@ -26,7 +26,7 @@ def main():
     subprocess.run([sys.executable, str(TOOLS / "texture_catalog.py"), str(a.disc.expanduser()), str(catalog), "--skip", NOT_DRAWN], check=True)
     layer = data / "layers" / "play"  # the edited menus (the RE Street 2 logo) have pictures of their own
     edited = data / "texture-catalog-menus"
-    if (layer / "DATA").is_dir():
+    if (layer / "FE.VIV").is_file():
         subprocess.run([sys.executable, str(TOOLS / "texture_catalog.py"), str(layer), str(edited), "--skip", NOT_DRAWN], check=True)
     dumps = sorted(p.parent for p in dump.glob("**/textures_index.tsv"))  # one per recorded session or team tour
     sources = [*dumps, *([edited] if (edited / "textures_index.tsv").is_file() else []), catalog] if (catalog / "textures_index.tsv").is_file() else dumps
