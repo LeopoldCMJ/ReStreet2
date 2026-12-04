@@ -31,12 +31,9 @@ A graphics chip with Vulkan and a processor with AVX2 are required. It is tuned 
 
 ## Online
 
-```sh
-./restreet play --host                    # on one computer: prints a code like 7Q4M-K2XA-9B0C
-./restreet play --join 7Q4M-K2XA-9B0C     # on the other
-```
-
-No server: the code is the host's address, and the launcher asks the host's router to open the port (UPnP). Two to four computers, up to four players; the same disc and game mods are needed. See [docs/online.md](docs/online.md).
+In the pause menu, **Online**: host a lobby and share its code, or join with a friend's code; the host starts, and the lobby stays
+together from match to match. No server: the code is the host's address, and the launcher asks the host's router to open the port
+(UPnP). Two to four computers, up to four players; the same disc and game mods are needed. See [docs/online.md](docs/online.md).
 
 ## Mods
 

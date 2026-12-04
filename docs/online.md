@@ -4,16 +4,27 @@ Two to four computers play one match. Each runs the whole game; they only exchan
 
 ## Play
 
-The host:
+Everything is in the game: open the pause menu (F1, or Select + Start / Guide on a controller) and choose **Online**.
+
+- **Host a lobby.** The page shows a code for players on the internet and one for players on the same network; Enter copies it, to
+  send to your friends.
+- **Join with a code.** Type the host's code (Ctrl+V pastes it), or with a controller choose each letter with Up / Down and move with
+  Left / Right; Enter or Cross joins.
+- The page lists the computers in the lobby with their players, controller ports and round trip. When everyone is there the host
+  chooses **Start online game**: every game starts again at the title, together (the boot runs as fast as the slowest computer can),
+  and from then on match follows match without anything else to do.
+- **The lobby stays.** When a computer leaves, its game stops or the games differ, the online game ends for everyone and every game
+  comes back on its own, with the reason on the Online page, still in the lobby; the host starts again, with or without that computer.
+  Friends who arrive later join the lobby with the code and play from the next start. **Leave the lobby** (the host: Close the lobby)
+  ends it.
+- During an online game the pause menu still opens, and the other computers wait (they say who for) until it is closed.
+
+The game must be started by the launcher (`./restreet play`), which keeps the lobby while the game starts again. The same from the
+command line, for scripts:
 
 ```sh
-./restreet play --host            # prints a code, then waits for one other computer on port 47652 (TCP and UDP)
+./restreet play --host            # hosts a lobby on port 47652 (TCP and UDP) and starts when one other computer is in
 ./restreet play --host --computers 3 --players 2   # three computers, two players on this one
-```
-
-The others:
-
-```sh
 ./restreet play --join 7Q4M-K2XA-9B0C     # the host's code; an address works too: HOST, HOST:PORT, [IPv6]:PORT
 ```
 
@@ -49,9 +60,13 @@ match, the game stops on every computer and says from which frame.
 The game is deterministic: for a given disc, card, clock and pad states at every frame, it does the same on every computer and in
 every run (`docs/how-it-works.md`; recordings replay with all checkpoints equal). So the computers agree on those and nothing else.
 
-1. **Meeting** (`tools/restreet_online.py`, TCP). Each joining computer sends the protocol version, a hash of the game program and of the
-   layer files the game reads (pictures excluded) and its number of players. The host measures the round trip, chooses the delay,
-   and sends everyone the session number, the ports of each computer, the delay, the console clock (`--rtc`) and its card.
+1. **Lobby** (`tools/restreet_party.py`, TCP, kept by each computer's launcher while its game starts again; design in
+   `docs/design/online-lobby.md`). Each joining computer sends the protocol version, a hash of the game program and of the layer files
+   the game reads (pictures excluded) and its number of players; the host pings every computer every 2 s. At a start the host
+   chooses the delay from the slowest round trip and sends everyone the session number, the ports of each computer, the delay, the
+   console clock (`--rtc`) and its card; each launcher starts its game again with them (`tools/restreet_games.py`). The game shows
+   the lobby and sends the page's choices through the launcher's control port (`tools/restreet_control.py`,
+   `engine/host/lobby_link.cpp`).
 2. **Lockstep** (`engine/runtime/src/netplay.cpp`, UDP). At every frame the runtime takes the local players' pads once
    (`latch_pads`); online, it hands them to the session for frame + delay and gets back the pads of all four ports for this frame.
    Clients send their pads to the host; the host puts each frame together when it has every computer's pads and sends it to everyone.
