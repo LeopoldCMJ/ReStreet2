@@ -988,6 +988,8 @@ struct EntryCache {
 
 std::unordered_map<std::uint64_t, ProgramFn> g_jit_programs;  // by key and address: the code the web JIT writes is made for the address it was started at
 std::vector<std::uint32_t> *g_kick_log = nullptr;
+std::vector<std::uint8_t> *g_kick_bytes = nullptr;  // PS2_VU1_DUMP: each kick's address, size and packet
+std::uint32_t packet_qwords(const std::uint8_t *mem, std::uint32_t address);
 std::int64_t *g_capture = nullptr;
 
 ProgramFn jit_program(std::uint64_t key, std::uint32_t address) {
@@ -1035,6 +1037,15 @@ void install_live() {
 
 void kick(int unit, std::uint32_t address) {
     if (g_kick_log && unit == 1) g_kick_log->push_back(address);
+    if (g_kick_bytes && unit == 1) {
+        const std::uint32_t q = packet_qwords(g_vu1_mem, address), a = address & 1023u;
+        g_kick_bytes->insert(g_kick_bytes->end(), reinterpret_cast<const std::uint8_t *>(&address), reinterpret_cast<const std::uint8_t *>(&address) + 4);
+        g_kick_bytes->insert(g_kick_bytes->end(), reinterpret_cast<const std::uint8_t *>(&q), reinterpret_cast<const std::uint8_t *>(&q) + 4);
+        for (std::uint32_t k = 0; k < q; ++k) {
+            const std::uint8_t *at = g_vu1_mem + ((a + k) & 1023u) * 16;
+            g_kick_bytes->insert(g_kick_bytes->end(), at, at + 16);
+        }
+    }
     Unit u = unit_of(unit);
     xgkick(u, address);
 }
@@ -1166,7 +1177,8 @@ void interpret(int unit, std::uint32_t pc) {
     // what run_entry and lookup would do for it, without their set-up. Anything else (a new program, a changed code memory, a program
     // that is not compiled) takes the long way.
     static const bool plain = std::getenv("PS2_VU_INTERPRET") == nullptr && std::getenv("PS2_VU_COUNT") == nullptr && std::getenv("PS2_VU_CHECK") == nullptr &&
-                              std::getenv("PS2_VU_TIME") == nullptr && std::getenv("PS2_TRACE_VU1RUN") == nullptr && jit::mode() == 0;
+                              std::getenv("PS2_VU_TIME") == nullptr && std::getenv("PS2_TRACE_VU1RUN") == nullptr && std::getenv("PS2_VU1_DUMP") == nullptr &&
+                              jit::mode() == 0;
     for (;;) {
         if (plain && !live::ready()) {
             const EntryCache &e = g_entries[(pc & 16383u) >> 3];
@@ -1219,7 +1231,14 @@ std::uint64_t &time_last_stamp() {
     return v;
 }
 
+bool &time_reported() {
+    static bool v = false;
+    return v;
+}
+
 void time_report() {
+    if (time_reported() || time_rows().empty()) return;
+    time_reported() = true;
     time_last_stamp() = time_stamp();
     std::uint64_t calls = 0, ticks = 0;
     std::vector<std::pair<std::uint64_t, TimeRow>> sorted(time_rows().begin(), time_rows().end());
@@ -1244,6 +1263,72 @@ void time_note(std::uint64_t key, std::uint64_t ticks) {
     TimeRow &row = time_rows()[key];
     ++row.calls;
     row.ticks += ticks;
+}
+
+// PS2_VU1_DUMP=KEY:EVERY:COUNT:DIR (hex key): every EVERY-th call of that compiled VU1 program, COUNT times, writes DIR/call-N.bin with what
+// goes in and what comes out (the reference for a native version, tests/vu1_native.cpp), and DIR/code.bin once. A call file: "VU1C",
+// key, entry, top, itop, sizeof(Vu0Regs), registers and the 16 KiB data memory before, the same after, then the kicks: their count and
+// for each the address, the quadwords up to the end of the packet and those quadwords as the GIF read them at the kick.
+struct Vu1Dump {
+    std::uint64_t key = 0, every = 1, count = 0, seen = 0, written = 0;
+    std::string dir;
+    bool code_written = false;
+};
+Vu1Dump &vu1_dump() {
+    static Vu1Dump d = [] {
+        Vu1Dump v;
+        const char *spec = std::getenv("PS2_VU1_DUMP");
+        if (!spec) return v;
+        char dir[512] = {};
+        unsigned long long key = 0, every = 1, count = 0;
+        if (std::sscanf(spec, "%llx:%llu:%llu:%511s", &key, &every, &count, dir) == 4) {
+            v.key = key, v.every = std::max(1ull, every), v.count = count, v.dir = dir;
+            std::fprintf(stderr, "[vu1-dump] program %016llX: every %llu-th call, %llu calls, into %s\n", key, every, count, dir);
+        }
+        return v;
+    }();
+    return d;
+}
+std::uint32_t packet_qwords(const std::uint8_t *mem, std::uint32_t address) {  // the GIF's walk to the tag with EOP, at most the whole memory
+    constexpr std::uint32_t qwords = 1024;
+    std::uint32_t q = address & (qwords - 1), count = 0;
+    while (count < qwords) {
+        std::uint64_t lo;
+        std::memcpy(&lo, mem + q * 16, 8);
+        const std::uint32_t nloop = static_cast<std::uint32_t>(lo) & 0x7FFFu, flg = static_cast<std::uint32_t>(lo >> 58) & 3u;
+        std::uint32_t nreg = static_cast<std::uint32_t>(lo >> 60) & 0xFu;
+        if (!nreg) nreg = 16;
+        const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        count += 1 + body;
+        q = (q + 1 + body) & (qwords - 1);
+        if ((lo >> 15) & 1u) break;
+    }
+    return std::min(count, qwords);
+}
+
+void dump_vu1_call(ProgramFn fn, std::uint32_t pc, std::uint64_t key) {
+    Vu1Dump &d = vu1_dump();
+    std::vector<std::uint8_t> out;
+    const auto put = [&out](const void *p, std::size_t n) { out.insert(out.end(), static_cast<const std::uint8_t *>(p), static_cast<const std::uint8_t *>(p) + n); };
+    const std::uint32_t entry = pc & 16383u, t = g_top, it = g_itop, regs = sizeof(Vu0Regs);
+    put("VU1C", 4); put(&key, 8); put(&entry, 4); put(&t, 4); put(&it, 4); put(&regs, 4);
+    put(&g_vu1, sizeof g_vu1); put(g_vu1_mem, 16384);
+    std::vector<std::uint8_t> kicks;
+    g_kick_bytes = &kicks;
+    fn(g_vu1, g_vu1_mem);
+    g_kick_bytes = nullptr;
+    put(&g_vu1, sizeof g_vu1); put(g_vu1_mem, 16384);
+    put(kicks.data(), kicks.size());
+    std::error_code error;
+    std::filesystem::create_directories(d.dir, error);
+    if (!d.code_written) {
+        d.code_written = true;
+        if (std::FILE *f = std::fopen((d.dir + "/code.bin").c_str(), "wb")) { std::fwrite(g_vu1_code, 1, 16384, f); std::fclose(f); }
+    }
+    char name[64];
+    std::snprintf(name, sizeof name, "/call-%04llu.bin", static_cast<unsigned long long>(d.written));
+    if (std::FILE *f = std::fopen((d.dir + name).c_str(), "wb")) { std::fwrite(out.data(), 1, out.size(), f); std::fclose(f); }
+    ++d.written;
 }
 
 void run_entry(int unit, std::uint32_t pc) {
@@ -1311,6 +1396,10 @@ void run_entry(int unit, std::uint32_t pc) {
                 g_vu1 = after;
                 std::memcpy(g_vu1_mem, run_mem, sizeof g_vu1_mem);
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
+                return;
+            }
+            if (Vu1Dump &d = vu1_dump(); d.key && d.written < d.count && g_entries[(pc & 16383u) >> 3].key == d.key && d.seen++ % d.every == 0) {
+                dump_vu1_call(fn, pc, d.key);
                 return;
             }
             static const bool timed = std::getenv("PS2_VU_TIME") != nullptr;
@@ -1664,3 +1753,8 @@ void state(ps2::state::Stream &s) {
 }
 
 }
+
+namespace ps2::vu {
+// PS2_VU_TIME: the table of compiled VU1 programs by time, also when the program ends with a quick exit (no atexit)
+void report_times() { time_report(); }
+}  // namespace ps2::vu
