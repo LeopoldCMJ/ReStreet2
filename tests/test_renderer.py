@@ -19,3 +19,15 @@ def test_gpu_env_turns_the_card_path_on():
     env = restreet_play.GPU_RENDERER_ENV
     assert env["PS2_GPU_HW"] == "1"
     assert env["PS2_GPU_HW_INDEP_MAX"] == "all" and env["PS2_GPU_HW_SWITCH_MIN"] == "0"
+
+
+def test_pipeline_list_is_seeded_once(tmp_path, monkeypatch):
+    shipped = tmp_path / "repo" / "game" / "hw-pipelines.txt"
+    shipped.parent.mkdir(parents=True)
+    shipped.write_text("00007002\n")
+    monkeypatch.setattr(restreet_play, "TOOLS", tmp_path / "repo" / "tools")
+    data = tmp_path / "data"
+    path = restreet_play.pipeline_list(data)
+    assert path == data / "live" / "hw-pipelines.txt" and path.read_text() == "00007002\n"
+    path.write_text("00007002\n0000f802\n")  # the game added one: a later start keeps it
+    assert restreet_play.pipeline_list(data).read_text() == "00007002\n0000f802\n"

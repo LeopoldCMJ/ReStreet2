@@ -87,6 +87,17 @@ def renderer_from_ini(path: Path) -> str:
     return "classic"
 
 
+def pipeline_list(data: Path) -> Path:
+    """The GPU renderer's pipelines are built while the game starts from this list (and new ones are added to it), so the match does not
+    stutter while they are made. A first start takes the list of game/hw-pipelines.txt."""
+    path = data / "live" / "hw-pipelines.txt"
+    shipped = TOOLS.parent / "game" / "hw-pipelines.txt"
+    if not path.exists() and shipped.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(shipped, path)
+    return path
+
+
 def player_env(multitap: bool, keyboard_player: bool) -> dict:
     """Up to four players: controller 1 in port 1, controllers 2 to 4 in a multitap in port 2 (docs/experiments/local-player-slot-audit.md)."""
     env = {}
@@ -185,6 +196,8 @@ def main(argv=None) -> int:
     ap.add_argument("--delay", type=int, help="online (host): input delay in frames (default: from the round trip)")
     ap.add_argument("--lobby-file", help="tests: write the control port (PORT:SECRET) here, for tools/restreet_lobby_ctl.py")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--env", action="append", default=[], metavar="K=V", help=argparse.SUPPRESS)   # tools: extra runtime settings (restreet_bench.py)
+    ap.add_argument("--card", help=argparse.SUPPRESS)                                               # tools: another save card (restreet_bench.py)
     a = ap.parse_args(argv)
     try:
         a.exe = str(Path(a.exe).expanduser().resolve(strict=True))
@@ -207,8 +220,8 @@ def main(argv=None) -> int:
 
     setup = ensure_layer("setup", disc, data)
     play = ensure_layer("play", disc, data)
-    card = data / "card.ps2"
-    if not card.exists():
+    card = Path(a.card).expanduser().resolve() if a.card else data / "card.ps2"
+    if not a.card and not card.exists():
         log(step="first-run", status="creating save card (about a minute)")
         cmd = [sys.executable, str(TOOLS / "restreet_first_run.py"), "--card", str(card), "--exe", a.exe,
                "--elf", a.elf, "--disc", str(setup), "--patches", str(setup / "fe-table.patches"), "--cwd", a.cwd,
@@ -239,14 +252,18 @@ def main(argv=None) -> int:
         env["PS2_GRAPHICS_FILE"] = str(data / "graphics.ini")
     if a.renderer == "gpu" or (a.renderer is None and renderer_from_ini(data / "graphics.ini") == "gpu"):
         env.update(GPU_RENDERER_ENV)
+        env["PS2_HW_PIPELINES"] = str(pipeline_list(data))
     env["PS2_WINDOW_TITLE"] = WINDOW_TITLE
     env.update(player_env(not a.no_multitap, a.keyboard_player))
     env.update(PS2_EE_LIVE=str(data / "live" / "ee-live"), PS2_VU_LIVE=str(data / "live" / "vu-live"))
+    for item in a.env:
+        key, _, value = item.partition("=")
+        env[key] = value
     if os.environ.get("FS2_RUNNER_PRIVATE_DISPLAY"):
         env["FS2_RUNNER_PRIVATE_DISPLAY"] = os.environ["FS2_RUNNER_PRIVATE_DISPLAY"]
     keys = data / "keys.ini"
     first_session = not keys.exists()
-    if first_session:
+    if first_session and "PS2_SCALE" not in env:
         env["PS2_SCALE"] = DEFAULT_SCALE  # keys.ini does not exist yet; it is set there after this session
     elif not a.dry_run and default_scale_in_keys(keys):
         log(step="keys", scale=DEFAULT_SCALE)
