@@ -37,7 +37,7 @@ WireGuard) and share the code for this network.
 virtual network, or let a player without it host. Codes hold IPv4 addresses only; give an IPv6 address as it is.
 
 **Delay.** What you press reaches the game a few frames later on every computer, the same for everyone: two frames (33 ms) on a home
-network, one frame more for every 17 ms of round trip, eight at most. `--delay N` on the host chooses it. When a computer's presses
+network, one frame more for every 17 ms of the slowest round trip measured, twelve at most. `--delay N` on the host chooses it. When a computer's presses
 are late the game waits for them and says who it waits for; after 15 seconds without an answer the session ends.
 
 **Same game.** Every computer needs the same disc (the PAL SLES-53797) and the same game mods; the host refuses one that differs and says
@@ -55,8 +55,9 @@ every run (`docs/how-it-works.md`; recordings replay with all checkpoints equal)
 2. **Lockstep** (`engine/runtime/src/netplay.cpp`, UDP). At every frame the runtime takes the local players' pads once
    (`latch_pads`); online, it hands them to the session for frame + delay and gets back the pads of all four ports for this frame.
    Clients send their pads to the host; the host puts each frame together when it has every computer's pads and sends it to everyone.
-   Every packet repeats what the other side has not confirmed (up to 30 frames), so a lost packet costs only a few milliseconds.
-   Packets go every 4 ms; a frame of four pads is 36 bytes.
+   A packet goes out when a frame's pads are new (about 60 a second), carries them and the few frames still on their way, so the next
+   packet covers a lost one; a frame unconfirmed for a round trip is sent again. A pad that did not change is one byte, so two players
+   send about 50 to 130 kbit/s each way.
 3. **Checks**. Each computer chains a digest of a slice of memory, the CPU registers and the emulated time every frame (the same as
    recordings); every 60 frames clients send theirs and the host compares.
 
@@ -72,7 +73,12 @@ Rewinding and replaying frames (rollback) would hide the delay but costs 8-11 ms
   same as a local two-player run with every press moved by the delay; once on a clean network (delay 3), once with 15 % loss, 10–30 ms
   lag and 10–20 ms jitter each way (delay 4, round trip about 55 ms). A local run without the second player differs.
 
-Test settings, for the side that sends: `PS2_NET_TEST_LAG_MS`, `PS2_NET_TEST_JITTER_MS`, `PS2_NET_TEST_LOSS` (percent).
+Simulated networks, for the side that sends: `PS2_NET_TEST_PROFILE` = `lan`, `wifi`, `bad-wifi`, `far`, `mobile`, `slow` or `awful`
+(engine/runtime/src/netplay.cpp, `kProfiles`), or each part: `PS2_NET_TEST_LAG_MS`, `PS2_NET_TEST_JITTER_MS`, `PS2_NET_TEST_LOSS`
+(percent), `PS2_NET_TEST_LOSS_BURST` (packets lost in a row on average), `PS2_NET_TEST_KBPS` (upload, with a 64 KB router queue).
+`ps2netplaytest --profiles [NAME]` plays 10 s at 60 frames a second on each and prints the delay, the traffic and how long the game
+waited (2026-12-04: at most 0.1 % on lan, wifi, far and slow; 4-5 % on bad-wifi and mobile; awful, 220-380 ms with 10 % loss in
+bursts, runs at about a third of the speed but stays the same match).
 
 Codes and the router's port opening: `python3 -m unittest tests.test_lobby` (with a pretend router).
 

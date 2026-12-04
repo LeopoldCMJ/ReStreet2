@@ -20,7 +20,7 @@ import time
 import zlib
 from pathlib import Path
 
-PROTOCOL = 1
+PROTOCOL = 2  # 2: pads coded against the previous one (engine/runtime/src/netplay.cpp)
 DEFAULT_PORT = 47652
 FRAME_MS = 1000 / 60
 
@@ -47,8 +47,9 @@ def engine_identity(exe: Path) -> str:
 
 
 def choose_delay(rtt_ms: float) -> int:
-    """Frames between a press and the game seeing it: enough for the round trip through the host, plus one."""
-    return max(2, min(8, math.ceil(rtt_ms / FRAME_MS) + 1))
+    """Frames between a press and the game seeing it: the slowest round trip through the host and 10 ms of sending, plus one frame
+    (engine/tests/netplay_loop.cpp --profiles measures how often each network waits with it)."""
+    return max(2, min(12, math.ceil((rtt_ms + 10) / FRAME_MS) + 1))
 
 
 class Line:
@@ -111,7 +112,7 @@ def host_meeting(port: int, computers: int, local_players: int, game: str, engin
                     ln.send(ping=t)
                     ln.recv()
                     rtts.append((time.perf_counter() - t) * 1000)
-                rtt = sorted(rtts)[len(rtts) // 2]
+                rtt = max(rtts)
                 used += int(hello.get("players", 1))
                 clients.append((ln, hello, rtt))
                 note = "" if hello.get("engine") == engine else " (another build of the engine: if the games differ, both stop and say so)"

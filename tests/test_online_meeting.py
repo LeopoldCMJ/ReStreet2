@@ -71,7 +71,7 @@ class Meeting(unittest.TestCase):
         self.assertEqual(ro.split_address("10.0.0.2:5000"), ("10.0.0.2", 5000))
         self.assertEqual(ro.split_address("[::1]:7"), ("::1", 7))
         self.assertEqual(ro.split_address("[fe80::1]"), ("fe80::1", ro.DEFAULT_PORT))
-        self.assertEqual([ro.choose_delay(r) for r in (1, 30, 60, 500)], [2, 3, 5, 8])
+        self.assertEqual([ro.choose_delay(r) for r in (1, 30, 60, 500)], [2, 4, 6, 12])
 
     def test_game_identity_ignores_pictures(self):
         with tempfile.TemporaryDirectory() as td:

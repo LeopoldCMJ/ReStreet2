@@ -44,14 +44,26 @@ struct Config {
     std::vector<int> owner;          // per port: the peer that plays it, -1 = nobody
     int timeout_ms = 15000;          // without a packet from a peer for this long, the session ends
     int boot_timeout_ms = 120000;    // before the first packet (the other computer may still be starting)
-    // tests: what the network does to packets this side sends
-    int test_lag_ms = 0, test_jitter_ms = 0, test_loss_percent = 0;
+    // tests: what the network does to packets this side sends. Loss comes in bursts of test_loss_burst packets on average (1: each
+    // packet alone); test_kbps limits the upload (kilobits per second, 0: no limit), with a router queue of 64 KB behind it.
+    int test_lag_ms = 0, test_jitter_ms = 0, test_loss_percent = 0, test_loss_burst = 1, test_kbps = 0;
+
+    // A named network for tests (PS2_NET_TEST_PROFILE): lan, wifi, bad-wifi, far, mobile, slow, awful. False for an unknown name.
+    bool apply_test_profile(const std::string &name);
+    static const std::vector<std::string> &test_profiles();
 
     // PS2_NET_* (docs/online.md); false when online play is not asked for. `why` says what is wrong in a request.
     static bool from_env(Config &out, std::string &why);
 };
 
 enum class Wait { ready, waiting, ended };
+
+// What a session sent and how long the game waited, for tests and the log.
+struct Stats {
+    std::uint64_t packets_sent = 0, bytes_sent = 0;  // bytes with the UDP and IP headers (28)
+    std::uint64_t frames = 0, waits = 0;             // frames asked for; of them, those that had to wait
+    double wait_ms_total = 0, wait_ms_max = 0;
+};
 
 class Session {
 public:
@@ -71,6 +83,7 @@ public:
     std::string waiting_for() const;
     int rtt_ms() const;  // newest round trip to the host (client) or the slowest client (host); -1 unknown
     bool ended(std::string &why) const;
+    Stats stats() const;
     std::vector<int> local_ports() const;  // the ports this computer's players play, in order
 
     struct Impl;

@@ -1,7 +1,9 @@
 // Online play: lockstep exchange of pad states over UDP (ps2/netplay.hpp, docs/online.md).
 //
-// Packets are small and sent every few milliseconds; each one repeats everything the other side has not confirmed yet (up to
-// kMaxFrames frames), so a lost packet costs nothing but the next one's few milliseconds. Nothing is ever resent on its own.
+// A packet goes out as soon as there is something new (a frame's pads), at most every kSendEveryMs, and at least every kKeepAliveMs
+// with the acknowledgements. It carries the new frames and those the other side has not confirmed after about a round trip, so a lost
+// packet costs about one round trip and a slow upload is not filled with copies. A pad equal to the previous one of its port is one
+// byte. Two players playing for a second send about 5 KB each way (tests: ps2netplaytest --profiles).
 #include "ps2/netplay.hpp"
 
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <ranges>
 #include <sstream>
 #include <thread>
 
@@ -46,7 +49,8 @@ namespace {
 
 constexpr std::uint32_t kMagic = 0x4E325352;  // "RS2N"
 constexpr int kMaxFrames = 30;                // per packet: 30 frames of 4 ports = 1080 bytes, under any path's MTU
-constexpr int kSendEveryMs = 4;
+constexpr int kSendEveryMs = 4;    // at most this often
+constexpr int kKeepAliveMs = 16;  // at least this often
 #if defined(MSG_DONTWAIT)
 constexpr int kDontWait = MSG_DONTWAIT;
 #else
@@ -72,6 +76,11 @@ struct Writer {
         for (std::uint8_t a : p.axes) u8(a);
         u8(p.l2); u8(p.r2); u8(p.connected ? 1 : 0);
     }
+    void pad_after(const Pad &p, Pad &previous) {  // 0: the same as the previous pad of this port; 1 and the pad
+        if (p == previous) { u8(0); return; }
+        u8(1); pad(p);
+        previous = p;
+    }
 };
 
 struct Reader {
@@ -89,6 +98,12 @@ struct Reader {
         q.l2 = u8(); q.r2 = u8(); q.connected = u8() != 0;
         return q;
     }
+    Pad pad_after(Pad &previous) {
+        const std::uint8_t kind = u8();
+        if (kind == 1) previous = pad();
+        else if (kind != 0) ok = false;
+        return previous;
+    }
 };
 
 int env_int(const char *name, int fallback) {
@@ -97,6 +112,38 @@ int env_int(const char *name, int fallback) {
 }
 
 }  // namespace
+
+namespace {
+struct Profile { const char *name; int lag, jitter, loss, burst, kbps; };
+// one way, what each side's packets meet; round trips are about twice the lag plus the jitter
+constexpr Profile kProfiles[] = {
+    {"lan", 1, 1, 0, 1, 0},          // same house
+    {"wifi", 12, 8, 1, 1, 0},        // a good connection in the same country: 25-40 ms round trip
+    {"bad-wifi", 30, 40, 4, 3, 0},   // busy wifi: 60-140 ms, losses in bursts
+    {"far", 75, 10, 1, 1, 0},        // another continent: 150-170 ms
+    {"mobile", 45, 35, 3, 4, 512},   // a phone's connection shared over wifi
+    {"slow", 25, 5, 1, 1, 128},      // a 128 kbit/s upload
+    {"awful", 110, 80, 10, 5, 128},  // the worst that should still finish
+};
+}  // namespace
+
+bool Config::apply_test_profile(const std::string &name) {
+    for (const Profile &p : kProfiles)
+        if (name == p.name) {
+            test_lag_ms = p.lag, test_jitter_ms = p.jitter, test_loss_percent = p.loss, test_loss_burst = p.burst, test_kbps = p.kbps;
+            return true;
+        }
+    return false;
+}
+
+const std::vector<std::string> &Config::test_profiles() {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> v;
+        for (const Profile &p : kProfiles) v.push_back(p.name);
+        return v;
+    }();
+    return names;
+}
 
 bool Config::from_env(Config &c, std::string &why) {
     const char *role = std::getenv("PS2_NET_ROLE");
@@ -111,9 +158,15 @@ bool Config::from_env(Config &c, std::string &why) {
     c.token = static_cast<std::uint32_t>(std::strtoul(std::getenv("PS2_NET_TOKEN") ? std::getenv("PS2_NET_TOKEN") : "0", nullptr, 10));
     if (const char *a = std::getenv("PS2_NET_ADDRESS")) c.address = a;
     c.timeout_ms = env_int("PS2_NET_TIMEOUT_MS", c.timeout_ms);
-    c.test_lag_ms = env_int("PS2_NET_TEST_LAG_MS", 0);
-    c.test_jitter_ms = env_int("PS2_NET_TEST_JITTER_MS", 0);
-    c.test_loss_percent = env_int("PS2_NET_TEST_LOSS", 0);
+    if (const char *profile = std::getenv("PS2_NET_TEST_PROFILE"); profile && *profile && !c.apply_test_profile(profile)) {
+        why = std::string("PS2_NET_TEST_PROFILE: no network named ") + profile;
+        return false;
+    }
+    c.test_lag_ms = env_int("PS2_NET_TEST_LAG_MS", c.test_lag_ms);
+    c.test_jitter_ms = env_int("PS2_NET_TEST_JITTER_MS", c.test_jitter_ms);
+    c.test_loss_percent = env_int("PS2_NET_TEST_LOSS", c.test_loss_percent);
+    c.test_loss_burst = std::max(1, env_int("PS2_NET_TEST_LOSS_BURST", c.test_loss_burst));
+    c.test_kbps = env_int("PS2_NET_TEST_KBPS", c.test_kbps);
     // PS2_NET_OWNERS: the peer of each port, e.g. "0,1" or "0,1,1,2"; "-" for a port nobody plays
     c.owner.assign(kPorts, -1);
     const char *owners = std::getenv("PS2_NET_OWNERS");
@@ -139,6 +192,7 @@ std::string Session::waiting_for() const { return {}; }
 int Session::rtt_ms() const { return -1; }
 bool Session::ended(std::string &) const { return false; }
 std::vector<int> Session::local_ports() const { return {}; }
+Stats Session::stats() const { return {}; }
 #else
 
 struct Session::Impl {
@@ -174,11 +228,14 @@ struct Session::Impl {
         std::uint64_t input_ack = 0;     // all of [input_base, input_ack] are here
         std::uint64_t frames_ack = 0;    // the client has every frame up to this
         std::uint64_t digest_frame = 0, digest_value = 0;
+        std::map<std::uint64_t, std::uint32_t> frames_sent_at;  // host: when each unconfirmed frame last went to this client
     };
     Peer peers[kMaxPeers];
 
     // client
     std::map<std::uint64_t, std::vector<Pad>> sent;  // own pad states the host has not confirmed
+    std::map<std::uint64_t, std::uint32_t> sent_at;   // when each of them last went out
+    bool fresh = false;                               // something new to send
     std::uint64_t frames_have = 0;                    // every frame up to this is here
     std::uint64_t latest_digest_frame = 0, latest_digest = 0;
     // host
@@ -187,8 +244,23 @@ struct Session::Impl {
 
     // tests: packets held back
     struct Held { std::uint32_t due; int peer; std::vector<std::uint8_t> data; };
-    std::deque<Held> held;
+    std::deque<Held> held;  // in the order they arrive (jitter reorders)
     std::mt19937 rng{12345};
+    bool loss_burst = false;      // the simulated network is losing packets now
+    double link_free_at = 0;      // the simulated upload is busy until then (ms)
+    Stats st;
+    std::uint32_t wait_started = 0;
+
+    double uniform() { return std::uniform_real_distribution<double>(0, 1)(rng); }
+
+    // Gilbert model: losses come in bursts of test_loss_burst packets on average, test_loss_percent of all packets
+    bool simulated_loss() {
+        if (!cfg.test_loss_percent) return false;
+        const double loss = std::min(cfg.test_loss_percent, 90) / 100.0, burst = std::max(cfg.test_loss_burst, 1);
+        if (loss_burst) loss_burst = uniform() >= 1.0 / burst;
+        else loss_burst = uniform() < loss / (burst * (1 - loss));
+        return loss_burst;
+    }
 
     Pad neutral(int port) const {
         Pad p;
@@ -233,6 +305,7 @@ struct Session::Impl {
                 for (int p = 0; p < cfg.peers; ++p) peers[p].inputs.erase(f);
             }
             frames[f] = out;
+            fresh = true;
             cv.notify_all();
         }
     }
@@ -244,13 +317,26 @@ struct Session::Impl {
     }
 
     void send(int peer, std::vector<std::uint8_t> data) {
-        if (cfg.test_loss_percent && static_cast<int>(rng() % 100) < cfg.test_loss_percent) return;
-        if (cfg.test_lag_ms || cfg.test_jitter_ms) {
-            const int jitter = cfg.test_jitter_ms ? static_cast<int>(rng() % static_cast<unsigned>(cfg.test_jitter_ms + 1)) : 0;
-            held.push_back({now_ms() + static_cast<std::uint32_t>(cfg.test_lag_ms + jitter), peer, std::move(data)});
-            return;
+        constexpr int kWireHeader = 28;  // IPv4 and UDP
+        ++st.packets_sent;
+        st.bytes_sent += data.size() + kWireHeader;
+        const std::uint32_t t = now_ms();
+        double due = t;
+        if (cfg.test_kbps) {  // the upload sends one packet after the other; a full router queue drops new ones
+            const double queue_ms = 64.0 * 1024 * 8 / cfg.test_kbps;
+            link_free_at = std::max(link_free_at, static_cast<double>(t));
+            if (link_free_at - t > queue_ms) return;
+            link_free_at += (data.size() + kWireHeader) * 8.0 / cfg.test_kbps;
+            due = link_free_at;
         }
-        send_raw(peer, data);
+        if (simulated_loss()) return;
+        if (cfg.test_lag_ms || cfg.test_jitter_ms)
+            due += cfg.test_lag_ms + (cfg.test_jitter_ms ? static_cast<int>(rng() % static_cast<unsigned>(cfg.test_jitter_ms + 1)) : 0);
+        if (due <= t && held.empty()) { send_raw(peer, data); return; }
+        const Held h{static_cast<std::uint32_t>(due), peer, std::move(data)};
+        auto at = std::upper_bound(held.begin(), held.end(), h.due,
+                                   [](std::uint32_t d, const Held &x) { return static_cast<std::int32_t>(d - x.due) < 0; });
+        held.insert(at, h);
     }
 
     void header(Writer &w, std::uint8_t type, std::uint8_t flags, const Peer &to) {
@@ -260,40 +346,74 @@ struct Session::Impl {
     }
 
     // under m
+    // Where the next packet starts in `pending` (unconfirmed frames in order; `sent_when`: when each last went out): at the first frame
+    // unconfirmed for longer than a round trip, else at the newest frames still on their way (about a round trip of them, so a lost
+    // packet is covered by the next one), else at the first never sent. 0: nothing to send.
+    template <class Map>
+    std::uint64_t first_due(const Map &pending, const std::map<std::uint64_t, std::uint32_t> &sent_when, int rtt, std::uint32_t t) const {
+        const std::uint32_t again = static_cast<std::uint32_t>(rtt < 0 ? 60 : rtt + rtt / 4 + 2 * kKeepAliveMs);
+        const std::size_t in_flight = static_cast<std::size_t>(std::clamp((rtt < 0 ? 60 : rtt) / 16 + 2, 2, 8));
+        std::uint64_t unsent = 0;
+        std::vector<std::uint64_t> keys;
+        for (const auto &entry : pending) {
+            auto at = sent_when.find(entry.first);
+            if (at != sent_when.end() && t - at->second >= again) return entry.first;
+            if (at == sent_when.end() && !unsent) unsent = entry.first;
+            keys.push_back(entry.first);
+        }
+        if (!unsent) return 0;
+        return std::min(unsent, keys[keys.size() > in_flight ? keys.size() - in_flight : 0]);
+    }
+
     void send_all() {
         const std::uint8_t flags = static_cast<std::uint8_t>((bye_left > 0 ? kBye : 0) | (desync_frame ? kDesync : 0));
         if (bye_left > 0) --bye_left;
+        const std::uint32_t t = now_ms();
         if (cfg.host) {
             for (int p = 1; p < cfg.peers; ++p) {
                 Peer &c = peers[p];
                 if (!c.known) continue;
+                c.frames_sent_at.erase(c.frames_sent_at.begin(), c.frames_sent_at.upper_bound(c.frames_ack));
                 Writer w;
                 header(w, kFrames, flags, c);
                 w.u32(static_cast<std::uint32_t>(c.input_ack));
-                auto it = frames.upper_bound(c.frames_ack);
+                const std::uint64_t due = first_due(std::ranges::subrange(frames.upper_bound(c.frames_ack), frames.end()), c.frames_sent_at, c.rtt, t);
+                auto it = due ? frames.find(due) : frames.end();
                 const std::uint32_t first = it == frames.end() ? 0 : static_cast<std::uint32_t>(it->first);
                 std::vector<const Frame *> list;
-                for (; it != frames.end() && list.size() < static_cast<std::size_t>(kMaxFrames); ++it) list.push_back(&it->second);
+                for (; it != frames.end() && list.size() < static_cast<std::size_t>(kMaxFrames); ++it) {
+                    list.push_back(&it->second);
+                    c.frames_sent_at[it->first] = t;
+                }
                 w.u32(first); w.u8(static_cast<std::uint8_t>(list.size()));
                 w.u32(static_cast<std::uint32_t>(desync_frame));
+                Frame previous{};
                 for (const Frame *f : list)
-                    for (const Pad &pad : *f) w.pad(pad);
+                    for (int port = 0; port < kPorts; ++port) w.pad_after((*f)[port], previous[port]);
                 send(p, std::move(w.b));
             }
         } else {
             Peer &h = peers[0];
+            sent_at.erase(sent_at.begin(), sent_at.lower_bound(sent.empty() ? ~0ull : sent.begin()->first));
             Writer w;
             header(w, kInput, flags, h);
             w.u32(static_cast<std::uint32_t>(frames_have));
-            const std::uint32_t first = sent.empty() ? 0 : static_cast<std::uint32_t>(sent.begin()->first);
+            const std::uint64_t due = first_due(sent, sent_at, h.rtt, t);
+            auto it = due ? sent.find(due) : sent.end();
+            const std::uint32_t first = it == sent.end() ? 0 : static_cast<std::uint32_t>(it->first);
             std::vector<const std::vector<Pad> *> list;
-            for (auto it = sent.begin(); it != sent.end() && list.size() < static_cast<std::size_t>(kMaxFrames); ++it) list.push_back(&it->second);
+            for (; it != sent.end() && list.size() < static_cast<std::size_t>(kMaxFrames); ++it) {
+                list.push_back(&it->second);
+                sent_at[it->first] = t;
+            }
             w.u32(first); w.u8(static_cast<std::uint8_t>(list.size())); w.u8(static_cast<std::uint8_t>(mine.size()));
             w.u32(static_cast<std::uint32_t>(latest_digest_frame)); w.u64(latest_digest);
+            std::vector<Pad> previous(mine.size());
             for (const auto *v : list)
-                for (const Pad &pad : *v) w.pad(pad);
+                for (std::size_t seat = 0; seat < v->size(); ++seat) w.pad_after((*v)[seat], previous[seat]);
             send(0, std::move(w.b));
         }
+        fresh = bye_left > 0;  // goodbyes go out quickly
     }
 
     // under m
@@ -324,9 +444,10 @@ struct Session::Impl {
             const std::uint64_t dframe = r.u32(), dvalue = r.u64();
             if (!r.ok) return;
             p.frames_ack = std::max(p.frames_ack, ack);
+            std::vector<Pad> previous(static_cast<std::size_t>(seats));
             for (int i = 0; i < count; ++i) {
                 std::vector<Pad> v(static_cast<std::size_t>(seats));
-                for (Pad &pad : v) pad = r.pad();
+                for (std::size_t seat = 0; seat < v.size(); ++seat) v[seat] = r.pad_after(previous[seat]);
                 if (!r.ok) return;
                 const std::uint64_t f = first + static_cast<std::uint64_t>(i);
                 if (!p.input_base) {
@@ -350,9 +471,10 @@ struct Session::Impl {
             const std::uint64_t desync = r.u32();
             if (!r.ok) return;
             sent.erase(sent.begin(), sent.upper_bound(input_ack));
+            Frame previous{};
             for (int i = 0; i < count; ++i) {
                 Frame f;
-                for (Pad &pad : f) pad = r.pad();
+                for (int port = 0; port < kPorts; ++port) f[port] = r.pad_after(previous[port]);
                 if (!r.ok) return;
                 if (first + static_cast<std::uint64_t>(i) > frames_have) frames.emplace(first + static_cast<std::uint64_t>(i), f);
             }
@@ -405,7 +527,7 @@ struct Session::Impl {
                 send_raw(held.front().peer, held.front().data);
                 held.pop_front();
             }
-            if (t - last_send >= static_cast<std::uint32_t>(kSendEveryMs)) {
+            if ((fresh && t - last_send >= static_cast<std::uint32_t>(kSendEveryMs)) || t - last_send >= static_cast<std::uint32_t>(kKeepAliveMs)) {
                 last_send = t;
                 send_all();
             }
@@ -494,11 +616,12 @@ void Session::stop() {
     {
         std::lock_guard<std::mutex> hold(impl_->m);
         impl_->bye_left = 8;  // also carries a difference the host found, which may have ended the session a moment ago
+        impl_->fresh = true;
     }
-    for (int i = 0; i < 20; ++i) {  // goodbye goes out with the next few packets
+    for (int i = 0; i < 100; ++i) {  // goodbye goes out with the next few packets (and through a test's slow network)
         {
             std::lock_guard<std::mutex> hold(impl_->m);
-            if (impl_->bye_left == 0) break;
+            if (impl_->bye_left == 0 && impl_->held.empty()) break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -535,12 +658,20 @@ Wait Session::exchange(std::uint64_t frame, const std::vector<Pad> &local, Frame
         s.merge();
     } else {
         s.sent[target] = mine;
+        s.fresh = true;
     }
     s.wait_frame = frame;
+    ++s.st.frames;
     for (;;) {
         auto it = s.frames.find(frame);
         if (it != s.frames.end()) {
             out = it->second;
+            if (s.wait_since) {
+                const double waited = now_ms() - s.wait_since;
+                ++s.st.waits;
+                s.st.wait_ms_total += waited;
+                s.st.wait_ms_max = std::max(s.st.wait_ms_max, waited);
+            }
             // keep a few seconds of frames for clients that have not confirmed them
             std::uint64_t keep = frame > 600 ? frame - 600 : 0;
             if (s.cfg.host)
@@ -603,6 +734,12 @@ bool Session::ended(std::string &why) const {
 }
 
 std::vector<int> Session::local_ports() const { return impl_ ? impl_->mine : std::vector<int>{}; }
+
+Stats Session::stats() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> hold(impl_->m);
+    return impl_->st;
+}
 
 #endif
 
