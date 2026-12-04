@@ -95,6 +95,19 @@ class GameLoopTest(unittest.TestCase):
         self.assertIn("left", h.runs()[2]["RESTREET_LOBBY_NOTE"])
         self.assertEqual(len(h.loop.party.state()["members"]), 1)
 
+    def test_lobby_ctl_drives_it(self):
+        import subprocess
+        h = Launcher(Path(self.td.name, "h"), self.port)
+        self.launchers.append(h)
+        f = Path(self.td.name, "lobby"); f.write_text(h.loop.control.env()["RESTREET_LOBBY"])
+        ctl = lambda *a: subprocess.run([sys.executable, str(HERE.parent / "tools/restreet_lobby_ctl.py"), str(f), *a],
+                                        capture_output=True, text=True, timeout=20)
+        self.assertEqual(ctl("send", "host 2").returncode, 0)
+        r = ctl("wait", "role", "host", "5")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(json.loads(r.stdout)["members"][0]["players"], 2)
+        self.assertEqual(ctl("wait", "members", "3", "0.5").returncode, 1)
+
     def test_runtime_reports_end(self):
         h, m = self.pair()
         m.client.send("ended\tthe computers no longer play the same match (from frame 300)")

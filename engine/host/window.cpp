@@ -2000,6 +2000,8 @@ void note_audio();
 // PS2_NO_LIMIT=1 (docs/speed.md): a window run goes as fast as it can, with no wait for the sound device and no wait for the clock, to
 // measure what the processor threads and the graphics chip can do. The sound plays out of step (it is dropped when it runs too far
 // behind). Off unless set; "0" counts as off.
+// PS2_FAST_BOOT=N: the same until guest frame N, then the usual pace. The launcher sets it for online games, which start at boot on
+// every computer: the game counts frames and never reads the host's clock, so going faster changes nothing the computers compare.
 bool no_limit() {
     static const bool on = [] {
         const std::string value = ps2::os::env("PS2_NO_LIMIT");
@@ -2007,6 +2009,17 @@ bool no_limit() {
         if (set) std::fprintf(stderr, "[pace] PS2_NO_LIMIT is set: the game runs with no speed limit; the sound plays out of step\n");
         return set;
     }();
+    static const std::uint64_t fast_until = [] {
+        const std::string value = ps2::os::env("PS2_FAST_BOOT");
+        return value.empty() ? 0ull : std::strtoull(value.c_str(), nullptr, 10);
+    }();
+    static bool told = false;
+    if (fast_until && !told) {
+        if (ps2::frames_run() < fast_until) return true;
+        told = true;
+        std::fprintf(stderr, "[pace] fast boot done at frame %llu after %.1f s; the usual pace from now on\n",
+                     static_cast<unsigned long long>(ps2::frames_run()), SDL_GetTicks() / 1000.0);
+    }
     return on;
 }
 

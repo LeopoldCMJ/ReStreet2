@@ -57,6 +57,9 @@ DEFAULT_GRAPHICS = "color,glow"
 WINDOW_TITLE = "ReStreet 2"
 
 
+FAST_BOOT_FRAMES = 3000  # online games run unpaced until this frame (before the title; the first that waits for a press)
+
+
 def graphics_env(choice: str) -> dict:
     names = {n for n in choice.split(",") if n and n != "off"}
     unknown = names - set(SCENE_BITS) - {"distance"}
@@ -162,6 +165,7 @@ def main(argv=None) -> int:
     ap.add_argument("--computers", type=int, default=2, help="online: computers in the game, the host's included (2 to 4)")
     ap.add_argument("--players", type=int, default=1, help="online: players on this computer (each with a controller)")
     ap.add_argument("--delay", type=int, help="online (host): input delay in frames (default: from the round trip)")
+    ap.add_argument("--lobby-file", help="tests: write the control port (PORT:SECRET) here, for tools/restreet_lobby_ctl.py")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -246,6 +250,7 @@ def main(argv=None) -> int:
     if a.host is not None and a.join:
         log(step="online", error="--host or --join, not both"); return 2
     own_card = card
+    runs = [0]
 
     def make(online, note):
         """The command and environment of one game: local with the player's card, or online with a copy of the host's."""
@@ -260,6 +265,7 @@ def main(argv=None) -> int:
             else:
                 c.unlink(missing_ok=True)
             e.update(online["env"])
+            e["PS2_FAST_BOOT"] = str(FAST_BOOT_FRAMES)  # every computer boots together: as fast as the slowest can
             e.update({k: v for k, v in os.environ.items() if k.startswith("PS2_NET_TEST_")})
         cmd = [a.exe, a.elf, "--disc", str(game_layer), "--patches", str(play / "fe-table.patches"),
                "--memcard", str(c), "--game-dir", str(data / "game"), "--window"]
@@ -271,8 +277,11 @@ def main(argv=None) -> int:
             cmd.append("--widescreen")
         if a.frames:
             cmd += ["--frames", str(a.frames)]
-        if a.frames_dir:
-            cmd += ["--frames-dir", a.frames_dir]
+        if a.frames_dir:  # each game the launcher starts gets its own folder: run-1 (the first, local), run-2...
+            runs[0] += 1
+            folder = Path(a.frames_dir) / f"run-{runs[0]}"
+            folder.mkdir(parents=True, exist_ok=True)
+            cmd += ["--frames-dir", str(folder)]
             if a.frame_every:
                 cmd += ["--frame-every", str(a.frame_every)]
         for p in a.press:
@@ -288,6 +297,9 @@ def main(argv=None) -> int:
     loop = restreet_games.GameLoop(make, a.cwd, restreet_online.game_identity(Path(a.elf), game_layer),
                                    restreet_online.engine_identity(Path(a.exe)), own_card, a.host or restreet_online.DEFAULT_PORT,
                                    upnp=not a.no_upnp, public_ip=a.public_ip, delay=a.delay, log=log)
+    if a.lobby_file:
+        Path(a.lobby_file).write_text(loop.control.env()["RESTREET_LOBBY"])
+        os.chmod(a.lobby_file, 0o600)
     if a.host is not None:
         loop.auto_start = a.computers
         loop.host(a.players)
