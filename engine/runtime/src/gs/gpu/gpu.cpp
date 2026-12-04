@@ -537,9 +537,28 @@ struct PreOp {
     std::uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0, image = 0;
 };
 
+// What an upload or palette load touches, to the block where that is simple to say.
+Range precise(const PreOp &op) {  // bytes; a palette of 16 x 16 32-bit colours is four blocks, where `range` holds whole pages
+    if (op.clut) {
+        if (op.rec[4] == 0 && (op.rec[3] == PSMCT32 || op.rec[3] == PSMCT24)) {
+            Range r;
+            r.add(static_cast<std::uint64_t>(op.rec[2]) * 256, (static_cast<std::uint64_t>(op.rec[2]) + 4) * 256);
+            return r;
+        }
+        return op.range;
+    }
+    if (op.rec[2] == PSMCT32 && op.x0 == 0 && op.y0 == 0 && op.x1 < 16 && op.y1 < 16) {
+        Range r;
+        r.add(static_cast<std::uint64_t>(op.rec[0]) * 256, (static_cast<std::uint64_t>(op.rec[0]) + 4) * 256);
+        return r;
+    }
+    return op.range;
+}
+
 bool uploads_overlap(const PreOp &a, const PreOp &b) {
     if (a.image && a.image == b.image) return false;
-    if (!a.range.overlaps(b.range.lo, b.range.hi)) return false;
+    const Range other = precise(b);
+    if (!precise(a).overlaps(other.lo, other.hi)) return false;
     if (a.rec[0] != b.rec[0] || a.rec[1] != b.rec[1] || a.rec[2] != b.rec[2]) return true;
     return a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
 }
@@ -3228,23 +3247,6 @@ bool upload_in_squares(const std::uint32_t *q) {
 
 // Uploads and palette loads that wait may change places when none touches what the other reads or writes: uploads together, then palette loads
 // together, are far fewer commands than one by one (each is a barrier). PS2_GPU_PRE_SORT=0 turns this off.
-Range precise(const PreOp &op) {  // bytes; a palette of 16 x 16 32-bit colours is four blocks, where `range` holds whole pages
-    if (op.clut) {
-        if (op.rec[4] == 0 && (op.rec[3] == PSMCT32 || op.rec[3] == PSMCT24)) {
-            Range r;
-            r.add(static_cast<std::uint64_t>(op.rec[2]) * 256, (static_cast<std::uint64_t>(op.rec[2]) + 4) * 256);
-            return r;
-        }
-        return op.range;
-    }
-    if (op.rec[2] == PSMCT32 && op.x0 == 0 && op.y0 == 0 && op.x1 < 16 && op.y1 < 16) {
-        Range r;
-        r.add(static_cast<std::uint64_t>(op.rec[0]) * 256, (static_cast<std::uint64_t>(op.rec[0]) + 4) * 256);
-        return r;
-    }
-    return op.range;
-}
-
 bool g_pre_direct = true;  // the shader can read a palette from uploaded bytes (a shader from a file may not)
 
 void sort_pre() {
