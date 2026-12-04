@@ -1,3 +1,6 @@
+#ifdef PS2_PROFILE_GENERATE
+extern "C" int __llvm_profile_write_file(void);
+#endif
 #include "crash.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
@@ -693,6 +696,9 @@ static int run_threads_headless(const std::function<int()> &emulate) {
         if (ps2::render_pending(false, pictures.empty() ? none : save, nullptr, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
     emulation.join();
     std::fflush(nullptr);
+#ifdef PS2_PROFILE_GENERATE
+    __llvm_profile_write_file();  // (./restreet tune: the profile would be lost with the quick exit)
+#endif
     std::_Exit(result);
 }
 

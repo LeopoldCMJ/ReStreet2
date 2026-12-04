@@ -1,3 +1,6 @@
+#ifdef PS2_PROFILE_GENERATE
+extern "C" int __llvm_profile_write_file(void);
+#endif
 #include "window.hpp"
 #include "big_stack_thread.hpp"
 #include "stick_map.hpp"
@@ -2516,5 +2519,8 @@ int run_window(const std::function<int()> &emulate) {
     if (g_card.state.load() == 0) SDL_Quit();  // a key card still open is on a thread inside SDL: the program ends without taking SDL down under it
     if (ps2::g_options.on_exit) ps2::g_options.on_exit();  // the host's log copy hands over the last lines before the process ends
     std::fflush(nullptr);
+#ifdef PS2_PROFILE_GENERATE
+    __llvm_profile_write_file();  // (./restreet tune: the profile would be lost with the quick exit)
+#endif
     std::_Exit(result);
 }
