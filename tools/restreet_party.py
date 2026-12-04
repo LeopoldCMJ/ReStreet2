@@ -28,6 +28,11 @@ import restreet_lobby
 import restreet_online as ro
 
 MAX_COMPUTERS, MAX_PLAYERS = 4, 4
+UNREADABLE = (ValueError, TypeError, KeyError, AttributeError, zlib.error)  # a message with fields of the wrong kind
+
+
+def player_count(value) -> int:
+    return max(1, min(MAX_PLAYERS, int(value)))
 
 
 class Member:
@@ -129,7 +134,7 @@ class Party:
         with self.lock:
             if self.role != "none":
                 return
-            self.players, self.port = max(1, players), port
+            self.players, self.port = player_count(players), port
             try:
                 self.srv = socket.create_server(("", port), family=socket.AF_INET6, dualstack_ipv6=True) if socket.has_dualstack_ipv6() \
                     else socket.create_server(("", port))
@@ -137,6 +142,7 @@ class Party:
                 self.status = f"Cannot host on port {port}: {e}"
                 self._changed()
                 return
+            self.port = self.srv.getsockname()[1]  # (port 0: the system chose one)
             self.role, self.closing = "host", False
             self.status = "Opening the port on the router..." if upnp else "Waiting for players: share a code"
         self._changed()
@@ -179,7 +185,7 @@ class Party:
         ln = ro.Line(conn)
         try:
             hello = ln.recv(timeout=10)
-            players = max(1, int(hello.get("players", 1)))
+            players = player_count(hello.get("players", 1))
             why = None
             if hello.get("protocol") != ro.PROTOCOL:
                 why = "another version of ReStreet 2 (online protocol %s, the host has %s)" % (hello.get("protocol"), ro.PROTOCOL)
@@ -201,7 +207,7 @@ class Party:
                 self.say(f"{addr[0]} joined as {member.name}{note}")
                 self._send_roster()
             self._changed()
-        except (ro.MeetingError, OSError, ValueError, TypeError) as e:
+        except (ro.MeetingError, OSError) + UNREADABLE as e:
             self.say(f"{addr[0]} could not join: {e}")
             conn.close()
             return
@@ -223,22 +229,32 @@ class Party:
             except (ro.MeetingError, OSError, ValueError) as e:
                 why = f"{m.name} left" if "closed" in str(e) else f"{m.name} stopped answering"
                 break
-            if "pong" in msg:
-                m.rtts.append((time.perf_counter() - float(msg["pong"])) * 1000)
-                m.rtts = m.rtts[-5:]
-                with self.lock:
-                    self._send_roster()
-                self._changed()
-            elif "players" in msg:
-                with self.lock:
-                    m.players = max(1, int(msg["players"]))
-                    self._send_roster()
-                self._changed()
-            elif "ended" in msg:
-                self._end_game(f"{m.name}: {msg['ended'].get('why', 'the game ended')}")
-            elif "bye" in msg:
+            try:
+                if not self._from_member(m, msg):
+                    break
+            except UNREADABLE:
+                why = f"{m.name} sent something unreadable"
                 break
         self._remove(m, why)
+
+    def _from_member(self, m: Member, msg: dict) -> bool:
+        """One message of a member; False when it says goodbye."""
+        if "pong" in msg:
+            m.rtts.append((time.perf_counter() - float(msg["pong"])) * 1000)
+            m.rtts = m.rtts[-5:]
+            with self.lock:
+                self._send_roster()
+            self._changed()
+        elif "players" in msg:
+            with self.lock:
+                m.players = player_count(msg["players"])
+                self._send_roster()
+            self._changed()
+        elif "ended" in msg:
+            self._end_game(f"{m.name}: {msg['ended'].get('why', 'the game ended')}")
+        elif "bye" in msg:
+            return False
+        return True
 
     def _remove(self, m: Member, why: str):
         with self.lock:
@@ -316,7 +332,7 @@ class Party:
         with self.lock:
             if self.role != "none":
                 return
-            self.players, self.role, self.closing = max(1, players), "joining", False
+            self.players, self.role, self.closing = player_count(players), "joining", False
             self.status = "Joining..."
         self._changed()
         threading.Thread(target=self._join, args=(code_or_address,), daemon=True).start()
@@ -340,34 +356,43 @@ class Party:
                 msg = ln.recv(timeout=max(self.silent_after, 3 * self.ping_every))
             except (ro.MeetingError, OSError, ValueError):
                 break
-            if "error" in msg:
-                why = f"Could not join: {msg['error']}"
-                break
-            if "ping" in msg:
-                self._send(pong=msg["ping"])
-            elif "welcome" in msg:
-                with self.lock:
-                    self.me, self.role, self.status = int(msg["welcome"]["index"]), "member", "In the lobby: waiting for the host to start"
-                self._changed()
-            elif "roster" in msg:
-                with self.lock:
-                    self.roster = msg["roster"]
-                    if msg.get("status") and not self.in_game:
-                        self.status = msg["status"]
-                self._changed()
-            elif "start" in msg:
-                s = msg["start"]
-                data = zlib.decompress(base64.b64decode(msg["card"])) if msg.get("card") else None
-                with self.lock:
-                    self.in_game, self.status = True, f"Playing online: {s['computers']} computers, delay {s['delay']} frames"
-                self.on_start({"env": ro.net_env("join", s["peer"], s, host), "card": data, "rtc": s["rtc"]})
-                self._changed()
-            elif "ended" in msg:
-                self._ended_by_host(msg["ended"].get("why", "The online game ended"))
-            elif "closed" in msg:
-                why = msg["closed"].get("why", "The host closed the lobby")
+            try:
+                done, why_now = self._from_host(msg, host)
+            except UNREADABLE:
+                done, why_now = True, "The host sent something unreadable"
+            if done:
+                why = why_now or why
                 break
         self._left(why)
+
+    def _from_host(self, msg: dict, host: str) -> tuple[bool, str | None]:
+        """One message of the host; (True, why) when this computer is out of the lobby."""
+        if "error" in msg:
+            return True, f"Could not join: {msg['error']}"
+        if "ping" in msg:
+            self._send(pong=msg["ping"])
+        elif "welcome" in msg:
+            with self.lock:
+                self.me, self.role, self.status = int(msg["welcome"]["index"]), "member", "In the lobby: waiting for the host to start"
+            self._changed()
+        elif "roster" in msg:
+            with self.lock:
+                self.roster = msg["roster"]
+                if msg.get("status") and not self.in_game:
+                    self.status = msg["status"]
+            self._changed()
+        elif "start" in msg:
+            s = msg["start"]
+            data = zlib.decompress(base64.b64decode(msg["card"])) if msg.get("card") else None
+            with self.lock:
+                self.in_game, self.status = True, f"Playing online: {s['computers']} computers, delay {s['delay']} frames"
+            self.on_start({"env": ro.net_env("join", s["peer"], s, host), "card": data, "rtc": s["rtc"]})
+            self._changed()
+        elif "ended" in msg:
+            self._ended_by_host(msg["ended"].get("why", "The online game ended"))
+        elif "closed" in msg:
+            return True, msg["closed"].get("why", "The host closed the lobby")
+        return False, None
 
     def _ended_by_host(self, why: str):
         with self.lock:
@@ -405,7 +430,7 @@ class Party:
 
     def set_players(self, n: int):
         with self.lock:
-            self.players = max(1, n)
+            self.players = player_count(n)
             if self.role == "host":
                 self._send_roster()
         if self.role == "member":

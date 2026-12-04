@@ -21,7 +21,10 @@ class Client:
 
     def line(self):
         while b"\n" not in self.buf:
-            chunk = self.sock.recv(4096)
+            try:
+                chunk = self.sock.recv(4096)
+            except ConnectionResetError:  # closed with our line unread: closed all the same
+                return None
             if not chunk:
                 return None
             self.buf += chunk

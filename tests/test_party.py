@@ -53,7 +53,8 @@ class Lobby(unittest.TestCase):
 
     def hosted(self, players=1, card=None):
         h = self.make(card=card)
-        h.party.host(self.port, players, upnp=False, public_ip=None)
+        h.party.host(0, players, upnp=False, public_ip=None)
+        self.port = h.party.port
         return h
 
     def joined(self, players=1, game="g"):
@@ -136,6 +137,21 @@ class Lobby(unittest.TestCase):
         self.assertTrue(wait(lambda: len(h.members()) == 2))
         self.assertTrue(wait(lambda: len(h.members()) == 1, timeout=4))  # never answers the pings
         raw.close()
+
+    def test_garbage_from_member_removes_it(self):
+        h = self.hosted()
+        raw = socket.create_connection(("127.0.0.1", self.port))
+        raw.sendall(json.dumps(dict(protocol=ro.PROTOCOL, game="g", engine="e", players=1)).encode() + b"\n")
+        self.assertTrue(wait(lambda: len(h.members()) == 2))
+        raw.sendall(b'{"players": "many"}\n')
+        self.assertTrue(wait(lambda: len(h.members()) == 1, timeout=1.0))  # removed at once, not after the silence timeout
+        raw.close()
+
+    def test_huge_player_count_is_capped(self):
+        h = self.hosted()
+        a = self.joined(players=1000)
+        self.assertTrue(wait(lambda: len(h.members()) == 2))
+        self.assertEqual(h.party.state()["members"][1]["players"], 4)
 
     def test_start_ignores_half_joined(self):
         h = self.hosted()

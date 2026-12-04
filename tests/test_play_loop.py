@@ -55,12 +55,12 @@ class GameLoopTest(unittest.TestCase):
         self.td.cleanup()
 
     def pair(self):
-        h = Launcher(Path(self.td.name, "h"), self.port)
-        m = Launcher(Path(self.td.name, "m"), self.port)
+        h = Launcher(Path(self.td.name, "h"), 0)
+        m = Launcher(Path(self.td.name, "m"), 0)
         self.launchers += [h, m]
         h.client.send("host\t1")
-        self.assertTrue(wait(lambda: h.loop.party.state()["role"] == "host"))
-        m.client.send(f"join\t127.0.0.1:{self.port}\t1")
+        self.assertTrue(wait(lambda: h.loop.party.state()["role"] == "host"), h.loop.party.state()["status"])
+        m.client.send(f"join\t127.0.0.1:{h.loop.party.port}\t1")
         self.assertTrue(wait(lambda: h.loop.party.state()["can_start"]))
         h.client.send("start")
         self.assertTrue(wait(lambda: len(h.runs()) == 2 and len(m.runs()) == 2))
@@ -97,7 +97,7 @@ class GameLoopTest(unittest.TestCase):
 
     def test_lobby_ctl_drives_it(self):
         import subprocess
-        h = Launcher(Path(self.td.name, "h"), self.port)
+        h = Launcher(Path(self.td.name, "h"), 0)
         self.launchers.append(h)
         f = Path(self.td.name, "lobby"); f.write_text(h.loop.control.env()["RESTREET_LOBBY"])
         ctl = lambda *a: subprocess.run([sys.executable, str(HERE.parent / "tools/restreet_lobby_ctl.py"), str(f), *a],
