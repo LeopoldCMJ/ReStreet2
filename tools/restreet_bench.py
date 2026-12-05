@@ -4,7 +4,8 @@
 Each renderer plays the same match from a new save card (the presses of tests: start, then into a street match), boots at full speed
 until the match, then plays MEASURE frames at the normal pace in the game window, and the frame times give: mean frames per second,
 the 1 % low (the mean of the slowest 1 % of frames), the lowest, the 95th and 99th percentile frame time, the longest frame, and how many
-frames took longer than 33 ms (below 30 frames per second). The player's own card and mods are not touched or used. Results also go to
+frames took longer than 33 ms (below 30 frames per second), and the GPU's clock while it worked (the median of four readings a second, from /sys; a
+laptop's power profile shows here). The player's own card and mods are not touched or used. Results also go to
 RESTREET_HOME/bench/<time>.json. A run takes about two minutes per renderer.
 """
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 import statistics
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -51,9 +53,64 @@ def read_frame_log(path: Path, first: int) -> list[float]:
     return out
 
 
+def gpu_clock_file(root: Path = Path("/")) -> Path | None:
+    """The file that holds the GPU's current clock in MHz: the render tile of an xe GPU, else an i915 GPU; None elsewhere."""
+    root = Path(root)
+    for pattern in ("sys/class/drm/card*/device/tile0/gt0/freq0/act_freq", "sys/class/drm/card*/gt_act_freq_mhz"):
+        found = sorted(root.glob(pattern))
+        if found:
+            return found[0]
+    return None
+
+
+def clock_summary(samples: list[int]) -> dict:
+    """The GPU clock while it worked: 0 is a GPU asleep between frames and is left out."""
+    busy = sorted(v for v in samples if v > 0)
+    if not busy:
+        return {}
+    return {"gpu_mhz_median": round(statistics.median(busy)), "gpu_mhz_p10": busy[int(0.1 * len(busy))], "gpu_busy_samples": len(busy)}
+
+
+class ClockSampler:
+    """Reads the GPU clock four times a second while the measured frames run (from the frame log's frame `first` on)."""
+
+    def __init__(self, log: Path, first: int):
+        self.file, self.log, self.first, self.samples = gpu_clock_file(), log, first, []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _measuring(self) -> bool:
+        try:
+            with self.log.open("rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 200))
+                last = f.read().decode(errors="replace").strip().splitlines()[-1].split()
+            return bool(last) and last[0].isdigit() and int(last[0]) >= self.first
+        except (OSError, IndexError):
+            return False
+
+    def _run(self):
+        while not self._stop.wait(0.25):
+            if self._measuring():
+                try:
+                    self.samples.append(int(self.file.read_text().strip()))
+                except (OSError, ValueError):
+                    pass
+
+    def __enter__(self):
+        if self.file:
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+
+
 def table(results: dict) -> str:
-    keys = ["mean_fps", "low1_fps", "min_fps", "median_ms", "p95_ms", "p99_ms", "max_ms", "over_33ms"]
-    head = ["renderer", "mean fps", "1% low", "lowest", "median ms", "p95 ms", "p99 ms", "longest ms", ">33 ms"]
+    keys = ["mean_fps", "low1_fps", "min_fps", "median_ms", "p95_ms", "p99_ms", "max_ms", "over_33ms", "gpu_mhz_median"]
+    head = ["renderer", "mean fps", "1% low", "lowest", "median ms", "p95 ms", "p99 ms", "longest ms", ">33 ms", "GPU MHz"]
     rows = [head] + [[name] + [str(r.get(k, "-")) for k in keys] for name, r in results.items()]
     width = [max(len(row[i]) for row in rows) for i in range(len(head))]
     return "\n".join("  ".join(c.rjust(width[i]) if i else c.ljust(width[i]) for i, c in enumerate(row)) for row in rows)
@@ -79,9 +136,10 @@ def main(argv=None) -> int:
             for f, button, length in PRESSES:
                 args += ["--press", f"{f}:{button}:{length}"]
             print(f"[bench] {renderer} at {a.scale}x: booting to a match, then {a.measure} frames...", flush=True)
-            code = restreet_play.main(args)
+            with ClockSampler(log, MATCH) as clock:
+                code = restreet_play.main(args)
             frames = read_frame_log(log, MATCH) if log.exists() else []
-            results[renderer] = frame_stats(frames) if frames else {"error": f"no frames (exit {code})"}
+            results[renderer] = {**frame_stats(frames), **clock_summary(clock.samples)} if frames else {"error": f"no frames (exit {code})"}
     print(table(results))
     import speed_hints
     found = speed_hints.hints()
