@@ -4030,7 +4030,8 @@ void submit(WGPUTextureView present_view = nullptr) {
         ++g_hitch_now.submits;
     }
     // the submit thread takes the writes, finish, submit and present (post above); a present only with its surface texture (present())
-    const bool async = post::enabled() && !g_live && !hwcache::g_on && !ps2::hitch::on() && !g_bench.configured && !hw::g_memlog
+    // (the card path's work too: its frame data goes through staging buffers copied inside this encoder, PS2_GPU_HW_ASYNC=0 keeps it here)
+    const bool async = post::enabled() && (!g_live || hw::live_async_ok()) && !hwcache::g_on && !ps2::hitch::on() && !g_bench.configured && !hw::g_memlog
         && (!present_view || post::g_present_texture);
     post::g_presented_async = false;
     const bool post_writes = async && post::mode() == 1;
@@ -4159,6 +4160,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         if (measure) g_query_pending = true;
         post::go();
         post::g_presented_async = present_view != nullptr;
+        if (g_live) hw::live_submitted(true);
     } else {
     const std::uint64_t t_finish = g_live ? hw::live_clock() : 0;  // PS2_GPU_HW_TIME=1 times wgpu's finish and submit
     WGPUCommandBuffer cmd;

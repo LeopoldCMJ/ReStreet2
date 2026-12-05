@@ -109,7 +109,9 @@ void live_prepare();                           // submit: the data of the card's
 // write-backs) goes into it instead of a pass of its own. Returns the compute pass that is open afterwards (the same, another one, or null after a render pass);
 // the caller goes on with it or begins a new one.
 WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, WGPUComputePassEncoder pass);
-void live_submitted();                         // submit: the work is handed over
+void live_submitted(bool handed = false);       // submit: the work is handed over (handed: to the submit thread, which submits it later; the staging buffer is
+                                                // mapped again at the next live_prepare, after submit() drained that hand-over)
+bool live_async_ok();                           // the card path's work may go to the submit thread (staging on, no diagnostics that need the submit at once)
 void live_stats();
 // PS2_GPU_HW_TIME=1: the window thread's time in wgpu's finish and submit, split by submits with and without card work. live_clock is 0 when the switch is off.
 std::uint64_t live_clock();

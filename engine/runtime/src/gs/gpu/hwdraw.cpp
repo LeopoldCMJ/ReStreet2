@@ -1233,13 +1233,39 @@ std::vector<std::uint32_t> wseq;
 std::vector<std::uint8_t> walpha;
 std::vector<Rec> rec;
 std::uint32_t pgseq[512] = {};
+std::uint32_t pgtouch[512] = {};  // the event of the last change to any word of a page (an upload's alpha or an overwrite): a memo older than it is stale
 std::uint32_t ev = 1, uid_next = 1;
+// The word of palette entry k (CSM1, 32-bit colour, buffer width 1) relative to its base: a palette lies in 4 (8-bit) or 1 (4-bit) blocks of one
+// page, so its address is the base's plus these (checked against address32 in ensure(); `linear` false falls back to address32 per entry).
+std::uint32_t off8[256] = {}, off4[16] = {};
+bool linear = false;
+// What a load from one base gives (per 16 entries), kept while no page it reads changes: the game loads the same palettes many times a frame.
+struct Memo {
+    std::uint32_t at = 0;  // the event it was made at (0: none)
+    std::uint8_t all = 0;
+    Grp g[16];
+};
+std::vector<Memo> memo8, memo4;  // by base (cbp, 14 bits)
+std::uint64_t n_memo_hits = 0;
 std::uint64_t n_loads = 0, n_loads_known = 0, n_shapes_tried = 0, n_shapes_pass = 0, n_setups = 0, n_setups_known = 0;
 void ensure() {
     if (!wseq.empty()) return;
     wseq.assign(kWords, 0);
     walpha.assign(kWords, 0);
     rec.assign(kSlots, Rec());
+    memo8.assign(1u << 14, Memo());
+    memo4.assign(1u << 14, Memo());
+    for (std::uint32_t k = 0; k < 256; ++k) {
+        const std::uint32_t j = (k & ~0x18u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1);
+        off8[k] = ps2::gs::address32(0, 1, j & 15u, j >> 4) >> 2;
+    }
+    for (std::uint32_t k = 0; k < 16; ++k) off4[k] = ps2::gs::address32(0, 1, k & 7u, k >> 3) >> 2;
+    linear = true;  // address32(bp, 1, x, y) = address32(0, 1, x, y) + 256 bp for the entries of a palette, at every base
+    for (std::uint32_t bp = 0; bp < (1u << 14) && linear; bp += 7)
+        for (std::uint32_t k = 0; k < 256 && linear; k += 17) {
+            const std::uint32_t j = (k & ~0x18u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1);
+            linear = (ps2::gs::address32(bp, 1, j & 15u, j >> 4) >> 2) == off8[k] + bp * 64u;
+        }
 }
 inline bool word_known(std::uint32_t w) { return wseq[w] > pgseq[(w >> 11) & 511u]; }
 }  // namespace pal
@@ -4185,12 +4211,13 @@ void pal_upload(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dpsm, std::u
             const std::uint32_t p = done + i;
             const std::uint32_t w = (ps2::gs::address32(dbp, dbw, dsax + p % rrw, dsay + p / rrw) >> 2) & (kWords - 1);
             wseq[w] = e, walpha[w] = b[4 * i + 3];
+            pgtouch[(w >> 11) & 511u] = e;
         }
         return;
     }
     const std::uint32_t e = ++ev;
     if (hi > lo)  // the hull of the upload is not page aligned: every page from the one holding its first byte to the one holding its last
-        for (std::uint64_t pg = lo >> 13; pg <= ((hi - 1) >> 13); ++pg) pgseq[pg & 511u] = e;
+        for (std::uint64_t pg = lo >> 13; pg <= ((hi - 1) >> 13); ++pg) pgseq[pg & 511u] = pgtouch[pg & 511u] = e;
 }
 // A draw or a local copy overwrites this rectangle of memory.
 void pal_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
@@ -4201,7 +4228,7 @@ void pal_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, in
     pages_of(bp, bw, psm, x0, y0, x1, y1, pg);
     const std::uint32_t e = ++ev;
     for (std::uint32_t p = 0; p < 512; ++p)
-        if (pg[p]) pgseq[p] = e;
+        if (pg[p]) pgseq[p] = pgtouch[p] = e;
 }
 // A palette load into slot `to` (the entries come from the record of memory as it is now; the other entries of the slot stay what the slot `from` held).
 void pal_clut(std::uint32_t from, std::uint32_t to, std::uint32_t cbp, std::uint32_t cpsm, std::uint32_t csm, std::uint32_t csa, bool eight) {
@@ -4219,29 +4246,54 @@ void pal_clut(std::uint32_t from, std::uint32_t to, std::uint32_t cbp, std::uint
         for (std::uint32_t g = 0; g < entries / 16; ++g) d.g[(first + g) & 31u] = Grp();
         return;
     }
+    const std::uint32_t groups = entries / 16;
+    Grp got[16];
     bool all = true;
-    for (std::uint32_t g = 0; g < entries / 16; ++g) {
+    Memo *m = nullptr;
+    if (linear && cbp < (1u << 14)) {
+        m = &(eight ? memo8 : memo4)[cbp];
+        const std::uint32_t base = cbp * 64u, last = base + (eight ? off8[255] : off4[15]);
+        const std::uint32_t p0 = (base >> 11) & 511u, p1 = (last >> 11) & 511u;  // the pages it reads (at most two)
+        if (m->at && pgtouch[p0] < m->at && pgtouch[p1] < m->at) {
+            ++n_memo_hits;
+            for (std::uint32_t g = 0; g < groups; ++g) got[g] = m->g[g];
+            all = m->all != 0;
+            goto place;
+        }
+    }
+    for (std::uint32_t g = 0; g < groups; ++g) {
         std::uint8_t lo = 255, hi = 0;
         bool known = true;
         for (std::uint32_t k = g * 16; k < g * 16 + 16; ++k) {
-            std::uint32_t x, y;
-            if (eight) {
-                const std::uint32_t j = (k & ~0x18u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1);
-                x = j & 15u, y = j >> 4;
+            std::uint32_t w;
+            if (linear) {
+                w = (cbp * 64u + (eight ? off8[k] : off4[k])) & (kWords - 1);
             } else {
-                x = k & 7u, y = k >> 3;
+                std::uint32_t x, y;
+                if (eight) {
+                    const std::uint32_t j = (k & ~0x18u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1);
+                    x = j & 15u, y = j >> 4;
+                } else {
+                    x = k & 7u, y = k >> 3;
+                }
+                w = (ps2::gs::address32(cbp, 1, x, y) >> 2) & (kWords - 1);
             }
-            const std::uint32_t w = (ps2::gs::address32(cbp, 1, x, y) >> 2) & (kWords - 1);
             if (!word_known(w)) {
                 known = false;
                 break;
             }
             lo = std::min(lo, walpha[w]), hi = std::max(hi, walpha[w]);
         }
-        Grp &t = d.g[eight ? g : (csa & 15u)];
-        t.known = known ? 1 : 0, t.lo = known ? lo : 0, t.hi = known ? hi : 255;
+        got[g].known = known ? 1 : 0, got[g].lo = known ? lo : 0, got[g].hi = known ? hi : 255;
         all = all && known;
     }
+    if (m) {
+        m->at = ++ev;  // (an event of its own: a change at a later event makes it stale)
+        m->all = all ? 1 : 0;
+        for (std::uint32_t g = 0; g < groups; ++g) m->g[g] = got[g];
+    }
+place:
+    for (std::uint32_t g = 0; g < groups; ++g) d.g[eight ? g : (csa & 15u)] = got[g];
     if (all) ++n_loads_known;
 }
 // A saved state replaced all of memory (words = the 4 MB as 32-bit words, or null when they are not in this layout) and the palettes.
@@ -4251,6 +4303,9 @@ void pal_state(const std::uint32_t *words, std::size_t count) {
     ensure();
     ev = 1;
     std::fill(std::begin(pgseq), std::end(pgseq), 0u);
+    std::fill(std::begin(pgtouch), std::end(pgtouch), 0u);
+    memo8.assign(1u << 14, Memo());
+    memo4.assign(1u << 14, Memo());
     rec.assign(kSlots, Rec());
     if (words && count == kWords) {
         for (std::uint32_t w = 0; w < kWords; ++w) walpha[w] = static_cast<std::uint8_t>(words[w] >> 24), wseq[w] = 1;
@@ -4274,14 +4329,15 @@ namespace live {
 struct Stage {
     WGPUBuffer buf = nullptr;
     std::uint64_t cap = 0;
-    bool mapped = false;  // set by the map callback: the card is done with it and the processor may write it
-    bool lost = false;    // the map failed (the device is gone): never wait for it again
+    std::atomic<bool> mapped{false};  // set by the map callback: the card is done with it and the processor may write it (the callback may run on the submit thread's poll)
+    std::atomic<bool> lost{false};    // the map failed (the device is gone): never wait for it again
 };
 constexpr int kStages = 4;  // the card works up to three submits behind the processor
 Stage g_stage[kStages];
 int g_stage_next = 0, g_stage_now = -1;      // the stage to use next; the stage of this submit (copied in live_encode, mapped again in live_submitted)
 std::uint64_t g_stage_v = 0, g_stage_s = 0, g_stage_p = 0, g_stage_soff = 0, g_stage_poff = 0;
 bool g_stage_copy = false;                   // the copies of this submit are still to be recorded
+std::vector<int> g_stage_deferred;           // stages of submits handed to the submit thread: mapped again once that submit is on the queue (live_prepare)
 const bool g_staging = os::env("PS2_GPU_HW_STAGE") != "0";
 
 std::uint64_t stage_bytes() {
@@ -4370,6 +4426,8 @@ void live_prepare() {
     using namespace live;
     Tm tm(5);
     Context &c = *g_gpu.ctx;
+    for (int i : g_stage_deferred) stage_map(g_stage[i]);  // submit() drained the hand-over before this: its submit is on the queue
+    g_stage_deferred.clear();
     const auto grow = [&](WGPUBuffer &buf, std::uint64_t &cap, std::uint64_t need, WGPUBufferUsage usage) {
         if (need <= cap && buf) return false;
         if (buf) memlog::del_buffer(buf);
@@ -4722,11 +4780,17 @@ void watch_word() {
     std::fprintf(stderr, "[hw-watch] submit %llu serial %llu word %08x ops%s\n", static_cast<unsigned long long>(submits), static_cast<unsigned long long>(live::LV.serial), v, ops.c_str());
 }
 
-void live_submitted() {
+bool live_async_ok() {
+    using namespace live;
+    static const bool ok = g_staging && os::env("PS2_GPU_HW_WATCH").empty() && os::env("PS2_GPU_HW_ASYNC") != "0";
+    return ok;
+}
+
+void live_submitted(bool handed) {
     using namespace live;
     if (!LV.on) return;
     Tm tm(7);
-    watch_word();
+    if (!handed) watch_word();
     if (g_log) {  // what comes before each draw (PS2_GPU_HW_LOG=1): the previous op's kind, and for a draw whether it is on the same picture and at the same point
         for (std::size_t i = 1; i < LV.ops.size(); ++i) {
             const LOp &a = LV.ops[i - 1], &b = LV.ops[i];
@@ -4736,7 +4800,8 @@ void live_submitted() {
         }
     }
     if (g_stage_now >= 0) {  // the submit that reads the staging buffer is on the queue: map it again (the callback comes once the card has finished it)
-        stage_map(g_stage[g_stage_now]);
+        if (handed) g_stage_deferred.push_back(g_stage_now);
+        else stage_map(g_stage[g_stage_now]);
         g_stage_now = -1;
         g_stage_copy = false;
     }
@@ -4797,8 +4862,8 @@ void live_stats() {
             std::fclose(f);
         }
     }
-    std::fprintf(stderr, "[hw-live] palette record: %llu palette loads, %llu with every entry known; %llu shapes of refinable setups looked at, %llu proved to pass the alpha test (one pass, no check)\n", static_cast<unsigned long long>(pal::n_loads),
-                 static_cast<unsigned long long>(pal::n_loads_known), static_cast<unsigned long long>(pal::n_shapes_tried), static_cast<unsigned long long>(pal::n_shapes_pass));
+    std::fprintf(stderr, "[hw-live] palette record: %llu palette loads (%llu from the memo), %llu with every entry known; %llu shapes of refinable setups looked at, %llu proved to pass the alpha test (one pass, no check)\n", static_cast<unsigned long long>(pal::n_loads),
+                 static_cast<unsigned long long>(pal::n_memo_hits), static_cast<unsigned long long>(pal::n_loads_known), static_cast<unsigned long long>(pal::n_shapes_tried), static_cast<unsigned long long>(pal::n_shapes_pass));
     for (const auto &kv : s.kinds) std::fprintf(stderr, "[hw-live] card draws %llu batches (%llu shapes): %s\n", static_cast<unsigned long long>(kv.second.first), static_cast<unsigned long long>(kv.second.second), kv.first.c_str());
     for (const auto &kv : s.refused) std::fprintf(stderr, "[hw-live] painter keeps: %s (%llu setups)\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second));
 }
@@ -5048,7 +5113,8 @@ bool live_pending() { return false; }
 bool live_before(std::uint32_t) { return false; }
 void live_prepare() {}
 WGPUComputePassEncoder live_encode(WGPUCommandEncoder, std::uint32_t, WGPUComputePassEncoder pass) { return pass; }
-void live_submitted() {}
+void live_submitted(bool) {}
+bool live_async_ok() { return false; }
 void live_stats() {}
 std::uint64_t live_clock() { return 0; }
 void live_wgpu_time(bool, std::uint64_t, std::uint64_t, std::uint64_t) {}
