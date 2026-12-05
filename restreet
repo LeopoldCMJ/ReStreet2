@@ -55,6 +55,8 @@ def doctor():
     if not shutil.which("sdl2-config") and subprocess.run(["pkg-config", "--exists", "sdl2"], capture_output=True).returncode: problems.append("SDL2 development files")
     if sys.platform != "linux": problems.append("Linux (other systems are not supported yet)")
     print("\n".join(["Missing:"] + [f"  - {p}" for p in problems]) if problems else "Everything needed is here.")
+    import speed_hints
+    if hints := speed_hints.report(): print(hints)
     return 1 if problems else 0
 
 

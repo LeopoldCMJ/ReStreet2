@@ -83,9 +83,12 @@ def main(argv=None) -> int:
             frames = read_frame_log(log, MATCH) if log.exists() else []
             results[renderer] = frame_stats(frames) if frames else {"error": f"no frames (exit {code})"}
     print(table(results))
+    import speed_hints
+    found = speed_hints.hints()
+    if found: print(speed_hints.report())
     out = data / "bench" / time.strftime("%Y%m%d-%H%M%S.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"scale": a.scale, "measure": a.measure, "results": results}, indent=1))
+    out.write_text(json.dumps({"scale": a.scale, "measure": a.measure, "results": results, "speed_hints": [h.what for h in found]}, indent=1))
     print(f"[bench] saved {out}")
     return 0 if all("error" not in r for r in results.values()) else 1
 

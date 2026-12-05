@@ -15,13 +15,16 @@ C++ on your computer, and compiles it with the engine in this repository. See [L
 3. Run:
 
 ```sh
-./restreet doctor               # says what is missing
+./restreet doctor               # says what is missing, and settings that slow the game here
 ./restreet setup YOUR_GAME.iso  # once; about 10 minutes, 5 GB
 ./restreet play
 ```
 
 A graphics chip with Vulkan and a processor with AVX2 are required. It is tuned for laptops with integrated graphics; it has been tried on one machine
 (Intel Core Ultra 7 155H, Arc), so reports from others are welcome.
+
+`./restreet bench` measures a match with both renderers (classic and GPU; **Options > Graphics > Renderer** picks one). On Intel laptops
+with the xe driver, a GPU power profile of `power_saving` keeps the graphics clock low; `./restreet doctor` says so and gives the command.
 
 ## In the game
 
