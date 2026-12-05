@@ -67,6 +67,8 @@ net::Session *session() {
     return s;
 }
 
+std::atomic<int> g_status_delay{0}, g_status_rtt{-1};  // for ps2::online_status (the stats line)
+
 // any thread: whether this run plays online (the session itself is opened by the emulation thread, at the first frame)
 bool active() {
     static const bool on = std::getenv("PS2_NET_ROLE") && *std::getenv("PS2_NET_ROLE");
@@ -102,6 +104,8 @@ void exchange(PadSample (&pads)[quick::kPlayers], unsigned &apply) {
     {  // the delay follows the network (net::Config::adaptive): say so when it changes
         static int shown_delay = 0;
         const int d = s->delay();
+        g_status_delay.store(d);
+        g_status_rtt.store(s->rtt_ms());
         if (shown_delay && d != shown_delay) {
             const int rtt = s->rtt_ms();
             quick::notice(0, "Network " + std::string(d > shown_delay ? "slower" : "faster") + ": input delay " + std::to_string(d) + " frames" + (rtt >= 0 ? " (" + std::to_string(rtt) + " ms)" : ""));

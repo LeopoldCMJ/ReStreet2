@@ -274,7 +274,7 @@ bool Menu::select_at(int x, int y) {
 
 void Menu::draw_keys(int window_width, int window_height, const Values &values, Picture &out) {
     static const std::string kTitleText = "Change keys - the game waits", kHint = "Enter / click: change a key     Esc / Circle: back",
-                             kFixed = "Not usable: F1 F2 F5 F8 F9 F11 (the program's)", kCapture = "Press a key or mouse button... (Esc: cancel)";
+                             kFixed = "Not usable: F1 F2 F5 F8 F9 F10 F11 (the program's)", kCapture = "Press a key or mouse button... (Esc: cancel)";
     key_rows_ = static_cast<int>(values.key_rows.size());
     fit();
     const int n = key_rows_, shown = std::min(n, kVisibleRows);
@@ -539,6 +539,20 @@ void Menu::draw_note(int window_width, int window_height, const std::string &tex
     out.height = units_h * s;
     out.x = std::max(0, (window_width - out.width) / 2);
     out.y = std::max(0, window_height / 20);
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
+    Canvas c{out};
+    c.paper(s);
+    c.text(pad * s, pad * s, s, text, kTitle);
+}
+
+void Menu::draw_stats(int window_width, int window_height, const std::string &text, Picture &out) {
+    const int pad = 3;
+    const int units_w = 2 * pad + static_cast<int>(text.size()) * 6, units_h = 2 * pad + 8;
+    const int s = std::clamp(std::min(window_height / 300, window_width / 2 / units_w), 1, 4);
+    out.width = units_w * s;
+    out.height = units_h * s;
+    out.x = std::max(0, window_width - out.width - 8 * s);
+    out.y = 8 * s;
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
     Canvas c{out};
     c.paper(s);

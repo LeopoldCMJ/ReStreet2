@@ -31,6 +31,7 @@ with the xe driver, a GPU power profile of `power_saving` keeps the graphics clo
 - Controllers: Pick Sides and Options show a **Controllers** prompt. Every controller is named and every player takes one; four can play.
 - Graphics: **Options > Graphics** has resolution, picture, full screen and effects. Select + Start (or F1) pauses with the same pages and quick saves.
 - Keyboard: the keys are in `~/.local/share/restreet/keys.ini`, changeable in the pause menu.
+- F10 shows frames a second, resolution and renderer in a corner, and online the round trip and input delay (`PS2_SHOW_STATS=1` from the start).
 
 ## Online
 

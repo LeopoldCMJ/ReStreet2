@@ -206,7 +206,11 @@ bool g_sharp_locked = false;
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
-bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
+bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, the note, or the stats line)
+// The stats line (F10, or PS2_SHOW_STATS=1 from the start): frames a second, resolution and renderer, and online the round trip and the input delay.
+bool g_stats_on = std::getenv("PS2_SHOW_STATS") && std::string(std::getenv("PS2_SHOW_STATS")) == "1";
+std::string g_stats_text;
+std::atomic<std::uint32_t> g_emu_frames{0};  // frames the emulation finished (its thread counts, the window thread reads)
 std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
 
 void refresh_title() {
@@ -1123,7 +1127,7 @@ void controllers_values(quickmenu::Values &v) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || !g_note_text.empty() || (g_stats_on && !g_stats_text.empty());
     if (!g_overlay_on) {
 #ifdef PS2_GPU
         if (g_gpu_present) ps2::gs::gpu::set_overlay(nullptr, 0, 0, 0, 0);
@@ -1174,8 +1178,10 @@ void menu_paint(bool show_again) {
         }
         if (g_menu.on_controllers_page()) controllers_values(v);
         g_menu.draw(w, h, v, g_menu_picture);
-    } else {
+    } else if (!g_note_text.empty()) {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
+    } else {
+        quickmenu::Menu::draw_stats(w, h, g_stats_text, g_menu_picture);
     }
     const quickmenu::Picture &p = g_menu_picture;
 #ifdef PS2_GPU
@@ -1860,6 +1866,37 @@ bool menu_event(const SDL_Event &e) {
     }
 }
 
+// The stats line, made again twice a second while it is on: the frames the emulation finished in that time, the picture's resolution and
+// renderer, and online the round trip the host measured and the input delay in frames.
+void update_stats() {
+    static Uint32 since = SDL_GetTicks();
+    static std::uint32_t frames_then = g_emu_frames.load();
+    const Uint32 now = SDL_GetTicks();
+    if (now - since < 500) return;
+    const std::uint32_t frames = g_emu_frames.load();
+    const double fps = (frames - frames_then) * 1000.0 / static_cast<double>(now - since);
+    since = now;
+    frames_then = frames;
+    if (!g_stats_on) return;
+    char text[160];
+    int n = std::snprintf(text, sizeof text, "%.0f fps  %ux %s", fps, static_cast<unsigned>(ps2::video_scale()), g_renderer_now ? "GPU" : "classic");
+    const ps2::OnlineStatus on = ps2::online_status();
+    if (on.on && n > 0 && n < static_cast<int>(sizeof text)) {
+        if (on.rtt_ms >= 0) std::snprintf(text + n, sizeof text - n, "  online %d ms, delay %d", on.rtt_ms, on.delay);
+        else std::snprintf(text + n, sizeof text - n, "  online, delay %d", on.delay);
+    }
+    if (g_stats_text != text) {
+        g_stats_text = text;
+        if (!g_menu.is_open() && g_note_text.empty()) menu_paint(false);
+    }
+}
+
+void toggle_stats() {
+    g_stats_on = !g_stats_on;
+    if (!g_stats_on) g_stats_text.clear();
+    if (!g_menu.is_open() && g_note_text.empty()) menu_paint(false);
+}
+
 void show_notice() {
     ps2::QuickNotice n;
     if (ps2::quick_notice(n)) {
@@ -1884,6 +1921,7 @@ void show_notice() {
         g_note_text.clear();
         if (!g_menu.is_open()) menu_paint(false);
     }
+    update_stats();
 }
 
 // PS2_HITCH_LOG=<ms>: SDL_PollEvent also pumps the system's messages and looks for controllers; say when it, or the handling of
@@ -1934,6 +1972,7 @@ void poll() {
             if (e.key.keysym.scancode == SDL_SCANCODE_F5) ps2::quick_request(ps2::QuickKey::save);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
+            else if (e.key.keysym.scancode == SDL_SCANCODE_F10) toggle_stats();
         }
         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
             int w = 0, h = 0;
@@ -2724,6 +2763,7 @@ int run_window(const std::function<int()> &emulate) {
         return result;
     }
     ps2::g_options.on_vblank = [] {
+        g_emu_frames.fetch_add(1, std::memory_order_relaxed);
         const auto t0 = WaitLog::Clock::now();
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();

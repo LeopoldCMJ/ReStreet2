@@ -90,6 +90,8 @@ public:
     void draw(int window_width, int window_height, const Values &values, Picture &out);
     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
+    // the stats line (F10): small, in the top right corner
+    static void draw_stats(int window_width, int window_height, const std::string &text, Picture &out);
 
 private:
     bool open_ = false;

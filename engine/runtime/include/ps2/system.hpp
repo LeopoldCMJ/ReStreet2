@@ -211,6 +211,13 @@ struct QuickNotice {
     int kind = 0;
 };
 bool quick_notice(QuickNotice &notice);
+// Online play as it is now, for the stats line (F10): on, the input delay in frames, the measured round trip (-1 unknown). Any thread.
+struct OnlineStatus {
+    bool on = false;
+    int delay = 0;
+    int rtt_ms = -1;
+};
+OnlineStatus online_status();
 // The window thread calls this in its loop: a request the emulation does not answer (the game hangs inside the runner) is given up
 // after a few seconds, and an F9 is then answered from the window thread, without a save state.
 void quick_watchdog();

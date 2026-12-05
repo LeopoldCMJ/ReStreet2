@@ -699,7 +699,15 @@ bool load_state(const std::string &path) {
 #ifndef __EMSCRIPTEN__
 #include "quick_keys.inc"
 #include "online.inc"
+OnlineStatus online_status() {
+    OnlineStatus st;
+    st.on = online::active();
+    st.delay = online::g_status_delay.load();
+    st.rtt_ms = online::g_status_rtt.load();
+    return st;
+}
 #else
+OnlineStatus online_status() { return {}; }
 namespace online {
 bool active() { return false; }
 void exchange(PadSample (&)[quick::kPlayers], unsigned &) {}
