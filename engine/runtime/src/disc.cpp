@@ -2,10 +2,12 @@
 #include "ps2/disc_bundle.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
+#include "ps2/system.hpp"
 #include "disc_folder.hpp"
 #include "load_stats.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -180,6 +182,8 @@ bool is_open() { return static_cast<bool>(g_reader); }
 
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
+    static const bool trace_reads = std::getenv("PS2_TRACE_DISCREAD") != nullptr;  // PS2_TRACE_DISCREAD=1: every read of the disc, with the frame
+    if (trace_reads) std::fprintf(stderr, "[discread] frame %llu sector %u count %u\n", static_cast<unsigned long long>(ps2::frame_count()), sector, count);
     const cost::Timer time_it(cost::kDisc);
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
     if (cost::g_on) cost::g_disc_bytes += want;

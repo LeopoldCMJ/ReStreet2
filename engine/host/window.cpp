@@ -2099,6 +2099,25 @@ bool card_busy() {
     return frame < busy_until;
 }
 
+// ReStreet: the game's loading card (the player card with LOADING, before a match) runs with no speed limit too. The word at 0x537c90
+// is the game's mode (0 in every menu, 1 in every match, 2 while it loads one) and the word at 0x537e28 is 1 only while loading (found
+// 2026-12-05 from 7 states one route apart and checked in about 40 saved states). The card shows about 6.7 s at the game's pace, most
+// of it with the disc idle and the game waiting; frames are the same, only sooner. PS2_LOAD_FAST=0 turns it off.
+bool game_loading() {
+    static const bool on = ps2::os::env("PS2_LOAD_FAST") != "0";
+    if (!on || ps2::online_status().on) return false;  // online, every computer keeps the same pace
+    std::uint32_t mode = 0, loading = 0;
+    std::memcpy(&mode, ps2::g_ram + 0x537c90u, 4);
+    std::memcpy(&loading, ps2::g_ram + 0x537e28u, 4);
+    static bool was = false;
+    const bool now = mode == 2 && loading == 1;
+    if (now != was) {
+        was = now;
+        std::fprintf(stderr, "[pace] %s at frame %llu\n", now ? "the game is loading: no speed limit" : "loading done: the usual pace", static_cast<unsigned long long>(ps2::frames_run()));
+    }
+    return now;
+}
+
 bool no_limit() {
     static const bool on = [] {
         const std::string value = ps2::os::env("PS2_NO_LIMIT");
@@ -2111,7 +2130,7 @@ bool no_limit() {
         return value.empty() ? 0ull : std::strtoull(value.c_str(), nullptr, 10);
     }();
     static bool told = false;
-    if (card_busy()) return true;
+    if (card_busy() || game_loading()) return true;
     if (fast_until && !told) {
         if (ps2::frames_run() < fast_until) return true;
         told = true;
