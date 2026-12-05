@@ -3986,6 +3986,8 @@ void live_reader(std::uint64_t lo, std::uint64_t hi) {
     using namespace live;
     if (!LV.on || hi <= lo) return;
     Tm tm(2);
+    if (g_log) std::fprintf(stderr, "[hw-live] reader of bytes %llx-%llx (pages %llu-%llu)\n", static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi),
+                            static_cast<unsigned long long>(lo / 8192), static_cast<unsigned long long>((hi - 1) / 8192));
     write_back(pages_bytes(lo, hi), LV.st.by_reader);
 }
 

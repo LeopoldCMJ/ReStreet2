@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -565,6 +566,22 @@ bool uploads_overlap(const PreOp &a, const PreOp &b) {
 
 // Uploads and CLUT loads run before the pending primitive batch unless they touch memory it reads or writes.
 std::vector<PreOp> g_pre;
+
+void upload_stats(std::size_t i, std::size_t j, int path) {
+    static const bool on = os::env("PS2_UPLOAD_STATS") == "1";
+    if (!on) return;
+    static std::map<std::pair<std::uint32_t, int>, std::uint64_t> px;
+    static std::uint64_t last = 0;
+    for (std::size_t k = i; k < j; ++k) px[{g_pre[k].rec[2], path}] += path == 3 ? 1 : g_pre[k].rec[7];
+    const std::uint64_t f = frame_count();
+    if (f >= last + 300) {
+        last = f;
+        std::fprintf(stderr, "[upload-stats] frame %llu:", static_cast<unsigned long long>(f));
+        for (const auto &[key, n] : px) std::fprintf(stderr, " psm %02X path %d: %llu", key.first, key.second, static_cast<unsigned long long>(n));
+        std::fprintf(stderr, "\n");
+        px.clear();
+    }
+}
 std::vector<Range> g_batch_reads;
 
 // The words of graphics memory that the sprites of the open batch write, one bit per 32-bit word. The page and box tests that cut a batch
@@ -3249,6 +3266,9 @@ bool upload_in_squares(const std::uint32_t *q) {
     return hi - lo < 512;
 }
 
+// PS2_UPLOAD_STATS=1: every 300 frames, the pixels uploaded by format and path (0 one thread a pixel, 1 squares, 2 8-bit squares, 3 palette).
+void upload_stats(std::size_t i, std::size_t j, int path);
+
 // Uploads and palette loads that wait may change places when none touches what the other reads or writes: uploads together, then palette loads
 // together, are far fewer commands than one by one (each is a barrier). PS2_GPU_PRE_SORT=0 turns this off.
 bool g_pre_direct = true;  // the shader can read a palette from uploaded bytes (a shader from a file may not)
@@ -3344,31 +3364,46 @@ void emit_pre() {
             bool fits = true;
             for (std::size_t k = i; k < j && fits; ++k) fits = upload_in_squares(g_pre[k].rec);
             if (fits) {
-                std::uint32_t *records = g_arena.grow(count * 16u);
-                const std::uint32_t offset = static_cast<std::uint32_t>(records - g_arena.data());
-                std::uint32_t squares = 0;
-                for (std::size_t k = i; k < j; ++k) {
-                    const std::uint32_t *q = g_pre[k].rec;
-                    std::uint32_t *r = records + (k - i) * 16;
-                    std::memcpy(r, q, 11 * 4);
-                    const std::uint32_t first = q[6] / q[5], last = (q[6] + q[7] - 1) / q[5];
-                    const std::uint32_t bx0 = q[3] / 8, bx1 = (q[3] + q[5] - 1) / 8, by0 = (q[4] + first) / 8, by1 = (q[4] + last) / 8;
-                    r[11] = squares;
-                    r[12] = bx0;
-                    r[13] = by0;
-                    r[14] = bx1 - bx0 + 1;
-                    r[15] = 0;
-                    squares += (bx1 - bx0 + 1) * (by1 - by0 + 1);
-                }
                 if (g_live) {
                     hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
                     for (std::size_t k = i; k < j; ++k) hw::live_writer(g_pre[k].range.lo, g_pre[k].range.hi);
                 }
-                if (squares) g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, count, squares, 1})});
+                // 8-bit textures in 16 x 4 squares, whole words at a time (upload_tiled in gs.wgsl, prm(3) = 2; PS2_GPU_UPLOAD_TILED=0 turns it
+                // off), the rest in 8 x 8 squares: two commands. The records of one group touch no common byte (that is why they are one
+                // command), so splitting them by format changes no result.
+                static const bool tiled_on = os::env("PS2_GPU_UPLOAD_TILED") != "0";
+                const auto tiled_record = [&](std::size_t k) { return tiled_on && g_pre[k].rec[2] == PSMT8 && (g_pre[k].rec[10] & 0xFFu) == 8u; };
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool tiled = pass == 1;
+                    std::uint32_t n = 0;
+                    for (std::size_t k = i; k < j; ++k) n += tiled_record(k) == tiled;
+                    if (!n) continue;
+                    std::uint32_t *records = g_arena.grow(n * 16u);
+                    const std::uint32_t offset = static_cast<std::uint32_t>(records - g_arena.data());
+                    const std::uint32_t sw = tiled ? 16 : 8, sh = tiled ? 4 : 8;
+                    std::uint32_t squares = 0, at = 0;
+                    for (std::size_t k = i; k < j; ++k) {
+                        if (tiled_record(k) != tiled) continue;
+                        const std::uint32_t *q = g_pre[k].rec;
+                        std::uint32_t *r = records + (at++) * 16;
+                        std::memcpy(r, q, 11 * 4);
+                        const std::uint32_t first = q[6] / q[5], last = (q[6] + q[7] - 1) / q[5];
+                        const std::uint32_t bx0 = q[3] / sw, bx1 = (q[3] + q[5] - 1) / sw, by0 = (q[4] + first) / sh, by1 = (q[4] + last) / sh;
+                        r[11] = squares;
+                        r[12] = bx0;
+                        r[13] = by0;
+                        r[14] = bx1 - bx0 + 1;
+                        r[15] = 0;
+                        squares += (bx1 - bx0 + 1) * (by1 - by0 + 1);
+                        upload_stats(k, k + 1, tiled ? 2 : 1);
+                    }
+                    if (squares) g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, n, squares, tiled ? 2u : 1u})});
+                }
                 i = j;
                 continue;
             }
         }
+        upload_stats(i, j, clut ? 3 : 0);
         std::uint32_t *records = g_arena.grow(count * 12u);
         const std::uint32_t offset = static_cast<std::uint32_t>(records - g_arena.data());
         std::uint32_t total = 0;

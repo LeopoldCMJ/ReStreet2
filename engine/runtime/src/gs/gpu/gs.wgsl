@@ -301,8 +301,84 @@ fn cache_bits_at(offset: u32, bit: u32, count: u32) -> u32 {
 // value through the same write as before; only which thread does it changes. The squares make the threads that run side by side write
 // neighbouring places of graphics memory (a 32-bit texture's 8 x 8 block is 256 bytes in a row), and the search for the record and the
 // division of a pixel's number by the row width are done once per square instead of once per pixel.
+//
+// prm(3) = 2: records of 8-bit textures (PSMT8) in 16 x 4 squares (word 11, 12, 13, 14 as above, in those squares): the four texels of a 32-bit
+// word are x, x + 8 and y, y + 2 of one such square (gs.cpp build_tables), so the workgroup puts each word together in workgroup memory, and a
+// word whose four texels all come from the upload is written whole, one plain store per sample, instead of four read-modify-writes of a byte
+// per sample (36 of them at a scale of 3). A word the upload covers only in part goes through the per-texel path as before. The same bits.
+var<workgroup> up_val: array<atomic<u32>, 16>;
+var<workgroup> up_cov: array<atomic<u32>, 16>;
+var<workgroup> up_word: array<u32, 16>;
+
+fn upload_tiled(wid: vec3<u32>, lid: u32) {
+    let records = prm(0u);
+    let g = wid.x + wid.y * 1024u;
+    if (g >= prm(2u)) {
+        return;
+    }
+    var lo = 0u;
+    var hi = prm(1u);
+    while (hi - lo > 1u) {
+        let mid = (lo + hi) / 2u;
+        if (data[records + mid * 16u + 11u] <= g) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let r = records + lo * 16u;
+    let b = g - data[r + 11u];
+    let across = data[r + 14u];
+    let row = b / across;
+    let ux = (data[r + 12u] + b - row * across) * 16u + (lid & 15u);
+    let uy = (data[r + 13u] + row) * 4u + (lid >> 4u);
+    let rrw = data[r + 5u];
+    let dx = ux - data[r + 3u];
+    let dy = uy - data[r + 4u];
+    let k = dy * rrw + dx - data[r + 6u];
+    let valid = !(dx >= rrw || dy > 0x7FFu || k >= data[r + 7u]);
+    let x = ux & 0x7FFu;
+    let y = uy & 0x7FFu;
+    var v = 0u;
+    if (valid) {
+        if ((data[r + 10u] & 0x80000000u) != 0u) {
+            v = cache_bits_at(data[r + 8u], data[r + 9u] + k * 8u, 8u);
+        } else {
+            v = bits_at(data[r + 8u], data[r + 9u] + k * 8u, 8u);
+        }
+    }
+    let l = locate(0x13u, data[r], data[r + 1u], x, y);
+    let slot = l.word & 15u;
+    // cleared here: the device may leave workgroup memory as the last workgroup had it (no zero initialisation, gpu.cpp)
+    if (lid < 16u) {
+        atomicStore(&up_val[lid], 0u);
+        atomicStore(&up_cov[lid], 0u);
+    }
+    workgroupBarrier();
+    if (valid) {
+        atomicOr(&up_val[slot], (v & l.mask) << l.shift);
+        atomicOr(&up_cov[slot], l.mask << l.shift);
+        up_word[slot] = l.word;
+    }
+    workgroupBarrier();
+    if (valid && atomicLoad(&up_cov[slot]) != 0xFFFFFFFFu) {
+        write_pixel(0x13u, data[r], data[r + 1u], x, y, v);  // a word the upload covers only in part: this texel alone
+    }
+    if (lid < 16u && atomicLoad(&up_cov[lid]) == 0xFFFFFFFFu) {
+        let value = atomicLoad(&up_val[lid]);
+        let w = up_word[lid] * SCALE * SCALE;
+        for (var s = 0u; s < SCALE * SCALE; s = s + 1u) {
+            atomicStore(&vram[w + s], value);
+        }
+    }
+}
+
 @compute @workgroup_size(64)
 fn upload(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    if (prm(3u) == 2u) {
+        upload_tiled(wid, lid);
+        return;
+    }
     let records = prm(0u);
     var r = 0u;
     var k = 0u;
