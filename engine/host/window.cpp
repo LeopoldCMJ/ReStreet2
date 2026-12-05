@@ -676,6 +676,7 @@ void read_effects() {
             if (std::sscanf(line, "scene = %d", &v) == 1) g_effects = std::clamp(v, 0, 7);
             if (std::sscanf(line, "distance = %d", &v) == 1) g_distance = v ? 1 : 0;
             if (std::sscanf(line, "renderer = %d", &v) == 1) g_renderer_next = v ? 1 : 0;
+            if (std::sscanf(line, "stats = %d", &v) == 1 && !std::getenv("PS2_SHOW_STATS")) g_stats_on = v != 0;
         }
         std::fclose(f);
     }
@@ -723,7 +724,7 @@ void write_effects() {
     const std::string path = ps2::os::env("PS2_GRAPHICS_FILE");
     if (path.empty()) return;
     if (std::FILE *f = ps2::os::open(path, "wb")) {
-        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\n", g_effects, g_distance, g_renderer_next);
+        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\nstats = %d\n", g_effects, g_distance, g_renderer_next, g_stats_on ? 1 : 0);
         std::fclose(f);
     }
 }
@@ -1174,6 +1175,7 @@ void menu_paint(bool show_again) {
                 {"Renderer", g_renderer_next ? "GPU" : "Classic",
                  g_renderer_next != g_renderer_now ? "Used when the game starts the next time."
                  : g_renderer_now ? "Draws with the graphics card's own hardware: faster at 3x. Experimental." : "The exact PS2 drawing. GPU is faster at 3x (experimental)."},
+                {"Frame rate", on(g_stats_on), "Frames a second in a corner, and online the round trip and delay. F10 too."},
             };
         }
         if (g_menu.on_controllers_page()) controllers_values(v);
@@ -1423,7 +1425,8 @@ bool capture_event(const SDL_Event &e) {
     return true;
 }
 
-constexpr int kGraphicsRows = 9;
+constexpr int kGraphicsRows = 10;
+void toggle_stats();
 
 void open_choices(bool mods) {
     g_choice_mods = mods;
@@ -1453,6 +1456,10 @@ void graphics_row(int row, int step) {
         rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
         break;
     case 3: toggle_fullscreen(); break;
+    case 9:  // the stats line (F10 does the same), kept in graphics.ini
+        toggle_stats();
+        write_effects();
+        break;
     case 8:  // the renderer: the launcher reads graphics.ini when it starts the game (restreet_play.py, PS2_GPU_HW)
         g_renderer_next = !g_renderer_next;
         write_effects();
@@ -1972,7 +1979,10 @@ void poll() {
             if (e.key.keysym.scancode == SDL_SCANCODE_F5) ps2::quick_request(ps2::QuickKey::save);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
-            else if (e.key.keysym.scancode == SDL_SCANCODE_F10) toggle_stats();
+            else if (e.key.keysym.scancode == SDL_SCANCODE_F10) {
+                toggle_stats();
+                write_effects();
+            }
         }
         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
             int w = 0, h = 0;
