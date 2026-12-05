@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""How smoothly a match plays on this computer, with each renderer: ./restreet bench [--scale 3] [--renderers classic,gpu].
+
+Each renderer plays the same match from a new save card (the presses of tests: start, then into a street match), boots at full speed
+until the match, then plays MEASURE frames at the normal pace in the game window, and the frame times give: mean frames per second,
+the 1 % low (the mean of the slowest 1 % of frames), the lowest, the 95th and 99th percentile frame time, the longest frame, and how many
+frames took longer than 33 ms (below 30 frames per second). The player's own card and mods are not touched or used. Results also go to
+RESTREET_HOME/bench/<time>.json. A run takes about two minutes per renderer.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import restreet_play  # noqa: E402
+
+# From a new card to a street match (the frames of tools/agent routes; the first frame of the match is about 8,300).
+PRESSES = [(4200, "start", 30), (4600, "cross", 30), (5000, "cross", 30), (5400, "cross", 30), (5900, "cross", 20),
+           (6360, "cross", 20), (6860, "cross", 20), (7360, "cross", 20), (7900, "right", 90), (8150, "square", 10)]
+MATCH = 8600  # measuring starts here (the match runs; its camera has settled)
+
+
+def frame_stats(frames_ms: list[float]) -> dict:
+    """The figures of a run from its frame times in milliseconds."""
+    if not frames_ms:
+        return {}
+    s = sorted(frames_ms)
+    n = len(s)
+    slowest = s[-max(1, n // 100):]
+    total = sum(frames_ms)
+    pct = lambda p: s[min(n - 1, int(p * n))]
+    return {"frames": n, "mean_fps": round(n * 1000.0 / total, 2), "low1_fps": round(1000.0 / (sum(slowest) / len(slowest)), 2),
+            "min_fps": round(1000.0 / s[-1], 2), "median_ms": round(statistics.median(s), 2), "p95_ms": round(pct(0.95), 2),
+            "p99_ms": round(pct(0.99), 2), "max_ms": round(s[-1], 2), "stdev_ms": round(statistics.pstdev(s), 2),
+            "over_33ms": sum(1 for v in s if v > 33.4)}
+
+
+def read_frame_log(path: Path, first: int) -> list[float]:
+    """PS2_FRAME_LOG: 'frame wall_ms ...' per guest frame; the frames from `first` on."""
+    out = []
+    for line in path.read_text().splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 2 and f[0].isdigit() and int(f[0]) >= first:
+            out.append(float(f[1]))
+    return out
+
+
+def table(results: dict) -> str:
+    keys = ["mean_fps", "low1_fps", "min_fps", "median_ms", "p95_ms", "p99_ms", "max_ms", "over_33ms"]
+    head = ["renderer", "mean fps", "1% low", "lowest", "median ms", "p95 ms", "p99 ms", "longest ms", ">33 ms"]
+    rows = [head] + [[name] + [str(r.get(k, "-")) for k in keys] for name, r in results.items()]
+    width = [max(len(row[i]) for row in rows) for i in range(len(head))]
+    return "\n".join("  ".join(c.rjust(width[i]) if i else c.ljust(width[i]) for i, c in enumerate(row)) for row in rows)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ("--exe", "--elf", "--disc", "--cwd"):
+        ap.add_argument(name, required=True)
+    ap.add_argument("--data-dir", default="~/.local/share/restreet")
+    ap.add_argument("--scale", type=int, default=3, help="inner resolution (1 to 4, default 3: about 1080 lines)")
+    ap.add_argument("--renderers", default="classic,gpu")
+    ap.add_argument("--measure", type=int, default=3000, help="frames measured (default 3000: 50 seconds)")
+    a = ap.parse_args(argv)
+    data = Path(a.data_dir).expanduser()
+    results = {}
+    for renderer in a.renderers.split(","):
+        with tempfile.TemporaryDirectory(prefix="restreet-bench-") as tmp:
+            log = Path(tmp) / "frames.log"
+            args = ["--exe", a.exe, "--elf", a.elf, "--disc", a.disc, "--cwd", a.cwd, "--data-dir", str(data), "--no-mods",
+                    "--renderer", renderer, "--card", str(Path(tmp) / "card.ps2"), "--frames", str(MATCH + a.measure),
+                    "--env", f"PS2_SCALE={a.scale}", "--env", f"PS2_FRAME_LOG={log}", "--env", f"PS2_FAST_BOOT={MATCH - 200}"]
+            for f, button, length in PRESSES:
+                args += ["--press", f"{f}:{button}:{length}"]
+            print(f"[bench] {renderer} at {a.scale}x: booting to a match, then {a.measure} frames...", flush=True)
+            code = restreet_play.main(args)
+            frames = read_frame_log(log, MATCH) if log.exists() else []
+            results[renderer] = frame_stats(frames) if frames else {"error": f"no frames (exit {code})"}
+    print(table(results))
+    out = data / "bench" / time.strftime("%Y%m%d-%H%M%S.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"scale": a.scale, "measure": a.measure, "results": results}, indent=1))
+    print(f"[bench] saved {out}")
+    return 0 if all("error" not in r for r in results.values()) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

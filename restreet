@@ -6,6 +6,7 @@
   ./restreet build               build again after changing engine/ or game/
   ./restreet tune                about 15% less processor work: measures a match, builds again with what it learned (8 minutes, once)
   ./restreet play [options]      play (options: ./restreet play --help)
+  ./restreet bench [--scale 3]   how smoothly a match plays here, with the classic and the GPU renderer (about 4 minutes)
   ./restreet mods                check the installed mods
   ./restreet mod-add NAME|GIT-URL|FOLDER   install a mod (names: game/mods.json)
   ./restreet sdk ...             make mods (./restreet sdk --help, docs/sdk.md)
@@ -140,6 +141,12 @@ def play(args):
                            "--cwd", str(paths.EXE.parent), "--data-dir", str(paths.HOME), *args]).returncode
 
 
+def bench(args):
+    if not paths.EXE.is_file(): sys.exit("Run ./restreet setup GAME.iso first.")
+    return subprocess.run([*PY, str(ROOT / "tools/restreet_bench.py"), "--exe", str(paths.EXE), "--elf", str(elf()), "--disc", str(paths.DISC),
+                           "--cwd", str(paths.EXE.parent), "--data-dir", str(paths.HOME), *args]).returncode
+
+
 def mod_add(source):
     mods = paths.HOME / "mods"; mods.mkdir(parents=True, exist_ok=True)
     source = json.loads((ROOT / "game/mods.json").read_text()).get(source, source)
@@ -163,6 +170,7 @@ def main(argv):
     if cmd == "build": return build()
     if cmd == "tune": return tune()
     if cmd == "play": return play(args)
+    if cmd == "bench": return bench(args)
     if cmd == "mods": return script("sdk.py", "check")
     if cmd == "mod-add" and len(args) == 1: return mod_add(args[0])
     if cmd == "sdk": return script("sdk.py")
