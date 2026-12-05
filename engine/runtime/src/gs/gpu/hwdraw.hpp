@@ -76,6 +76,7 @@ struct LiveBatch {
     const std::uint64_t *reads;    // byte ranges (low, high) of the textures the batch reads
     std::uint32_t read_count;
     std::uint64_t frame;
+    const std::uint32_t *mips = nullptr;  // gpu.cpp's mipmap words, kMipWords (8) per setup (word 0: TEX1's fields, make_mip), or none
 };
 struct LiveDisplay {
     std::uint32_t fbp, fbw, psm, dbx, dby, width, height, scratch_at;

@@ -22,6 +22,7 @@ struct VOut {
     @location(1) st: vec3<f32>,
     @location(2) fog: f32,
     @location(3) @interpolate(flat) si: u32,
+    @location(4) @interpolate(flat) spr: u32,  // 1: a sprite (the corners' si carry kSpriteBit, hwdraw.cpp)
 }
 
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
@@ -34,6 +35,10 @@ struct VOut {
 fn hscale() -> u32 {
     return max(u32(view.w + 0.5), 1u);
 }
+// The place of the fragment's sample in its console pixel (set by shade): own_sub = (x, y) in samples, own_k = y * scale + x, the sample of a
+// graphics memory word gs.wgsl reads for this pixel (fetch k). 0 outside shade (one sample, as before).
+var<private> own_sub: vec2<i32> = vec2<i32>(0, 0);
+var<private> own_k: u32 = 0u;
 @group(0) @binding(4) var<storage, read> tables: array<u32>;  // the swizzle tables of gs.wgsl
 @group(0) @binding(5) var<storage, read> clut: array<u32>;  // the palettes, 512 entries per slot
 @group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
@@ -66,7 +71,8 @@ fn vs(v: VIn) -> VOut {
     o.col = v.col;
     o.st = v.st;
     o.fog = v.fog;
-    o.si = v.si;
+    o.si = v.si & 0x7FFFFFFFu;
+    o.spr = v.si >> 31u;
     return o;
 }
 
@@ -162,7 +168,7 @@ fn raw_axes(t: Tex, ax: Axis, ay: Axis) -> u32 {
     let a = ax.page + ay.page + (n >> nbit);
     let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
     let sc = hscale();
-    return (vram[((a & 0x3FFFFFu) >> 2u) * sc * sc] >> shift) & f.mask;  // the first sample of the word (an uploaded texture has the same value in all)
+    return (vram[((a & 0x3FFFFFu) >> 2u) * sc * sc + own_k] >> shift) & f.mask;  // the pixel's own sample of the word (gs.wgsl fetch k; an uploaded texture has the same value in all)
 }
 
 // raw_axes on one sample k of the word (the depth load reads each sample of the depth buffer)
@@ -180,8 +186,14 @@ fn raw_axes_k(t: Tex, ax: Axis, ay: Axis, k: u32) -> u32 {
 // the raw texel as graphics memory would hold it: 32-bit colour as it is; 16-bit colour cut to 5/5/5/1 bits (what the chip stores, so a picture that was
 // blended in 8 bits reads as the chip would read it); then the usual convert() of the texture's own format (24-bit: texture alpha, 16-bit: expand16).
 fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
-    let sc = i32(hscale());  // the picture is at the internal scale: its first sample of the texel
-    let p = min(vec2<i32>(x, y) * sc, vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1, 1));  // only reached past the edge with PS2_GPU_HW_OVERSHOOT=1
+    // the picture is at the internal scale: the texel's sample at the pixel's own place in its console pixel, as gs.wgsl reads sample k (a 1:1
+    // copy keeps every sample; the first sample alone made pictures the game draws and reads again, its backgrounds and effects, 1x)
+    return target_raw_at(t, vec2<i32>(x, y) * i32(hscale()) + own_sub);
+}
+
+// target_raw at one sample position p of the picture (in samples)
+fn target_raw_at(t: Tex, ps: vec2<i32>) -> u32 {
+    let p = min(ps, vec2<i32>(textureDimensions(src_tex)) - vec2<i32>(1, 1));  // only reached past the edge with PS2_GPU_HW_OVERSHOOT=1
     let c = vec4<u32>(clamp(textureLoad(src_tex, p, 0) * 255.0 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
     if (t.tpsm == 0x02u || t.tpsm == 0x0Au) {
         return ((c.x >> 3u) & 31u) | (((c.y >> 3u) & 31u) << 5u) | (((c.z >> 3u) & 31u) << 10u) | ((c.w >> 7u) << 15u);
@@ -206,6 +218,37 @@ fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
         return texel_axes(t, axis_x(t, x), axis_y(t, y));
     }
     return unpack(convert(t, target_raw(t, i32(x), i32(y))));
+}
+
+// The wrap of a setup's texture coordinates (wrap_coord per axis)
+struct Wrap {
+    sw: i32,
+    sh: i32,
+    mu: u32,
+    mv: u32,
+    minu: u32,
+    maxu: u32,
+    minv: u32,
+    maxv: u32,
+}
+
+// One tap of a texture the GS drew at the internal scale, by its position in samples (gs.wgsl tap_upscaled): the texel, wrapped as the
+// setup says, then the sample in it; from the picture on the card, or from graphics memory (past its edge with edge_mem, or not on the card).
+fn fine_tap(t: Tex, hx: i32, hy: i32, w: Wrap, from_target: bool, edge_mem: bool) -> vec4<f32> {
+    let n = i32(hscale());
+    let tx = select(hx / n, (hx - n + 1) / n, hx < 0);
+    let ty = select(hy / n, (hy - n + 1) / n, hy < 0);
+    let sx = hx - tx * n;
+    let sy = hy - ty * n;
+    let x = u32(wrap_coord(tx, w.sw, w.mu, w.minu, w.maxu));
+    let y = u32(wrap_coord(ty, w.sh, w.mv, w.minv, w.maxv));
+    if (from_target) {
+        let d = textureDimensions(src_tex) / hscale();
+        if (!edge_mem || (x < d.x && y < d.y)) {
+            return unpack(convert(t, target_raw_at(t, vec2<i32>(i32(x) * n + sx, i32(y) * n + sy))));
+        }
+    }
+    return unpack(convert(t, raw_axes_k(t, axis_x(t, x), axis_y(t, y), u32(sy * n + sx))));
 }
 
 fn texel_axes(t: Tex, ax: Axis, ay: Axis) -> vec4<f32> {
@@ -297,6 +340,13 @@ fn shade(in: VOut) -> Shaded {
     }
     let b = in.si * STRIDE;
     let flags = setups[b];
+    // the texture coordinates' steps per target pixel (here, in uniform control flow): a sprite's are constant
+    let dsx = dpdx(in.st);
+    let dsy = dpdy(in.st);
+    let n_sc = hscale();
+    let at = vec2<u32>(in.pos.xy);
+    own_sub = vec2<i32>(at % vec2<u32>(n_sc, n_sc));
+    own_k = u32(own_sub.y) * n_sc + u32(own_sub.x);
     let modes = setups[b + 7u];
     var r = i32(in.col.x + 0.001);
     var g = i32(in.col.y + 0.001);
@@ -318,6 +368,42 @@ fn shade(in: VOut) -> Shaded {
             u = in.st.x / q * f32(1u << tw);
             vv = in.st.y / q * f32(1u << th);
         }
+        // gs.wgsl shade_at for sprites, upscaled: a sprite's sample stands for its own place in the console pixel, its centre less the half
+        // pixel the corner is from the middle (the GS samples at the corner and 2D art is laid out for that), so a 1:1 copy of a picture drawn
+        // at the scale reads each of its samples exactly. The card's place is the sample's corner: without the shift a 1:1 copy read half
+        // way between two samples at 2x and every copy of a copy (FIFA Street 2's floor and effects) blurred. A sprite that maps whole
+        // texels to whole console pixels or more (point sampling of art the GS did not draw) reads each pixel's texel at the pixel's corner
+        // for all its samples, a stretched unfiltered one too (STRETCH_NATIVE: games unpack data so).
+        if (n_sc > 1u && in.spr != 0u) {
+            var du = dsx.x;
+            var dv = dsy.y;
+            if ((flags & F_FST) != 0u) {
+                du = du / 16.0;
+                dv = dv / 16.0;
+            } else {
+                let qq = select(in.st.z, 1.0, in.st.z == 0.0);
+                du = du / qq * f32(1u << tw);
+                dv = dv / qq * f32(1u << th);
+            }
+            let tpsm = setups[b + 14u];
+            let direct_fmt = tpsm == 0x00u || tpsm == 0x01u || tpsm == 0x02u || tpsm == 0x0Au || tpsm >= 0x30u;
+            let drawn = (setups[b + 41u] & 5u) != 0u;
+            let nearest = (flags & F_BILINEAR) == 0u;
+            let point = !drawn && (nearest || direct_fmt);
+            let stretched = point && nearest && direct_fmt;
+            let sf = f32(n_sc);
+            let centre = 0.5 - 0.5 * sf;  // in target pixels: (0.5 / scale - 0.5) console pixels
+            if (stretched || (point && abs(du) * sf >= 0.999)) {
+                u = u - du * f32(own_sub.x);
+            } else {
+                u = u + du * centre;
+            }
+            if (stretched || (point && abs(dv) * sf >= 0.999)) {
+                vv = vv - dv * f32(own_sub.y);
+            } else {
+                vv = vv + dv * centre;
+            }
+        }
         let dec = setups[b + 24u];
         let mu = (modes >> 24u) & 3u;
         let mv = (modes >> 26u) & 3u;
@@ -334,7 +420,29 @@ fn shade(in: VOut) -> Shaded {
         let from_target = DIRECT && (setups[b + 41u] & 1u) != 0u;
         let edge_mem = (setups[b + 41u] & 2u) != 0u;
         var t: vec4<f32>;
-        if ((flags & F_BILINEAR) == 0u || PROBE == 1u) {
+        // The filter by the GS's level of detail (gs.wgsl mip_pick, TEX1 in setup word 42): magnified (LOD <= 0) MMAG's, reduced MMIN's
+        // (level 0 only: a setup that reads higher levels takes level 0's filter). Without it every pixel took MMAG's bilinear, and a far
+        // floor with MMIN nearest (FIFA Street 2's pitch) was blurred.
+        var bilinear = (flags & F_BILINEAR) != 0u;
+        let mip = setups[b + 42u];
+        if (mip != 0u) {
+            let lk = f32(bitcast<i32>(((mip >> 16u) & 0xFFFu) << 20u) >> 20u) / 16.0;
+            var lod = lk;
+            if ((mip & 1u) == 0u) {
+                var q = 1.0;
+                if ((flags & F_FST) == 0u && in.st.z != 0.0) {
+                    q = in.st.z;
+                }
+                lod = log2(1.0 / abs(q)) * f32(1u << ((mip >> 8u) & 3u)) + lk;
+            }
+            let mmin = (mip >> 5u) & 7u;
+            if (!(lod > 0.0)) {
+                bilinear = ((mip >> 4u) & 1u) != 0u;
+            } else {
+                bilinear = mmin == 1u || mmin >= 4u;
+            }
+        }
+        if (!bilinear || PROBE == 1u) {
             let x = u32(wrap_coord(i32(floor(u)), sw, mu, minu, maxu));
             let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
             if (from_target) {
@@ -344,6 +452,19 @@ fn shade(in: VOut) -> Shaded {
             } else {
                 t = unpack(decoded[dec + (y << tw) + x]);
             }
+        } else if (DIRECT && n_sc > 1u && (from_target || (setups[b + 41u] & 4u) != 0u) && (flags & F_BILINEAR) != 0u) {
+            // a texture the GS drew at the internal scale (on the card, or written back; gpu.cpp kUpscaledSource): bilinear between its
+            // own samples (gs.wgsl sample_upscaled), not between whole texels read at one sample
+            let wr = Wrap(sw, sh, mu, mv, minu, maxu, minv, maxv);
+            let fu = u * f32(n_sc) - 0.5;
+            let fv = vv * f32(n_sc) - 0.5;
+            let hx = i32(floor(fu));
+            let hy = i32(floor(fv));
+            let fx = fu - f32(hx);
+            let fy = fv - f32(hy);
+            let top = mix(fine_tap(tex, hx, hy, wr, from_target, edge_mem), fine_tap(tex, hx + 1, hy, wr, from_target, edge_mem), fx);
+            let bottom = mix(fine_tap(tex, hx, hy + 1, wr, from_target, edge_mem), fine_tap(tex, hx + 1, hy + 1, wr, from_target, edge_mem), fx);
+            t = floor(clamp(mix(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
         } else {
             let uu = u - 0.5;
             let vf = vv - 0.5;

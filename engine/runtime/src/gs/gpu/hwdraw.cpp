@@ -500,6 +500,7 @@ struct Vtx {
     std::uint32_t si;
 };
 static_assert(sizeof(Vtx) == 48);
+constexpr std::uint32_t kSpriteBit = 0x80000000u;  // Vtx::si of a sprite's corners: the shader samples it as gs.wgsl samples sprites (hwdraw.wgsl, VOut::spr)
 
 // How one setup (one state of the chip's registers) is drawn by the card.
 enum Factor { kZero, kOne, kSrcA, kInvSrcA, kConst, kInvConst };
@@ -1467,12 +1468,12 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
                 const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
                 const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
                 const double z = r[24];
-                corner(P.vertices, x0, y0, z, r[13], s0, t0, q, fog, si);
-                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
-                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-                corner(P.vertices, x1, y1, z, r[13], s1, t1, q, fog, si);
-                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
+                corner(P.vertices, x0, y0, z, r[13], s0, t0, q, fog, si | kSpriteBit);
+                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
+                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
+                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
+                corner(P.vertices, x1, y1, z, r[13], s1, t1, q, fog, si | kSpriteBit);
+                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
             }
             const std::uint32_t n = static_cast<std::uint32_t>(P.vertices.size() - before);
             cur.vertices += n;
@@ -3425,6 +3426,7 @@ const Look &look_of(const std::uint32_t *s) { return entry_of(s).look; }
 // rebuilds the texel as memory holds it: 16-bit colour cut to 5/5/5/1), and the card reads its textures as they were before the batch either way (gpu.cpp
 // cuts a batch where a shape would read what an earlier shape of it drew). The write-back is only put off: the picture stays newer than memory and goes back
 // when something else reads that memory.
+std::uint64_t g_filter_pick_setups = 0;  // card setups that carry TEX1's filter choice (setup word 42)
 int g_feedback = 3;  // PS2_GPU_HW_FEEDBACK: bit 0 sample another target, bit 1 sample a copy of the own target (0 = off, write back as before; "other", "self")
 
 // Same rule as the shader's target_raw: 32-bit textures from a 32-bit picture, 24-bit from 32- or 24-bit, 16-bit from the same 16-bit format, and the indices kept in the
@@ -3575,6 +3577,37 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
 
 bool batch(const LiveBatch &b) {
     const std::uint32_t nset = b.setup_count;
+    // PS2_GPU_HW_REFUSE=<mask> (debug bisection): batches with any setup of a kind go to the painter. 1 textured, 2 bilinear, 4 blended,
+    // 8 untextured, 16 8-bit indexed, 32 4-bit indexed, 64 direct colour texture, 128 FST, 256 STQ
+    static const unsigned refuse = static_cast<unsigned>(std::strtoul(os::env("PS2_GPU_HW_REFUSE").c_str(), nullptr, 0));
+    if (refuse) {
+        unsigned kinds = 0;
+        for (std::uint32_t i = 0; i < nset; ++i) {
+            const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
+            const std::uint32_t fl = s[0], tp = s[14];
+            if (fl & 2u) {
+                kinds |= 1u;
+                if (fl & 16384u) kinds |= 2u;
+                kinds |= (tp == 0x13u || tp == 0x1Bu) ? 16u : (tp == 0x14u || tp == 0x24u || tp == 0x2Cu) ? 32u : 64u;
+                kinds |= (fl & 16u) ? 128u : 256u;
+            } else {
+                kinds |= 8u;
+            }
+            if (fl & 8u) kinds |= 4u;
+        }
+        // 512: a bilinear direct-colour sprite, 1024: such a triangle, 2048: such a shape whose texture the GS drew (kUpscaledSource),
+        // 4096: such a shape whose texture it did not
+        for (std::uint32_t k = 0; k < b.prim_count && (refuse >> 9); ++k) {
+            const std::uint32_t *r = b.prims + static_cast<std::size_t>(k) * kPrimWords;
+            if (r[0] >= nset) continue;
+            const std::uint32_t *s = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
+            const std::uint32_t tp = s[14];
+            if (!(s[0] & 2u) || !(s[0] & 16384u) || (tp == 0x13u || tp == 0x1Bu || tp == 0x14u || tp == 0x24u || tp == 0x2Cu)) continue;
+            kinds |= (r[1] & 3u) == 1u ? 512u : 1024u;
+            kinds |= (r[1] & 0x100u) ? 2048u : 4096u;
+        }
+        if (kinds & refuse) return false;
+    }
     static std::vector<Look> looks, alts;
     static std::vector<AlphaRange> rngs;
     static std::vector<std::uint8_t> has_alt;
@@ -3728,6 +3761,15 @@ bool batch(const LiveBatch &b) {
     }
     // 5. setups, vertices and runs (the rules for the draws that split a shape in two)
     tm_wb.stop();
+    // setups whose texture is a picture the GS drew at the internal scale (gpu.cpp sets kUpscaledSource on their bilinear shapes): the
+    // shader filters between that picture's samples, as gs.wgsl does (hwdraw.wgsl, setup word 41 bit 2)
+    static std::vector<std::uint8_t> upscaled_src;
+    upscaled_src.assign(nset, 0);
+    if (g_gpu.ctx->scale > 1)
+        for (std::uint32_t k = 0; k < b.prim_count; ++k) {
+            const std::uint32_t *rk = b.prims + static_cast<std::size_t>(k) * kPrimWords;
+            if ((rk[1] & 0x100u) && rk[0] < nset) upscaled_src[rk[0]] = 1;
+        }
     const std::uint32_t base = static_cast<std::uint32_t>(LV.setups.size() / kHwSetup);
     LV.setups.resize(LV.setups.size() + static_cast<std::size_t>(nset) * kHwSetup, 0);
     for (std::uint32_t i = 0; i < nset; ++i) {
@@ -3735,8 +3777,20 @@ bool batch(const LiveBatch &b) {
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
         w[24] = 0xFFFFFFFFu;
         w[40] = looks[i].alpha_out ? 1u : 0u;
-        w[41] = fed[i] ? 3u : 0u;  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory
+        w[41] = (fed[i] ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u);  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew
+        w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
+        if (w[42]) ++g_filter_pick_setups;
     }
+    if (g_log && b.mips)  // PS2_GPU_HW_LOG=1: how many corners of the filter-choosing shapes reduce (LOD > 0, MMIN's filter)
+        for (std::uint32_t k = 0; k < b.prim_count; ++k) {
+            const std::uint32_t *rk = b.prims + static_cast<std::size_t>(k) * kPrimWords;
+            const std::uint32_t mw = rk[0] < nset ? b.mips[static_cast<std::size_t>(rk[0]) * 8u] : 0u;
+            if (!mw) continue;
+            const float lk = static_cast<float>(static_cast<std::int32_t>(((mw >> 16) & 0xFFFu) << 20) >> 20) / 16.0f;
+            const float q = (rk[1] & 3u) == 0 ? f(rk[17]) : f(rk[20]);
+            const float lod = (mw & 1u) ? lk : std::log2(1.0f / std::fabs(q == 0.0f ? 1.0f : q)) * static_cast<float>(1u << ((mw >> 8) & 3u)) + lk;
+            ++LV.st.kinds[lod > 0.0f ? "filter pick: corner reduces (MMIN)" : "filter pick: corner magnifies (MMAG)"].first;
+        }
     const std::uint32_t run_first = static_cast<std::uint32_t>(LV.runs.size());
     Run cur;
     bool open = false;
@@ -3846,12 +3900,12 @@ bool batch(const LiveBatch &b) {
             const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
             const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
             const double z = r[24];
-            corner(LV.vertices, x0, y0, z, r[13], s0, t0, q, fog, si);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-            corner(LV.vertices, x1, y1, z, r[13], s1, t1, q, fog, si);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
+            corner(LV.vertices, x0, y0, z, r[13], s0, t0, q, fog, si | kSpriteBit);
+            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
+            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
+            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
+            corner(LV.vertices, x1, y1, z, r[13], s1, t1, q, fog, si | kSpriteBit);
+            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
         }
         const std::uint32_t n = static_cast<std::uint32_t>(LV.vertices.size() - before);
         cur.vertices += n;
@@ -4710,6 +4764,7 @@ void live_stats() {
         std::fprintf(stderr, " (load, store, depth store, depth load, -, display, draw same picture, same picture later, other picture, other picture later, copy)\n");
     }
     const Stats &s = LV.st;
+    std::fprintf(stderr, "[hw-live] setups that pick their filter per pixel (TEX1, gs.wgsl mip_pick): %llu\n", static_cast<unsigned long long>(g_filter_pick_setups));
     std::fprintf(stderr, "[hw-live] batches: card %llu (%llu shapes, %llu runs, %llu draws), painter %llu (%llu shapes), fallbacks %llu\n", static_cast<unsigned long long>(s.card_batches),
                  static_cast<unsigned long long>(s.card_shapes), static_cast<unsigned long long>(s.runs), static_cast<unsigned long long>(s.draws), static_cast<unsigned long long>(s.painter_batches),
                  static_cast<unsigned long long>(s.painter_shapes), static_cast<unsigned long long>(s.fallbacks));
