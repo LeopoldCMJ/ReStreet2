@@ -546,17 +546,16 @@ void Menu::draw_note(int window_width, int window_height, const std::string &tex
 }
 
 void Menu::draw_stats(int window_width, int window_height, const std::string &text, Picture &out) {
-    const int pad = 3;
-    const int units_w = 2 * pad + static_cast<int>(text.size()) * 6, units_h = 2 * pad + 8;
-    const int s = std::clamp(std::min(window_height / 300, window_width / 2 / units_w), 1, 4);
-    out.width = units_w * s;
-    out.height = units_h * s;
-    out.x = std::max(0, window_width - out.width - 8 * s);
-    out.y = 8 * s;
+    const int s = std::clamp(window_height / 300, 1, 4);
+    const int pad = 3 * s;
+    out.width = std::min(window_width, Canvas::width(s, text) + 2 * pad);
+    out.height = 8 * s + 2 * pad;
+    out.x = std::max(0, window_width - out.width - 6 * s);
+    out.y = 6 * s;
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
     Canvas c{out};
     c.paper(s);
-    c.text(pad * s, pad * s, s, text, kTitle);
+    c.text(pad, pad, s, text, kTitle);
 }
 
 }  // namespace quickmenu

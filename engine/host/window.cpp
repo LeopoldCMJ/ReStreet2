@@ -2308,6 +2308,7 @@ void follow_game_resolution() {
 }
 
 void on_vblank() {
+    g_emu_frames.fetch_add(1, std::memory_order_relaxed);
     follow_game_resolution();
     show_speed();
     poll();
