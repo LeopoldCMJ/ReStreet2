@@ -50,3 +50,16 @@ def test_table_shows_the_clock():
     st = restreet_bench.frame_stats([16.7] * 10)
     st.update({"gpu_mhz_median": 1160})
     assert "GPU MHz" in restreet_bench.table({"gpu": st}) and "1160" in restreet_bench.table({"gpu": st})
+
+
+def test_compare_with_the_last_run(tmp_path):
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    (bench / "20261205-065706.json").write_text('{"scale": 3, "results": {"gpu": {"mean_fps": 52.9, "low1_fps": 23.4, "gpu_mhz_median": 1250}}}')
+    (bench / "20261205-060000.json").write_text('{"scale": 2, "results": {"gpu": {"mean_fps": 60.0}}}')
+    last = restreet_bench.previous_run(bench, 3)
+    assert last["results"]["gpu"]["mean_fps"] == 52.9
+    assert restreet_bench.previous_run(bench, 4) is None
+    now = {"gpu": {"mean_fps": 59.1, "low1_fps": 30.0, "gpu_mhz_median": 1800}, "classic": {"mean_fps": 47.0}}
+    lines = restreet_bench.compare(now, last)
+    assert lines == ["gpu: mean fps 52.9 -> 59.1 (+6.2), 1% low 23.4 -> 30.0 (+6.6), GPU MHz 1250 -> 1800 (+550)"]

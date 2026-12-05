@@ -6,7 +6,8 @@ until the match, then plays MEASURE frames at the normal pace in the game window
 the 1 % low (the mean of the slowest 1 % of frames), the lowest, the 95th and 99th percentile frame time, the longest frame, and how many
 frames took longer than 33 ms (below 30 frames per second), and the GPU's clock while it worked (the median of four readings a second, from /sys; a
 laptop's power profile shows here). The player's own card and mods are not touched or used. Results also go to
-RESTREET_HOME/bench/<time>.json. A run takes about two minutes per renderer.
+RESTREET_HOME/bench/<time>.json, and what moved since the last bench at the same scale is printed under the table (after a driver or power
+setting change, for example). A run takes about two minutes per renderer.
 """
 from __future__ import annotations
 
@@ -108,6 +109,36 @@ class ClockSampler:
             self._thread.join()
 
 
+def previous_run(folder: Path, scale: int) -> dict | None:
+    """The newest saved bench at this scale (RESTREET_HOME/bench/<time>.json), read before this run's is saved."""
+    for path in sorted(Path(folder).glob("*.json"), reverse=True):
+        try:
+            run = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if run.get("scale") == scale:
+            return run
+    return None
+
+
+def compare(now: dict, before: dict | None) -> list[str]:
+    """One line per renderer measured both times: what moved since the last run (after a driver or power setting change, say)."""
+    if not before:
+        return []
+    out = []
+    for name, r in now.items():
+        old = before.get("results", {}).get(name, {})
+        parts = []
+        for key, label, digits in (("mean_fps", "mean fps", 1), ("low1_fps", "1% low", 1), ("gpu_mhz_median", "GPU MHz", 0)):
+            if key in r and key in old:
+                a, b = old[key], r[key]
+                fmt = (lambda v: f"{v:.0f}") if digits == 0 else (lambda v: f"{v:.1f}")
+                parts.append(f"{label} {fmt(a)} -> {fmt(b)} ({'+' if b >= a else '-'}{fmt(abs(b - a))})")
+        if parts:
+            out.append(f"{name}: " + ", ".join(parts))
+    return out
+
+
 def table(results: dict) -> str:
     keys = ["mean_fps", "low1_fps", "min_fps", "median_ms", "p95_ms", "p99_ms", "max_ms", "over_33ms", "gpu_mhz_median"]
     head = ["renderer", "mean fps", "1% low", "lowest", "median ms", "p95 ms", "p99 ms", "longest ms", ">33 ms", "GPU MHz"]
@@ -144,6 +175,8 @@ def main(argv=None) -> int:
     import speed_hints
     found = speed_hints.hints()
     if found: print(speed_hints.report())
+    if changes := compare(results, previous_run(data / "bench", a.scale)):
+        print("Since the last bench at this scale:\n  " + "\n  ".join(changes))
     out = data / "bench" / time.strftime("%Y%m%d-%H%M%S.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"scale": a.scale, "measure": a.measure, "results": results, "speed_hints": [h.what for h in found]}, indent=1))
