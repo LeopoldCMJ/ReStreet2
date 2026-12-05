@@ -37,6 +37,7 @@ with the xe driver, a GPU power profile of `power_saving` keeps the graphics clo
 - Controllers: Pick Sides and Options show a **Controllers** prompt. Every controller is named and every player takes one; four can play.
 - Graphics: **Options > Graphics** has resolution, picture, full screen, effects and screen shape. **Screen: Auto** (the default) follows the game's own **Options > Audio/Video > Widescreen**: 16:9 fills a wide screen while it is on (the first start turns it on), 4:3 while it is off. Select + Start (or F1) pauses with the same pages and quick saves.
 - Keyboard: the keys are in `~/.local/share/restreet/keys.ini`, changeable in the pause menu.
+- Saves: while the game uses the memory card it runs at full speed, so a "Save Game" screen takes about 1.5 s instead of 7 (the saved data is the same; `PS2_CARD_FAST=0` turns it off).
 - F10 (or **Options > Graphics > Frame rate**) shows frames a second, resolution and renderer in a corner, and online the round trip and input delay; it stays on across starts.
 
 ## Online

@@ -192,6 +192,8 @@ void set_audio_sink(std::function<void(const std::int16_t *samples, std::size_t 
 // Writes the memory card file if the game changed the card since the last write; call it wherever the game can end. hurry: do not wait
 // long for the card (Ctrl+C, a crash).
 void flush_memory_card(bool hurry = false);
+// How many page reads, page writes and block erases the game has asked of the memory card so far (any thread).
+std::uint64_t memory_card_operations();
 // A copy of the memory card as the game sees it now (the file may be up to 50 frames behind). false when no card is in use. With
 // wait false the card is given up after a moment if a card command holds it.
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait);

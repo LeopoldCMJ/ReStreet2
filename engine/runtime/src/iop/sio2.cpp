@@ -31,6 +31,8 @@
 #endif
 
 namespace ps2::iop::sio2 {
+// every page read, page write and block erase the game asked of the card, for ps2::memory_card_operations (the host's pacing)
+std::atomic<std::uint64_t> g_card_operations{0};
 
 namespace {
 
@@ -627,6 +629,7 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         if (trace) std::fprintf(stderr, "[mc] %s page %u (frame %llu)\n", cmd == 0x21 ? "erase" : cmd == 0x22 ? "write" : "read", page, static_cast<unsigned long long>(ps2::frames_run()));
         if (cmd == 0x22) ++c.writes;
         if (cmd == 0x23) ++c.reads;
+        if (cmd != 0x21) g_card_operations.fetch_add(1, std::memory_order_relaxed);
         ack(2);
         break;
     }
@@ -680,6 +683,7 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
     }
     case 0x82: {
         ++c.erases;
+        g_card_operations.fetch_add(1, std::memory_order_relaxed);
         const std::size_t block = c.address / (static_cast<std::size_t>(kPageBytes) * kBlockPages) * kPageBytes * kBlockPages;
         std::fill_n(c.data.begin() + static_cast<std::ptrdiff_t>(block), std::min<std::size_t>(kPageBytes * kBlockPages, kCardBytes - block), 0xFF);
         c.dirty = true;
@@ -1085,6 +1089,8 @@ namespace ps2 {
 void flush_memory_card(bool hurry) { iop::sio2::flush_cards_now(hurry); }
 
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return iop::sio2::card_image(out, wait); }
+
+std::uint64_t memory_card_operations() { return iop::sio2::g_card_operations.load(std::memory_order_relaxed); }
 
 // The crash path of the host (host/main.cpp declares it; see save_card_after_crash above for what it does and returns).
 int save_memory_card_after_crash(const char **where) { return iop::sio2::save_card_after_crash(where); }

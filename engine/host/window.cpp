@@ -2082,6 +2082,23 @@ void note_audio();
 // behind). Off unless set; "0" counts as off.
 // PS2_FAST_BOOT=N: the same until guest frame N, then the usual pace. The launcher sets it for online games, which start at boot on
 // every computer: the game counts frames and never reads the host's clock, so going faster changes nothing the computers compare.
+// While the game uses the memory card, and for 3.5 s (210 frames) after, it runs with no speed limit. A save of the profile is a burst of
+// reads, about 175 frames of the "Save Game" screen with nothing to do, then about 2,500 page writes (7.5 s in all for one changed
+// option, measured 2026-12-05). The other reads are at boot, before the intro film. The card answers at once
+// here, so the data written is the same, only sooner; the sound of those frames is dropped. PS2_CARD_FAST=0 turns it off.
+bool card_busy() {
+    static const bool on = ps2::os::env("PS2_CARD_FAST") != "0";
+    static std::uint64_t seen = 0, busy_until = 0;
+    if (!on || ps2::online_status().on) return false;  // online, every computer keeps the same pace
+    const std::uint64_t ops = ps2::memory_card_operations(), frame = ps2::frames_run();
+    if (ops != seen) {
+        if (!busy_until || frame >= busy_until) std::fprintf(stderr, "[pace] the memory card is in use at frame %llu: no speed limit until it rests\n", static_cast<unsigned long long>(frame));
+        busy_until = std::max(busy_until, frame + 210);
+        seen = ops;
+    }
+    return frame < busy_until;
+}
+
 bool no_limit() {
     static const bool on = [] {
         const std::string value = ps2::os::env("PS2_NO_LIMIT");
@@ -2094,6 +2111,7 @@ bool no_limit() {
         return value.empty() ? 0ull : std::strtoull(value.c_str(), nullptr, 10);
     }();
     static bool told = false;
+    if (card_busy()) return true;
     if (fast_until && !told) {
         if (ps2::frames_run() < fast_until) return true;
         told = true;
