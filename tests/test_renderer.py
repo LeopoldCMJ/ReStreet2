@@ -33,18 +33,8 @@ def test_pipeline_list_is_seeded_once(tmp_path, monkeypatch):
     assert restreet_play.pipeline_list(data).read_text() == "00007002\n0000f802\n"
 
 
-def test_widescreen_from_ini(tmp_path):
-    ini = tmp_path / "graphics.ini"
-    assert restreet_play.widescreen_from_ini(ini) is True  # no file: 16:9, as the first start sets the game's own Widescreen on
-    ini.write_text("scene = 3\nwidescreen = 0\n")
-    assert restreet_play.widescreen_from_ini(ini) is False
-    ini.write_text("widescreen = 1\n")
-    assert restreet_play.widescreen_from_ini(ini) is True
 
-
-def test_widescreen_flags(tmp_path):
-    assert restreet_play.present_widescreen(False, False, tmp_path / "none.ini") is True
-    assert restreet_play.present_widescreen(False, True, tmp_path / "none.ini") is False
-    ini = tmp_path / "graphics.ini"
-    ini.write_text("widescreen = 0\n")
-    assert restreet_play.present_widescreen(True, False, ini) is True  # --widescreen wins over the page
+def test_screen_env():
+    assert restreet_play.screen_env(False, False) == {}  # the Graphics page decides: by default the game's own Widescreen option
+    assert restreet_play.screen_env(True, False) == {"PS2_SCREEN": "16:9"}
+    assert restreet_play.screen_env(False, True) == {"PS2_SCREEN": "4:3"}

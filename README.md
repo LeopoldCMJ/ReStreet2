@@ -35,7 +35,7 @@ with the xe driver, a GPU power profile of `power_saving` keeps the graphics clo
 ## In the game
 
 - Controllers: Pick Sides and Options show a **Controllers** prompt. Every controller is named and every player takes one; four can play.
-- Graphics: **Options > Graphics** has resolution, picture, full screen, effects and screen shape. The picture is 16:9 and fills a wide screen (the first start turns the game's own Widescreen option on); **Screen: 4:3** is for a card where that option is off. Select + Start (or F1) pauses with the same pages and quick saves.
+- Graphics: **Options > Graphics** has resolution, picture, full screen, effects and screen shape. **Screen: Auto** (the default) follows the game's own **Options > Audio/Video > Widescreen**: 16:9 fills a wide screen while it is on (the first start turns it on), 4:3 while it is off. Select + Start (or F1) pauses with the same pages and quick saves.
 - Keyboard: the keys are in `~/.local/share/restreet/keys.ini`, changeable in the pause menu.
 - F10 (or **Options > Graphics > Frame rate**) shows frames a second, resolution and renderer in a corner, and online the round trip and input delay; it stays on across starts.
 

@@ -120,6 +120,7 @@ bool g_page_lit = false;  // a row of the controllers page is lit, so the page m
 // PS2_PAD_LOG=1 prints every change of what the two controller ports send to the game, and every rumble request
 bool g_pad_log = false;
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
+bool g_tex_wide = false;  // the shape the SDL presenter's logical size was set for
 std::uint64_t g_last = 0;
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
@@ -663,6 +664,9 @@ void send_options() {
 // PS2_GRAPHICS_FILE: where the Graphics page keeps the effects ("scene = 3", "distance = 0") and the renderer the launcher starts the game
 // with ("renderer = 1": the graphics card's hardware, PS2_GPU_HW); without it PS2_SCENE and PS2_TAPS decide alone.
 int g_renderer_now = 0, g_renderer_next = 0;
+// The screen shape the picture is shown at: 2 follows the game's own Widescreen option (follow_game_widescreen), 1 16:9, 0 4:3.
+// "widescreen = N" in graphics.ini; PS2_SCREEN=16:9 or 4:3 (the launcher's --widescreen / --no-widescreen) and --widescreen win.
+int g_screen_mode = 2;
 void read_effects() {
     g_renderer_now = g_renderer_next = ps2::os::env("PS2_GPU_HW") == "1" ? 1 : 0;
     g_effects = std::clamp(std::atoi(ps2::os::env("PS2_SCENE").c_str()), 0, 7);
@@ -677,9 +681,13 @@ void read_effects() {
             if (std::sscanf(line, "distance = %d", &v) == 1) g_distance = v ? 1 : 0;
             if (std::sscanf(line, "renderer = %d", &v) == 1) g_renderer_next = v ? 1 : 0;
             if (std::sscanf(line, "stats = %d", &v) == 1 && !std::getenv("PS2_SHOW_STATS")) g_stats_on = v != 0;
+            if (std::sscanf(line, "widescreen = %d", &v) == 1) g_screen_mode = std::clamp(v, 0, 2);
         }
         std::fclose(f);
     }
+    if (const std::string shape = ps2::os::env("PS2_SCREEN"); shape == "16:9" || shape == "4:3") g_screen_mode = shape == "16:9" ? 1 : 0;
+    if (ps2::g_options.widescreen) g_screen_mode = 1;  // --widescreen on the command line
+    if (g_screen_mode != 2) ps2::g_options.widescreen = g_screen_mode == 1;
     ps2::os::set_env("PS2_SCENE", std::to_string(g_effects));
     ps2::os::set_env("PS2_TAPS", g_distance ? "4" : "1");
     send_options();
@@ -724,7 +732,7 @@ void write_effects() {
     const std::string path = ps2::os::env("PS2_GRAPHICS_FILE");
     if (path.empty()) return;
     if (std::FILE *f = ps2::os::open(path, "wb")) {
-        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\nstats = %d\nwidescreen = %d\n", g_effects, g_distance, g_renderer_next, g_stats_on ? 1 : 0, ps2::g_options.widescreen ? 1 : 0);
+        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\nstats = %d\nwidescreen = %d\n", g_effects, g_distance, g_renderer_next, g_stats_on ? 1 : 0, g_screen_mode);
         std::fclose(f);
     }
 }
@@ -1176,7 +1184,8 @@ void menu_paint(bool show_again) {
                  g_renderer_next != g_renderer_now ? "Used when the game starts the next time."
                  : g_renderer_now ? "Draws with the graphics card's own hardware: faster at 3x. Experimental." : "The exact PS2 drawing. GPU is faster at 3x (experimental)."},
                 {"Frame rate", on(g_stats_on), "Frames a second in a corner, and online the round trip and delay. F10 too."},
-                {"Screen", ps2::g_options.widescreen ? "16:9" : "4:3", "16:9 fills a wide screen; match the game's Options > Audio/Video > Widescreen."},
+                {"Screen", g_screen_mode == 2 ? std::string("Auto (") + (ps2::g_options.widescreen ? "16:9)" : "4:3)") : g_screen_mode ? "16:9" : "4:3",
+                 "Auto follows the game's Options > Audio/Video > Widescreen."},
             };
         }
         if (g_menu.on_controllers_page()) controllers_values(v);
@@ -1457,11 +1466,11 @@ void graphics_row(int row, int step) {
         rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
         break;
     case 3: toggle_fullscreen(); break;
-    case 10:  // the screen shape the picture is shown at, at once (both presenters read it every frame); the launcher passes it from graphics.ini
-        ps2::g_options.widescreen = !ps2::g_options.widescreen;
-        g_tex_w = g_tex_h = 0;  // the SDL presenter sets its logical size again
+    case 10:  // the screen shape, at once (both presenters read it every frame): Auto (the game's Widescreen option), 16:9, 4:3
+        g_screen_mode = (g_screen_mode + (step < 0 ? 2 : 1)) % 3;
+        if (g_screen_mode != 2) ps2::g_options.widescreen = g_screen_mode == 1;
         write_effects();
-        std::fprintf(stderr, "[menu] screen %s\n", ps2::g_options.widescreen ? "16:9" : "4:3");
+        std::fprintf(stderr, "[menu] screen %s\n", g_screen_mode == 2 ? "auto" : g_screen_mode ? "16:9" : "4:3");
         break;
     case 9:  // the stats line (F10 does the same), kept in graphics.ini
         toggle_stats();
@@ -2037,7 +2046,8 @@ void poll() {
 }
 
 void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
-    if (w != g_tex_w || h != g_tex_h) {
+    if (w != g_tex_w || h != g_tex_h || g_tex_wide != ps2::g_options.widescreen) {
+        g_tex_wide = ps2::g_options.widescreen;
         if (g_texture) SDL_DestroyTexture(g_texture);
         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
         SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
@@ -2324,9 +2334,26 @@ void follow_game_resolution() {
     std::fprintf(stderr, "[restreet] resolution %ux from the game's settings\n", value - 10);
 }
 
+// ReStreet: the game's own Widescreen option (Options > Audio/Video) is the word at 0x505884, 1 on and 0 off; the game switches its
+// picture as soon as it changes (found 2026-12-05 by two states one frame apart that differ only by that toggle; 1 in every state of a
+// card with the option on, 0 with it off or before a profile is loaded). With the Screen row on Auto the picture is shown at 16:9 while it is 1.
+// PS2_GAME_WIDESCREEN=0 turns this off.
+void follow_game_widescreen() {
+    static const bool off = [] { const char *e = std::getenv("PS2_GAME_WIDESCREEN"); return e && e[0] == '0'; }();
+    if (off || g_screen_mode != 2) return;
+    std::uint32_t value = 0;
+    std::memcpy(&value, ps2::g_ram + 0x505884u, 4);
+    if (value > 1) return;  // not the option (another game, or memory not set up yet)
+    if (ps2::g_options.widescreen != (value == 1)) {
+        ps2::g_options.widescreen = value == 1;
+        std::fprintf(stderr, "[restreet] screen %s from the game's Widescreen option\n", value ? "16:9" : "4:3");
+    }
+}
+
 void on_vblank() {
     g_emu_frames.fetch_add(1, std::memory_order_relaxed);
     follow_game_resolution();
+    follow_game_widescreen();
     show_speed();
     poll();
     present();
@@ -2593,7 +2620,7 @@ bool open_window(bool fullscreen) {
 #endif
     g_game_title = ps2::os::env("PS2_WINDOW_TITLE");
     const std::string initial_title = g_game_title.empty() ? g_speed_title : g_game_title + "   |   " + g_speed_title;
-    g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen ? 1280 : 960, 720, flags);
+    g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen || g_screen_mode == 2 ? 1280 : 960, 720, flags);  // Auto: most cards have the game's Widescreen on
     if (!g_window) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
@@ -2782,6 +2809,7 @@ int run_window(const std::function<int()> &emulate) {
     }
     ps2::g_options.on_vblank = [] {
         g_emu_frames.fetch_add(1, std::memory_order_relaxed);
+        follow_game_widescreen();
         const auto t0 = WaitLog::Clock::now();
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();

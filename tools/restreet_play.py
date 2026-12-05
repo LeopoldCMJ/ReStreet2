@@ -87,24 +87,14 @@ def renderer_from_ini(path: Path) -> str:
     return "classic"
 
 
-def widescreen_from_ini(path: Path) -> bool:
-    """The screen shape the in-game Graphics page chose ("widescreen = 0" in graphics.ini is 4:3). 16:9 by default: the first start turns
-    the game's own Widescreen option on (restreet_first_run.py), so the picture it draws is 16:9 and fills a 16:9 screen."""
-    try:
-        for line in path.read_text().splitlines():
-            key, _, value = line.partition("=")
-            if key.strip() == "widescreen":
-                return value.strip() != "0"
-    except OSError:
-        pass
-    return True
-
-
-def present_widescreen(force_wide: bool, force_narrow: bool, ini: Path) -> bool:
-    """--widescreen and --no-widescreen win; otherwise the Graphics page's choice."""
-    if force_wide or force_narrow:
-        return force_wide
-    return widescreen_from_ini(ini)
+def screen_env(force_wide: bool, force_narrow: bool) -> dict:
+    """--widescreen and --no-widescreen fix the screen shape for this run (PS2_SCREEN); without them the in-game Graphics page decides,
+    by default following the game's own Widescreen option (window.cpp, follow_game_widescreen)."""
+    if force_wide:
+        return {"PS2_SCREEN": "16:9"}
+    if force_narrow:
+        return {"PS2_SCREEN": "4:3"}
+    return {}
 
 
 def pipeline_list(data: Path) -> Path:
@@ -195,7 +185,7 @@ def main(argv=None) -> int:
     ap.add_argument("--press", action="append", default=[], help="scripted input F:BTN:LEN (tests)")
     ap.add_argument("--frames-dir", help="capture frames here (tests; changes window threading)")
     ap.add_argument("--frame-every", type=int, default=0)
-    ap.add_argument("--widescreen", action="store_true", help="present the picture at 16:9 (the default, unless Options > Graphics > Screen says 4:3)")
+    ap.add_argument("--widescreen", action="store_true", help="present the picture at 16:9 (default: follow the game's own Widescreen option)")
     ap.add_argument("--no-widescreen", action="store_true", help="present the picture at 4:3 (for a card whose game Widescreen option is off)")
     ap.add_argument("--graphics", default=None, metavar="LIST",
                     help="picture effects: any of color,glow,shadows,distance, or off, for this run instead of the choices in the game's Options > Graphics ("
@@ -276,6 +266,7 @@ def main(argv=None) -> int:
         env["PS2_HW_PIPELINES"] = str(pipeline_list(data))
     env["PS2_WINDOW_TITLE"] = WINDOW_TITLE
     env.update(player_env(not a.no_multitap, a.keyboard_player))
+    env.update(screen_env(a.widescreen, a.no_widescreen))
     env.update(PS2_EE_LIVE=str(data / "live" / "ee-live"), PS2_VU_LIVE=str(data / "live" / "vu-live"))
     for item in a.env:
         key, _, value = item.partition("=")
@@ -331,8 +322,6 @@ def main(argv=None) -> int:
             cmd += ["--rtc", str(online["rtc"])]
         if (game_layer / "layer.patches").is_file():
             cmd += ["--patches", str(game_layer / "layer.patches")]
-        if present_widescreen(a.widescreen, a.no_widescreen, data / "graphics.ini"):
-            cmd.append("--widescreen")
         if a.frames:
             cmd += ["--frames", str(a.frames)]
         if a.frames_dir:  # each game the launcher starts gets its own folder: run-1 (the first, local), run-2...
