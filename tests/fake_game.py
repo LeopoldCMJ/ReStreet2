@@ -12,7 +12,9 @@ from pathlib import Path
 
 out = Path(sys.argv[1])
 n = len(list(out.glob("run-*.json"))) + 1
-(out / f"run-{n}.json").write_text(json.dumps({k: v for k, v in os.environ.items() if k.startswith(("PS2_", "RESTREET_"))}))
+tmp = out / f".run-{n}.tmp"  # written whole, then renamed: the test never reads half a file
+tmp.write_text(json.dumps({k: v for k, v in os.environ.items() if k.startswith(("PS2_", "RESTREET_"))}))
+os.replace(tmp, out / f"run-{n}.json")
 port, secret = os.environ["RESTREET_LOBBY"].split(":")
 sock = socket.create_connection(("127.0.0.1", int(port)))
 sock.sendall(f"secret {secret}\n".encode())

@@ -1,5 +1,6 @@
 /build/
 __pycache__/
+/.venv/
 *.pyc
 /engine/third_party/
 # never commit anything of the game
