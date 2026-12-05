@@ -23,7 +23,7 @@ C++ on your computer, and compiles it with the engine in this repository. See [L
 A graphics chip with Vulkan (Metal on a Mac) is required; AVX2 is used where the processor has it. It is tuned for laptops with integrated graphics; it has been tried on one machine
 (Intel Core Ultra 7 155H, Arc), so reports from others are welcome.
 
-**macOS.** Tried on an Apple M2 (macOS 26): setup, build, tests and a whole match with `./restreet sdk shot` (Metal); not yet tried: online, controllers, long sessions, Intel Macs.
+**macOS.** Tried on an Apple M2 (macOS 26): setup, build, tests and a whole match with `./restreet sdk shot` (Metal), and play with a Switch Pro controller; not yet tried: online, long sessions, Intel Macs.
 `xcode-select --install`, then `brew install cmake ninja sdl2 pkg-config python`. Homebrew's Python refuses `pip install` outside a virtual environment, so in this folder:
 `python3 -m venv .venv && . .venv/bin/activate && pip install numpy pillow` (activate it again in each new terminal), then the same three commands.
 The whole game, engine and translated game code, compiles for 64-bit ARM; Apple Silicon uses the plain C++ paths where Intel processors use SSE and AVX2,
