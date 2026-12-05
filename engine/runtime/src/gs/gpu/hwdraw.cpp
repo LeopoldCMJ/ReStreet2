@@ -49,6 +49,7 @@
 #ifndef __EMSCRIPTEN__
 
 #include "ps2/os.hpp"
+#include "ps2/system.hpp"
 #include "../gs.hpp"
 #include "hwcache.hpp"
 
@@ -4227,6 +4228,19 @@ void stage_map(Stage &s) {
     wgpuBufferMapAsync(s.buf, WGPUMapMode_Write, 0, s.cap, cb);
 }
 
+// Only this buffer must be idle. A blocking poll with no submission index waits
+// for the newest submitted work too, draining the queue when the ring wraps.
+// Poll until this buffer's map callback fires, sleeping while it is still busy.
+// Callbacks stay on this polling thread and must finish before a buffer is freed.
+void stage_wait(Stage &s, WGPUDevice device) {
+    static const bool oldest = os::env("PS2_GPU_HW_STAGE_OLDEST") != "0";
+    while (!s.mapped && !s.lost) {
+        wgpuDevicePoll(device, !oldest, nullptr);
+        if (oldest && !s.mapped && !s.lost)
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+
 }  // namespace live
 
 // Writes the frame's vertices, setups and parameters into a staging buffer; false when the old queue writes have to do it.
@@ -4242,16 +4256,16 @@ bool stage_write(std::uint64_t vb, std::uint64_t sb, std::uint64_t pb) {
     Stage &s = g_stage[i];
     if (s.buf && s.cap >= need) {
         const auto t0 = std::chrono::steady_clock::now();
-        while (!s.mapped && !s.lost) wgpuDevicePoll(c.device, true, nullptr);  // the card is still reading it (three submits ago)
+        stage_wait(s, c.device);  // the card is still reading it (three submits ago)
         static const double stall = std::atof(os::env("PS2_STALL_LOG").c_str());
         if (stall > 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (ms > stall) std::fprintf(stderr, "[stall] card staging buffer reuse %.1f ms (%llu bytes)\n", ms, static_cast<unsigned long long>(need));
+            if (ms > stall) std::fprintf(stderr, "[stall] card staging buffer reuse %.1f ms (%llu bytes) frame %llu\n", ms, static_cast<unsigned long long>(need), static_cast<unsigned long long>(ps2::frame_count()));
         }
         if (s.lost) return false;
     } else {
         if (s.buf) {
-            while (!s.mapped && !s.lost) wgpuDevicePoll(c.device, true, nullptr);  // a callback must not outlive the buffer it names
+            stage_wait(s, c.device);  // a callback must not outlive the buffer it names
             memlog::del_buffer(s.buf);
         }
         WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
