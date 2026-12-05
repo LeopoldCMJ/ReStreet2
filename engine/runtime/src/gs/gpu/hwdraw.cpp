@@ -67,6 +67,7 @@
 #include <immintrin.h>
 #endif
 #include <set>
+#include <unordered_set>
 #include <vector>
 
 extern const char kHwShader[];
@@ -3008,6 +3009,16 @@ void store_depth(Tgt &t, std::uint64_t &why) {
 }
 
 // Everything the card holds newer in these pages of memory goes back, in the order the chip drew it, except the pictures `skip(target, kind)` (kind 0 colour, 1 depth) leaves on the card.
+// Small pictures the painter keeps (PS2_GPU_HW_PAINT_SMALL=<widest buffer width in 64-pixel units>, 0 = off). The game draws some pictures
+// of at most 256 pixels across (FS2: 64 x 64 to 128 x 256 at frame bases 14688 to 15616) that it then reads as 8-bit textures, or draws with a
+// partial frame mask: the card can do neither, so each such use wrote the picture back and loaded it again (about 15 of each a frame, more
+// samples than the whole screen at 3x). Once a picture that small has gone back to memory for a texture read or the painter, its batches stay
+// with the painter, in memory.
+std::uint32_t g_paint_small = 0;
+std::unordered_set<std::uint64_t> g_paint_only;
+std::uint64_t g_paint_only_batches = 0;
+std::uint64_t paint_key(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t fpsm) { return (static_cast<std::uint64_t>(fbp) << 32) | (fbw << 8) | fpsm; }
+
 template <class Skip>
 void write_back_if(const Pg &p, std::uint64_t &why, Skip skip) {
     struct E {
@@ -3021,6 +3032,9 @@ void write_back_if(const Pg &p, std::uint64_t &why, Skip skip) {
         if (!t->zdrawn.empty() && (t->zdpages & p).any() && !skip(*t, 1)) v.push_back({t->zseq, 1, t.get()});
     }
     std::sort(v.begin(), v.end(), [](const E &a, const E &b) { return a.seq != b.seq ? a.seq < b.seq : a.kind < b.kind; });
+    if (g_paint_small && (&why == &LV.st.by_read || &why == &LV.st.by_painter))
+        for (const E &e : v)
+            if (e.kind == 0 && e.t->fbw <= g_paint_small) g_paint_only.insert(paint_key(e.t->fbp, e.t->fbw, e.t->fpsm));
     for (const E &e : v) e.kind == 0 ? store_color(*e.t, why) : store_depth(*e.t, why);
 }
 
@@ -3586,6 +3600,10 @@ bool batch(const LiveBatch &b) {
         }
         return looks[r[0]];
     };
+    if (g_paint_small && b.fbw <= g_paint_small && g_paint_only.count(paint_key(b.fbp, b.fbw, b.fpsm))) {
+        ++g_paint_only_batches;
+        return false;
+    }
     if (g_indep && g_indep_max != ~0u && too_heavy(b, looks, nset)) {  // a run that needs the exact check and is too long for it: the painter takes the batch (looked for first: it stops at the first shape that decides)
         ++g_heavy_batches;
         g_heavy_shapes += b.prim_count;
@@ -4710,6 +4728,7 @@ void live_stats() {
         for (int i = 0; i < kTimes; ++i) std::fprintf(stderr, "[hw-live] time %-28s %8.1f ms\n", g_tname[i], static_cast<double>(g_tns[i]) / 1e6);
         std::fprintf(stderr, "[hw-live] submits: %llu with card work, %llu without\n", static_cast<unsigned long long>(g_wgpu_submits[1]), static_cast<unsigned long long>(g_wgpu_submits[0]));
     }
+    if (g_paint_small) std::fprintf(stderr, "[hw-live] small pictures the painter keeps (PS2_GPU_HW_PAINT_SMALL=%u): %zu, %llu batches\n", g_paint_small, g_paint_only.size(), static_cast<unsigned long long>(g_paint_only_batches));
     std::fprintf(stderr, "[hw-live] batches with fewer than %u shapes that went to the painter: %llu would have started a card stretch, %llu would have made the card write a picture back first\n", g_switch_min, static_cast<unsigned long long>(g_small_switch),
                  static_cast<unsigned long long>(g_small_dirty));
     if (g_time) std::fprintf(stderr, "[hw-live] runs ended inside a batch by a change of: any %llu, scissor %llu, ztest %llu, zwrite %llu, alpha-test split %llu, blend %llu, mask/alpha %llu\n", static_cast<unsigned long long>(g_cut_why[0]), static_cast<unsigned long long>(g_cut_why[1]), static_cast<unsigned long long>(g_cut_why[2]), static_cast<unsigned long long>(g_cut_why[3]), static_cast<unsigned long long>(g_cut_why[4]), static_cast<unsigned long long>(g_cut_why[5]), static_cast<unsigned long long>(g_cut_why[6]));
@@ -4823,6 +4842,7 @@ bool live_init(Context &ctx) {
     g_merge_passes = os::env("PS2_GPU_HW_MERGE") != "0";
     g_check_chunk = g_pool ? 1024u : 0u;  // chunks only pay when helpers can take them at once (PS2_HW_CHECK_CHUNK=<shapes>, 0: one chunk per run)
     if (const std::string t = os::env("PS2_HW_CHECK_CHUNK"); !t.empty()) g_check_chunk = static_cast<std::uint32_t>(std::atoi(t.c_str()));
+    if (const std::string m = os::env("PS2_GPU_HW_PAINT_SMALL"); !m.empty()) g_paint_small = static_cast<std::uint32_t>(std::atoll(m.c_str()));
     g_switch_min = 256;
     if (const std::string m = os::env("PS2_GPU_HW_SWITCH_MIN"); !m.empty()) g_switch_min = static_cast<std::uint32_t>(std::atoll(m.c_str()));
     if (const std::string m = os::env("PS2_GPU_HW_INDEP_PIXELS"); !m.empty()) g_indep_pix = static_cast<std::uint64_t>(std::atoll(m.c_str()));

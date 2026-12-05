@@ -2073,8 +2073,15 @@ void pace() {
         const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
         const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60.0) * (1.0 + steer));
         const std::uint64_t now = SDL_GetPerformanceCounter();
-        // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up
-        if (g_last && now < g_last + 2 * period) {
+        // Up to PS2_PACE_CATCHUP frames late (default 1), the next frames run without waiting to make the time up; further behind (a load,
+        // a hold) the count starts again from now. A wider window did not raise the 3x GPU renderer's 56 frames a second (2026-12-05: 56.1
+        // against 56.4 and 55.9 against 55.0, the same silence): its slow frames come in GPU-bound stretches with no spare time to make up.
+        static const std::uint64_t catch_up = [] {
+            const std::string v = ps2::os::env("PS2_PACE_CATCHUP");
+            const long n = v.empty() ? 1 : std::strtol(v.c_str(), nullptr, 10);
+            return static_cast<std::uint64_t>(std::clamp(n, 1L, 60L));
+        }();
+        if (g_last && now < g_last + (catch_up + 1) * period) {
             g_last += period;
             wait_until(g_last);
         } else {
