@@ -302,6 +302,7 @@ fn cache_bits_at(offset: u32, bit: u32, count: u32) -> u32 {
 // neighbouring places of graphics memory (a 32-bit texture's 8 x 8 block is 256 bytes in a row), and the search for the record and the
 // division of a pixel's number by the row width are done once per square instead of once per pixel.
 //
+// prm(3) = 3: the same for 4-bit textures (PSMT4) in 32 x 4 squares, the eight texels of a word being x, x + 8, x + 16, x + 24 and y, y + 2.
 // prm(3) = 2: records of 8-bit textures (PSMT8) in 16 x 4 squares (word 11, 12, 13, 14 as above, in those squares): the four texels of a 32-bit
 // word are x, x + 8 and y, y + 2 of one such square (gs.cpp build_tables), so the workgroup puts each word together in workgroup memory, and a
 // word whose four texels all come from the upload is written whole, one plain store per sample, instead of four read-modify-writes of a byte
@@ -310,7 +311,7 @@ var<workgroup> up_val: array<atomic<u32>, 16>;
 var<workgroup> up_cov: array<atomic<u32>, 16>;
 var<workgroup> up_word: array<u32, 16>;
 
-fn upload_tiled(wid: vec3<u32>, lid: u32) {
+fn upload_tiled(wid: vec3<u32>, lid: u32, four: bool) {
     let records = prm(0u);
     let g = wid.x + wid.y * 1024u;
     if (g >= prm(2u)) {
@@ -330,39 +331,56 @@ fn upload_tiled(wid: vec3<u32>, lid: u32) {
     let b = g - data[r + 11u];
     let across = data[r + 14u];
     let row = b / across;
-    let ux = (data[r + 12u] + b - row * across) * 16u + (lid & 15u);
-    let uy = (data[r + 13u] + row) * 4u + (lid >> 4u);
     let rrw = data[r + 5u];
-    let dx = ux - data[r + 3u];
-    let dy = uy - data[r + 4u];
-    let k = dy * rrw + dx - data[r + 6u];
-    let valid = !(dx >= rrw || dy > 0x7FFu || k >= data[r + 7u]);
-    let x = ux & 0x7FFu;
-    let y = uy & 0x7FFu;
-    var v = 0u;
-    if (valid) {
-        if ((data[r + 10u] & 0x80000000u) != 0u) {
-            v = cache_bits_at(data[r + 8u], data[r + 9u] + k * 8u, 8u);
-        } else {
-            v = bits_at(data[r + 8u], data[r + 9u] + k * 8u, 8u);
-        }
-    }
-    let l = locate(0x13u, data[r], data[r + 1u], x, y);
-    let slot = l.word & 15u;
-    // cleared here: the device may leave workgroup memory as the last workgroup had it (no zero initialisation, gpu.cpp)
+    // 8-bit: a 16 x 4 square, one texel a thread; 4-bit: a 32 x 4 square, two texels a thread (rows y and y + 2)
+    let psm = select(0x13u, 0x14u, four);
+    let bpp = select(8u, 4u, four);
+    let width = select(16u, 32u, four);
+    var x = array<u32, 2>();
+    var y = array<u32, 2>();
+    var v = array<u32, 2>();
+    var ok = array<bool, 2>();
+    var l = array<Loc, 2>();
+    let n = select(1u, 2u, four);
     if (lid < 16u) {
         atomicStore(&up_val[lid], 0u);
         atomicStore(&up_cov[lid], 0u);
     }
     workgroupBarrier();
-    if (valid) {
-        atomicOr(&up_val[slot], (v & l.mask) << l.shift);
-        atomicOr(&up_cov[slot], l.mask << l.shift);
-        up_word[slot] = l.word;
+    for (var t = 0u; t < n; t = t + 1u) {
+        var ux = (data[r + 12u] + b - row * across) * width + (lid & 15u);
+        var uy = (data[r + 13u] + row) * 4u + (lid >> 4u);
+        if (four) {
+            ux = (data[r + 12u] + b - row * across) * width + (lid & 31u);
+            uy = (data[r + 13u] + row) * 4u + (lid >> 5u) + t * 2u;
+        }
+        let dx = ux - data[r + 3u];
+        let dy = uy - data[r + 4u];
+        let k = dy * rrw + dx - data[r + 6u];
+        ok[t] = !(dx >= rrw || dy > 0x7FFu || k >= data[r + 7u]);
+        x[t] = ux & 0x7FFu;
+        y[t] = uy & 0x7FFu;
+        v[t] = 0u;
+        if (ok[t]) {
+            if ((data[r + 10u] & 0x80000000u) != 0u) {
+                v[t] = cache_bits_at(data[r + 8u], data[r + 9u] + k * bpp, bpp);
+            } else {
+                v[t] = bits_at(data[r + 8u], data[r + 9u] + k * bpp, bpp);
+            }
+        }
+        l[t] = locate(psm, data[r], data[r + 1u], x[t], y[t]);
+        if (ok[t]) {
+            let slot = l[t].word & 15u;
+            atomicOr(&up_val[slot], (v[t] & l[t].mask) << l[t].shift);
+            atomicOr(&up_cov[slot], l[t].mask << l[t].shift);
+            up_word[slot] = l[t].word;
+        }
     }
     workgroupBarrier();
-    if (valid && atomicLoad(&up_cov[slot]) != 0xFFFFFFFFu) {
-        write_pixel(0x13u, data[r], data[r + 1u], x, y, v);  // a word the upload covers only in part: this texel alone
+    for (var t = 0u; t < n; t = t + 1u) {
+        if (ok[t] && atomicLoad(&up_cov[l[t].word & 15u]) != 0xFFFFFFFFu) {
+            write_pixel(psm, data[r], data[r + 1u], x[t], y[t], v[t]);  // a word the upload covers only in part: this texel alone
+        }
     }
     if (lid < 16u && atomicLoad(&up_cov[lid]) == 0xFFFFFFFFu) {
         let value = atomicLoad(&up_val[lid]);
@@ -375,8 +393,8 @@ fn upload_tiled(wid: vec3<u32>, lid: u32) {
 
 @compute @workgroup_size(64)
 fn upload(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    if (prm(3u) == 2u) {
-        upload_tiled(wid, lid);
+    if (prm(3u) >= 2u) {
+        upload_tiled(wid, lid, prm(3u) == 3u);
         return;
     }
     let records = prm(0u);

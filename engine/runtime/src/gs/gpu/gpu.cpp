@@ -3372,18 +3372,25 @@ void emit_pre() {
                 // off), the rest in 8 x 8 squares: two commands. The records of one group touch no common byte (that is why they are one
                 // command), so splitting them by format changes no result.
                 static const bool tiled_on = os::env("PS2_GPU_UPLOAD_TILED") != "0";
-                const auto tiled_record = [&](std::size_t k) { return tiled_on && g_pre[k].rec[2] == PSMT8 && (g_pre[k].rec[10] & 0xFFu) == 8u; };
-                for (int pass = 0; pass < 2; ++pass) {
-                    const bool tiled = pass == 1;
+                // the mode of a record: 1 8 x 8 squares, 2 8-bit 16 x 4, 3 4-bit 32 x 4 (PS2_GPU_UPLOAD_TILED=8 keeps 4-bit textures in 8 x 8)
+                static const bool four_on = os::env("PS2_GPU_UPLOAD_TILED") != "8";
+                const auto mode_of = [&](std::size_t k) -> std::uint32_t {
+                    const std::uint32_t *q = g_pre[k].rec;
+                    if (tiled_on && q[2] == PSMT8 && (q[10] & 0xFFu) == 8u) return 2;
+                    if (tiled_on && four_on && q[2] == PSMT4 && (q[10] & 0xFFu) == 4u) return 3;
+                    return 1;
+                };
+                for (std::uint32_t mode = 1; mode <= 3; ++mode) {
+                    const bool tiled = mode != 1;
                     std::uint32_t n = 0;
-                    for (std::size_t k = i; k < j; ++k) n += tiled_record(k) == tiled;
+                    for (std::size_t k = i; k < j; ++k) n += mode_of(k) == mode;
                     if (!n) continue;
                     std::uint32_t *records = g_arena.grow(n * 16u);
                     const std::uint32_t offset = static_cast<std::uint32_t>(records - g_arena.data());
-                    const std::uint32_t sw = tiled ? 16 : 8, sh = tiled ? 4 : 8;
+                    const std::uint32_t sw = mode == 3 ? 32 : mode == 2 ? 16 : 8, sh = tiled ? 4 : 8;
                     std::uint32_t squares = 0, at = 0;
                     for (std::size_t k = i; k < j; ++k) {
-                        if (tiled_record(k) != tiled) continue;
+                        if (mode_of(k) != mode) continue;
                         const std::uint32_t *q = g_pre[k].rec;
                         std::uint32_t *r = records + (at++) * 16;
                         std::memcpy(r, q, 11 * 4);
@@ -3395,9 +3402,9 @@ void emit_pre() {
                         r[14] = bx1 - bx0 + 1;
                         r[15] = 0;
                         squares += (bx1 - bx0 + 1) * (by1 - by0 + 1);
-                        upload_stats(k, k + 1, tiled ? 2 : 1);
+                        upload_stats(k, k + 1, mode == 3 ? 4 : static_cast<int>(mode));  // path 3 is the palette loads
                     }
-                    if (squares) g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, n, squares, tiled ? 2u : 1u})});
+                    if (squares) g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, n, squares, mode})});
                 }
                 i = j;
                 continue;
