@@ -302,7 +302,7 @@ fn cache_bits_at(offset: u32, bit: u32, count: u32) -> u32 {
 // neighbouring places of graphics memory (a 32-bit texture's 8 x 8 block is 256 bytes in a row), and the search for the record and the
 // division of a pixel's number by the row width are done once per square instead of once per pixel.
 //
-// prm(3) = 3: the same for 4-bit textures (PSMT4) in 32 x 4 squares, the eight texels of a word being x, x + 8, x + 16, x + 24 and y, y + 2.
+// prm(3) = 3: the same for 4-bit textures (PSMT4) in 32 x 4 squares (one column: 16 words; a word holds x, x + 8, x + 16, x + 24 of a row and x + 4 ... of the row two down).
 // prm(3) = 2: records of 8-bit textures (PSMT8) in 16 x 4 squares (word 11, 12, 13, 14 as above, in those squares): the four texels of a 32-bit
 // word are x, x + 8 and y, y + 2 of one such square (gs.cpp build_tables), so the workgroup puts each word together in workgroup memory, and a
 // word whose four texels all come from the upload is written whole, one plain store per sample, instead of four read-modify-writes of a byte

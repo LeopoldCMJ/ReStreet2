@@ -8,6 +8,7 @@ PNGs in the layout of PS2_TEX_DUMP (input of make_hd_pack.py), plus OUT/catalog.
 bytes_id() of the indices, combined by clut_tex_key() with the palette. Images with a palette below 256 entries get the key
 without palette, which the runtime tries second, unless two of them share their indices. Output is copyrighted: keep it outside Git.
 
+Tiled 4-bit images (stadium walls, goals and props: 221 more textures) are read as the GS reads them (gs_swizzle.py).
 Also emits player face/hair variants with the game's palette alpha conversion.
 Composed/quantized shirts, skin and shoes still need a runtime dump.
 FS2_CATALOG_PLAYER_TEXTURES=0 disables the derived variants for comparison.
@@ -18,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import refpack, ssh_decode  # noqa: E402
+import gs_swizzle, refpack, ssh_decode  # noqa: E402
 from extract_assets import SIGNATURES, parse_index  # noqa: E402
 
 U = np.uint64
@@ -80,11 +81,14 @@ def walk(blob, name, depth=0):
 
 
 def stored(blob, e):
-    """Pixel bytes and palette of an untiled 4-bit (1) or 32-bit (5) image."""
+    """Pixel bytes and palette of a 4-bit (1) or untiled 32-bit (5) image. A tiled 4-bit image (flag 0x2000) is in GS memory order and is
+    read as the GS reads it (gs_swizzle.unswizzle4), so its texels come in the order the runtime keys them."""
     start, size = e["offset"] + 16, e["width"] * e["height"] // 2 if e["code"] == 1 else e["width"] * e["height"] * 4
     if e["section_size"] < 16 + size or e["width"] & 1:
         raise ValueError("unexpected pixel section size")
     pixels, palette = blob[start:start + size], b""
+    if e["code"] == 1 and e["flags"] & 0x2000:
+        pixels = gs_swizzle.unswizzle4(pixels, e["width"], e["height"])
     if e["code"] == 1:
         pos = e["offset"] + e["section_size"]
         if pos + 80 > len(blob) or blob[pos] != 0x21:
@@ -127,7 +131,7 @@ def catalog(disc, *, player_textures=True):
             for e in entries:
                 w, h = e["width"], e["height"]
                 plain = not e["flags"] & 0x2000
-                if e["code"] not in (2, 0x0E) and not (plain and e["code"] in (1, 5)):
+                if e["code"] not in (1, 2, 0x0E) and not (plain and e["code"] == 5):
                     skipped[f"type {e['code']:#x}"] += 1
                 elif not w or not h or w > 1024 or h > 1024 or w * h < 64:
                     skipped["size"] += 1
