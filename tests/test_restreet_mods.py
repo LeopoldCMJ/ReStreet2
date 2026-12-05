@@ -139,7 +139,9 @@ class ModLayerTests(unittest.TestCase):
         r = self.check()
         self.assertEqual([x["folder"] for x in r["packs"]], ["fine"])
         text = "\n".join(r["errors"])
-        for word in ("name must be", "absent from base", "limit", "without quotes", "same game file"):
+        # On a case-insensitive file system (macOS by default) B.BIN and b.bin are one file, so there is no duplicate to report.
+        both = len(list((p / "files/DATA").iterdir())) == 2
+        for word in ("name must be", "absent from base", "limit", "without quotes", *(["same game file"] if both else [])):
             self.assertIn(word, text)
         with self.assertRaises(restreet_mods.PackErrors) as e:
             restreet_mods.build(self.base, self.mods, self.out)
