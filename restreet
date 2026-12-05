@@ -24,11 +24,9 @@ import paths  # noqa: E402
 
 
 def cpu_flags():
-    """What the compiler may use: AVX2 where the processor has it."""
-    try: info = Path("/proc/cpuinfo").read_text()
-    except OSError: info = ""
-    wide = "-mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt " if all(f in info for f in (" avx2", " bmi1", " bmi2", " abm", " popcnt")) else ""
-    return wide + "-ffp-contract=off"
+    """What the compiler may use: AVX2 where the processor has it (tools/host_cpu.py: Linux and macOS, Intel and Apple Silicon)."""
+    import host_cpu
+    return host_cpu.flags()
 
 
 PY = [sys.executable]
@@ -53,7 +51,9 @@ def doctor():
         try: __import__(module)
         except ImportError: problems.append(f"Python package {'Pillow' if module == 'PIL' else module}")
     if not shutil.which("sdl2-config") and subprocess.run(["pkg-config", "--exists", "sdl2"], capture_output=True).returncode: problems.append("SDL2 development files")
-    if sys.platform != "linux": problems.append("Linux (other systems are not supported yet)")
+    if sys.platform not in ("linux", "darwin"): problems.append("Linux or macOS (Windows is not supported by this launcher yet)")
+    if sys.platform == "darwin" and problems:
+        problems.append("on macOS: xcode-select --install, then brew install cmake ninja sdl2 pkg-config python && pip3 install numpy pillow")
     print("\n".join(["Missing:"] + [f"  - {p}" for p in problems]) if problems else "Everything needed is here.")
     import speed_hints
     if hints := speed_hints.report(): print(hints)
@@ -123,7 +123,8 @@ def compile_game(out, flags, jobs):
 
 def tune():
     """Profile-guided build: the compiler learns from a match which code matters."""
-    if not shutil.which("llvm-profdata"): sys.exit("llvm-profdata is needed (package llvm).")
+    profdata = shutil.which("llvm-profdata") or (sys.platform == "darwin" and shutil.which("xcrun") and "xcrun-llvm-profdata")
+    if not profdata: sys.exit("llvm-profdata is needed (package llvm).")
     build()
     jobs, work, raw = os.environ.get("JOBS", str(os.cpu_count() or 4)), paths.BUILD / "tune", paths.BUILD / "tune-data"
     compile_game(work, f"{cpu_flags()} -fprofile-generate={raw} -fprofile-update=atomic -DPS2_PROFILE_GENERATE", jobs)
@@ -131,7 +132,7 @@ def tune():
     run(*PY, ROOT / "tools/sdk.py", "shot", "--out", paths.BUILD / "tune-pictures", "--frames", "1500", "--every", "500", env={**os.environ, "RESTREET_EXE": str(work / "ps2run")})
     found = list(raw.glob("*.profraw"))
     if not found: sys.exit("the measuring run left no profile")
-    run("llvm-profdata", "merge", "-o", paths.BUILD / "game.profdata", *found)
+    run(*(["xcrun", "llvm-profdata"] if profdata == "xcrun-llvm-profdata" else ["llvm-profdata"]), "merge", "-o", paths.BUILD / "game.profdata", *found)
     shutil.rmtree(work); shutil.rmtree(raw)
     build()
     print("Tuned. (Delete build/game.profdata and run ./restreet build to undo.)")

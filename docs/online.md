@@ -105,4 +105,4 @@ bursts, runs at about a third of the speed but stays the same match).
 
 Codes and the router's port opening: `python3 -m unittest tests.test_lobby` (with a pretend router).
 
-Not tested yet: two real computers, the internet, a real router's port opening (UPnP), Windows and macOS.
+Not tested yet: two real computers, the internet, a real router's port opening (UPnP), Windows and macOS (the netplay test is in the CI's macOS job).

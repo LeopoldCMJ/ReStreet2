@@ -20,8 +20,14 @@ C++ on your computer, and compiles it with the engine in this repository. See [L
 ./restreet play
 ```
 
-A graphics chip with Vulkan and a processor with AVX2 are required. It is tuned for laptops with integrated graphics; it has been tried on one machine
+A graphics chip with Vulkan (Metal on a Mac) is required; AVX2 is used where the processor has it. It is tuned for laptops with integrated graphics; it has been tried on one machine
 (Intel Core Ultra 7 155H, Arc), so reports from others are welcome.
+
+**macOS (not tried on a Mac yet).** The engine has macOS paths throughout (Metal window, crash log, live compiles as .dylib) and the
+launcher accepts macOS: `xcode-select --install`, then `brew install cmake ninja sdl2 pkg-config python` and `pip3 install numpy pillow`, then
+the same three commands. The whole game, engine and translated game code, compiles for 64-bit ARM (checked with a Linux ARM cross-compile:
+294 of 294 files); Apple Silicon uses the plain C++ paths where Intel processors use SSE and AVX2, so it may be slower than its CPU suggests.
+Reports from a Mac are welcome. The CI's macOS job (run by hand) builds the engine and runs its tests on Apple Silicon.
 
 `./restreet bench` measures a match with both renderers (classic and GPU; **Options > Graphics > Renderer** picks one). On Intel laptops
 with the xe driver, a GPU power profile of `power_saving` keeps the graphics clock low; `./restreet doctor` says so and gives the command.

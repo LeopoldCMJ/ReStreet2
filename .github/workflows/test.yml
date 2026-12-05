@@ -1,5 +1,8 @@
 name: test
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:  # also runs the macOS job (manual only: macOS minutes count ten times)
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -19,3 +22,19 @@ jobs:
       - run: b/ps2codeentrytest
       - run: b/ps2lobbylinktest
       - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include -I/usr/include/SDL2 engine/host/$f.cpp; done
+  engine-macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-14  # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install cmake ninja sdl2
+      - run: sh engine/scripts/fetch_wgpu.sh
+      - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
+      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2pacetest ps2hwprobe -j 4
+      - run: b/ps2netplaytest
+      - run: b/ps2codeentrytest
+      - run: b/ps2lobbylinktest
+      - run: b/ps2pacetest
+      - run: b/ps2hwprobe || true  # the GPU features the card path asks for, on Metal (informational: the runner's GPU is virtual)
+      - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include $(sdl2-config --cflags) engine/host/$f.cpp; done
+      - run: python3 -m pip install --break-system-packages numpy pillow && ./restreet test

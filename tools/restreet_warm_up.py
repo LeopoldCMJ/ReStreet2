@@ -43,7 +43,7 @@ def stamp(exe: str | Path) -> str:
 def needed(exe: str | Path, live: Path) -> bool:
     try:
         record = json.loads((live / "warm-up.json").read_text())
-        libraries = all(any((live / d).glob("*.so")) for d in ("ee-live", "vu-live"))
+        libraries = all(any((live / d).glob("*.so")) or any((live / d).glob("*.dylib")) for d in ("ee-live", "vu-live"))  # .dylib on macOS
         return not (libraries and record["stamp"] == stamp(exe))
     except (OSError, ValueError, KeyError, TypeError):
         return True
