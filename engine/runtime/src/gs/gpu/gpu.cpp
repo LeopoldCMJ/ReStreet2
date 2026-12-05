@@ -3255,7 +3255,7 @@ bool batch_conflict(const Range &r, bool clut) {
 bool g_upload_blocks = false;
 bool upload_in_squares(const std::uint32_t *q) {
     const std::uint32_t bw = q[1], psm = q[2], sax = q[3], say = q[4], rrw = q[5], done = q[6], pixels = q[7];
-    if (!rrw || !pixels || hw::enabled()) return false;
+    if (!rrw || !pixels || (hw::enabled() && g_bench.configured)) return false;  // the card path's replay benchmark keeps one thread a pixel
     const std::uint32_t first = done / rrw, last = (done + pixels - 1) / rrw;
     if (sax + rrw > 2048 || say + last > 2047) return false;
     std::uint32_t pw, ph;
