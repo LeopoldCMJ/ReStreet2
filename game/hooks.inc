@@ -2,9 +2,17 @@
 // Memory the game never uses: 0x8f000 the pack venue that is chosen (0: none), 0x8f010 how many there are, then {its id, its base venue's id};
 // 0x8f200 the front-end screen the engine offers its pages on: 1 Pick Sides, 3 the Options list, 0 another one.
 static inline std::uint32_t code_imm(std::uint32_t at) { return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(ld16(at)))); }
-static inline std::uint32_t venue_pick(std::uint32_t id) {
+extern "C" int dprintf(int, const char *, ...);  // PS2_VENUE_LOG: the venue stores, on stderr (no <cstdio> here: the game has functions of those names)
+#define venue_log(...) dprintf(2, __VA_ARGS__)
+static inline std::uint32_t venue_pick(std::uint32_t id, std::uint32_t at) {
+    static const bool log = ::getenv("PS2_VENUE_LOG") != nullptr;
     for (std::uint32_t k = 0, n = ld32(0x8F010u); k < n && k < 32u; ++k)
-        if (ld32(0x8F014u + 8u * k) == id) { st32(0x8F000u, id); return ld32(0x8F018u + 8u * k); }
+        if (ld32(0x8F014u + 8u * k) == id) {
+            if (log) venue_log("[venue] %06X: pack venue %u chosen, stored as %u\n", at, id, ld32(0x8F018u + 8u * k));
+            st32(0x8F000u, id);
+            return ld32(0x8F018u + 8u * k);
+        }
+    if (log) venue_log("[venue] %06X: venue %u stored (pack pick was %u)\n", at, id, ld32(0x8F000u));
     st32(0x8F000u, 0u);
     return id;
 }
