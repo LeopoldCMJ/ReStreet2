@@ -29,6 +29,11 @@ the same three commands. The whole game, engine and translated game code, compil
 294 of 294 files); Apple Silicon uses the plain C++ paths where Intel processors use SSE and AVX2, so it may be slower than its CPU suggests.
 Reports from a Mac are welcome. The CI's macOS job (run by hand) builds the engine and runs its tests on Apple Silicon.
 
+**Windows (tried on one PC: Windows 11, Intel, x86_64).** Install Python 3.11+ and Git for Windows, then in PowerShell:
+`py -m pip install --user cmake ninja numpy pillow`, then `python restreet setup YOUR_GAME.iso` and `python restreet play`. Setup downloads the compiler
+([llvm-mingw](https://github.com/mstorsjo/llvm-mingw)), SDL2 and wgpu-native into `engine/third_party` and checks each against a pinned SHA-256
+(`tools/win_toolchain.py`). Your files live in `%USERPROFILE%\.local\share\restreet`. Online play and `./restreet tune` are untried on Windows.
+
 `./restreet bench` measures a match with both renderers (classic and GPU; **Options > Graphics > Renderer** picks one). On Intel laptops
 with the xe driver, a GPU power profile of `power_saving` keeps the graphics clock low; `./restreet doctor` says so and gives the command.
 
