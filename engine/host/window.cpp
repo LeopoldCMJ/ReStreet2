@@ -724,7 +724,7 @@ void write_effects() {
     const std::string path = ps2::os::env("PS2_GRAPHICS_FILE");
     if (path.empty()) return;
     if (std::FILE *f = ps2::os::open(path, "wb")) {
-        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\nstats = %d\n", g_effects, g_distance, g_renderer_next, g_stats_on ? 1 : 0);
+        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\nstats = %d\nwidescreen = %d\n", g_effects, g_distance, g_renderer_next, g_stats_on ? 1 : 0, ps2::g_options.widescreen ? 1 : 0);
         std::fclose(f);
     }
 }
@@ -1176,6 +1176,7 @@ void menu_paint(bool show_again) {
                  g_renderer_next != g_renderer_now ? "Used when the game starts the next time."
                  : g_renderer_now ? "Draws with the graphics card's own hardware: faster at 3x. Experimental." : "The exact PS2 drawing. GPU is faster at 3x (experimental)."},
                 {"Frame rate", on(g_stats_on), "Frames a second in a corner, and online the round trip and delay. F10 too."},
+                {"Screen", ps2::g_options.widescreen ? "16:9" : "4:3", "16:9 fills a wide screen; match the game's Options > Audio/Video > Widescreen."},
             };
         }
         if (g_menu.on_controllers_page()) controllers_values(v);
@@ -1425,7 +1426,7 @@ bool capture_event(const SDL_Event &e) {
     return true;
 }
 
-constexpr int kGraphicsRows = 10;
+constexpr int kGraphicsRows = 11;
 void toggle_stats();
 
 void open_choices(bool mods) {
@@ -1456,6 +1457,12 @@ void graphics_row(int row, int step) {
         rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
         break;
     case 3: toggle_fullscreen(); break;
+    case 10:  // the screen shape the picture is shown at, at once (both presenters read it every frame); the launcher passes it from graphics.ini
+        ps2::g_options.widescreen = !ps2::g_options.widescreen;
+        g_tex_w = g_tex_h = 0;  // the SDL presenter sets its logical size again
+        write_effects();
+        std::fprintf(stderr, "[menu] screen %s\n", ps2::g_options.widescreen ? "16:9" : "4:3");
+        break;
     case 9:  // the stats line (F10 does the same), kept in graphics.ini
         toggle_stats();
         write_effects();

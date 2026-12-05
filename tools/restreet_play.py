@@ -87,6 +87,26 @@ def renderer_from_ini(path: Path) -> str:
     return "classic"
 
 
+def widescreen_from_ini(path: Path) -> bool:
+    """The screen shape the in-game Graphics page chose ("widescreen = 0" in graphics.ini is 4:3). 16:9 by default: the first start turns
+    the game's own Widescreen option on (restreet_first_run.py), so the picture it draws is 16:9 and fills a 16:9 screen."""
+    try:
+        for line in path.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "widescreen":
+                return value.strip() != "0"
+    except OSError:
+        pass
+    return True
+
+
+def present_widescreen(force_wide: bool, force_narrow: bool, ini: Path) -> bool:
+    """--widescreen and --no-widescreen win; otherwise the Graphics page's choice."""
+    if force_wide or force_narrow:
+        return force_wide
+    return widescreen_from_ini(ini)
+
+
 def pipeline_list(data: Path) -> Path:
     """The GPU renderer's pipelines are built while the game starts from this list (and new ones are added to it), so the match does not
     stutter while they are made. A first start takes the list of game/hw-pipelines.txt."""
@@ -175,7 +195,8 @@ def main(argv=None) -> int:
     ap.add_argument("--press", action="append", default=[], help="scripted input F:BTN:LEN (tests)")
     ap.add_argument("--frames-dir", help="capture frames here (tests; changes window threading)")
     ap.add_argument("--frame-every", type=int, default=0)
-    ap.add_argument("--widescreen", action="store_true", help="present the game's widescreen output at 16:9")
+    ap.add_argument("--widescreen", action="store_true", help="present the picture at 16:9 (the default, unless Options > Graphics > Screen says 4:3)")
+    ap.add_argument("--no-widescreen", action="store_true", help="present the picture at 4:3 (for a card whose game Widescreen option is off)")
     ap.add_argument("--graphics", default=None, metavar="LIST",
                     help="picture effects: any of color,glow,shadows,distance, or off, for this run instead of the choices in the game's Options > Graphics ("
                          "shadows darkens creases and shows little at play distance; distance sharpens far ground and costs the most)")
@@ -310,7 +331,7 @@ def main(argv=None) -> int:
             cmd += ["--rtc", str(online["rtc"])]
         if (game_layer / "layer.patches").is_file():
             cmd += ["--patches", str(game_layer / "layer.patches")]
-        if a.widescreen:
+        if present_widescreen(a.widescreen, a.no_widescreen, data / "graphics.ini"):
             cmd.append("--widescreen")
         if a.frames:
             cmd += ["--frames", str(a.frames)]

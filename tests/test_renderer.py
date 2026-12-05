@@ -31,3 +31,20 @@ def test_pipeline_list_is_seeded_once(tmp_path, monkeypatch):
     assert path == data / "live" / "hw-pipelines.txt" and path.read_text() == "00007002\n"
     path.write_text("00007002\n0000f802\n")  # the game added one: a later start keeps it
     assert restreet_play.pipeline_list(data).read_text() == "00007002\n0000f802\n"
+
+
+def test_widescreen_from_ini(tmp_path):
+    ini = tmp_path / "graphics.ini"
+    assert restreet_play.widescreen_from_ini(ini) is True  # no file: 16:9, as the first start sets the game's own Widescreen on
+    ini.write_text("scene = 3\nwidescreen = 0\n")
+    assert restreet_play.widescreen_from_ini(ini) is False
+    ini.write_text("widescreen = 1\n")
+    assert restreet_play.widescreen_from_ini(ini) is True
+
+
+def test_widescreen_flags(tmp_path):
+    assert restreet_play.present_widescreen(False, False, tmp_path / "none.ini") is True
+    assert restreet_play.present_widescreen(False, True, tmp_path / "none.ini") is False
+    ini = tmp_path / "graphics.ini"
+    ini.write_text("widescreen = 0\n")
+    assert restreet_play.present_widescreen(True, False, ini) is True  # --widescreen wins over the page
