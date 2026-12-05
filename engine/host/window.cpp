@@ -2091,6 +2091,14 @@ bool card_busy() {
     static std::uint64_t seen = 0, busy_until = 0;
     if (!on || ps2::online_status().on) return false;  // online, every computer keeps the same pace
     const std::uint64_t ops = ps2::memory_card_operations(), frame = ps2::frames_run();
+    static const bool debug = ps2::os::env("PS2_PACE_DEBUG") == "1";
+    if (debug && frame % 300 == 0) {
+        std::uint32_t mode = 0, loading = 0;
+        std::memcpy(&mode, ps2::g_ram + 0x537c90u, 4);
+        std::memcpy(&loading, ps2::g_ram + 0x537e28u, 4);
+        std::fprintf(stderr, "[pace-debug] frame %llu card ops %llu busy until %llu mode %u loading %u\n", static_cast<unsigned long long>(frame),
+                     static_cast<unsigned long long>(ops), static_cast<unsigned long long>(busy_until), mode, loading);
+    }
     if (ops != seen) {
         if (!busy_until || frame >= busy_until) std::fprintf(stderr, "[pace] the memory card is in use at frame %llu: no speed limit until it rests\n", static_cast<unsigned long long>(frame));
         busy_until = std::max(busy_until, frame + 210);
@@ -2109,11 +2117,20 @@ bool game_loading() {
     std::uint32_t mode = 0, loading = 0;
     std::memcpy(&mode, ps2::g_ram + 0x537c90u, 4);
     std::memcpy(&loading, ps2::g_ram + 0x537e28u, 4);
+    // Quitting a match from the pause menu leaves the same two words (2 and 1) for the whole menu that follows (found 2026-12-05 by replaying
+    // a player's session: the main menu ran unpaced). So only a load entered from a menu (mode 0 before the 2) counts, and never for more
+    // than 20 s (1,200 frames; a loading card takes about 400).
     static bool was = false;
-    const bool now = mode == 2 && loading == 1;
+    static std::uint32_t before = 0;  // the last mode other than 2
+    static std::uint64_t since = 0;
+    const std::uint64_t frame = ps2::frames_run();
+    if (mode != 2) before = mode;
+    bool now = mode == 2 && loading == 1 && before == 0;
+    if (now && !was) since = frame;
+    if (now && frame - since > 1200) now = false, before = 2;  // (stays off until the game leaves mode 2)
     if (now != was) {
         was = now;
-        std::fprintf(stderr, "[pace] %s at frame %llu\n", now ? "the game is loading: no speed limit" : "loading done: the usual pace", static_cast<unsigned long long>(ps2::frames_run()));
+        std::fprintf(stderr, "[pace] %s at frame %llu\n", now ? "the game is loading: no speed limit" : "loading done: the usual pace", static_cast<unsigned long long>(frame));
     }
     return now;
 }
