@@ -141,9 +141,9 @@ def windows_requirements():
         try: __import__(module); ok = True
         except ImportError: ok = False
         items.append((name.lower(), ok, f"Python package {name}", "bundled"))
-    for name, label in (("llvm-mingw", "clang++ (llvm-mingw): compiler, also used while playing"), ("sdl2", "SDL2"), ("wgpu-native", "wgpu-native")):
+    for name, item, label in (("llvm-mingw", "compiler", "clang++ (llvm-mingw): compiler, also used while playing"), ("sdl2", "sdl2", "SDL2"), ("wgpu-native", "wgpu", "wgpu-native")):
         there = win_toolchain.present(name)
-        items.append((name, True, label + ("" if there else " (setup downloads it)"), None if there else "download"))
+        items.append((item, True, label + ("" if there else " (setup downloads it)"), None if there else "download"))
     return [{"id": i, "ok": ok, "label": label, "fix": fix} for i, ok, label, fix in items]
 
 

@@ -178,9 +178,9 @@ class DataFolder(unittest.TestCase):
         env = {**{k: v for k, v in os.environ.items() if not k.startswith("RESTREET_")}, "PYTHONDONTWRITEBYTECODE": "1"}
         show = [sys.executable, "-c", "import paths; print(paths.HOME); print(paths.BUILD); print(paths.WGPU)"]
         out = subprocess.run(show, cwd=ROOT / "tools", env={**env, "RESTREET_DATA": "/x/data"}, capture_output=True, text=True).stdout.split()
-        self.assertEqual(out, ["/x/data", "/x/data/build", "/x/data/third_party/wgpu-native"])
+        self.assertEqual([Path(p) for p in out], [Path("/x/data"), Path("/x/data/build"), Path("/x/data/third_party/wgpu-native")])
         out = subprocess.run(show, cwd=ROOT / "tools", env={**env, "RESTREET_HOME": "/x/home"}, capture_output=True, text=True).stdout.split()
-        self.assertEqual(out, ["/x/home", str(ROOT / "build"), str(ROOT / "engine/third_party/wgpu-native")])
+        self.assertEqual([Path(p) for p in out], [Path("/x/home"), ROOT / "build", ROOT / "engine/third_party/wgpu-native"])
 
 
 if __name__ == "__main__":
