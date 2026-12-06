@@ -65,15 +65,19 @@ jobs:
           name: ReStreet-windows-setup
           path: launcher/dist/*.exe
       # installed the way a player does (per user, silent), then the installed app checks itself
-      - run: |
-          setup=$(ls launcher/dist/*-setup.exe)
-          "$setup" //S
-          sleep 5
-          app=$(find "$LOCALAPPDATA/ReStreet" "$LOCALAPPDATA/Programs" -iname 'restreet*.exe' ! -iname '*uninstall*' 2>/dev/null | head -n 1)
-          echo "installed: $app"; ls "$(dirname "$app")"
-          RESTREET_DATA="$(cygpath -w "$RUNNER_TEMP/data")" RESTREET_LAUNCHER_SELF_CHECK="$(cygpath -w "$RUNNER_TEMP/check.json")" timeout 300 "$app" || true
-          cat "$RUNNER_TEMP/check.json"
-          python -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['restreet']['bundled'] and r['version']['ok'] and r['doctor']['result']['items'], r" "$RUNNER_TEMP/check.json"
+      - shell: pwsh
+        run: |
+          $setup = Get-ChildItem launcher/dist/*-setup.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $app = Get-ChildItem $env:LOCALAPPDATA -Recurse -Depth 3 -Include ReStreet.exe, restreet-launcher.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $app) { throw "the installer left no ReStreet.exe under $env:LOCALAPPDATA" }
+          "installed: $($app.FullName)"; Get-ChildItem $app.DirectoryName | Select-Object -ExpandProperty Name
+          $env:RESTREET_DATA = "$env:RUNNER_TEMP\data"
+          $env:RESTREET_LAUNCHER_SELF_CHECK = "$env:RUNNER_TEMP\check.json"
+          $p = Start-Process $app.FullName -PassThru
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "the self-check did not end in 5 minutes" }
+          Get-Content $env:RESTREET_LAUNCHER_SELF_CHECK
+          python -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['restreet']['bundled'] and r['version']['ok'] and r['doctor']['result']['items'], r" $env:RESTREET_LAUNCHER_SELF_CHECK
       # restreet's own tests with the bundled Python (informational while Windows is new)
       - run: launcher/resources/python/python.exe restreet test
         continue-on-error: true
