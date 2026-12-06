@@ -175,6 +175,8 @@ pub struct Current {
     /// The `restreet` subcommand (`setup`, `play`, ...).
     pub cmd: String,
     pub cancelled: Arc<AtomicBool>,
+    /// For `play`: the game window is open (stage `game`). Before that (save card, warm-up) nothing is on screen.
+    pub game_open: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -292,8 +294,10 @@ impl Runner<'_> {
         let mut child = cmd.spawn().map_err(|e| format!("Could not start ReStreet ({}): {e}", restreet.python.display()))?;
 
         let cancelled = Arc::new(AtomicBool::new(false));
+        let game_open = Arc::new(AtomicBool::new(false));
         if let Some(pid) = child.id() {
-            *self.current.lock().unwrap() = Some(Current { pid, cmd: cmd_name.clone(), cancelled: cancelled.clone() });
+            *self.current.lock().unwrap() =
+                Some(Current { pid, cmd: cmd_name.clone(), cancelled: cancelled.clone(), game_open: game_open.clone() });
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -311,9 +315,13 @@ impl Runner<'_> {
         while let Some((is_err, line)) = rx.recv().await {
             if let Some(f) = log_file.as_mut() {
                 let _ = writeln!(f, "{}{line}", if is_err { "! " } else { "" });
+                let _ = f.flush(); // readable while the command runs (Show log), and kept if the launcher dies
             }
             self.ring.lock().unwrap().push(line.clone());
             let Some(mut event) = parse_line(&line) else { continue };
+            if matches!(&event, Event::Stage { name, .. } if name == "game") {
+                game_open.store(true, Ordering::SeqCst);
+            }
             if is_err {
                 if let Event::Log { level, .. } = &mut event {
                     if level.as_str() == "info" {

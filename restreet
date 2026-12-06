@@ -52,6 +52,9 @@ def emit(event, **kw):
     if JSON: print(json.dumps({"event": event, **kw}), flush=True)
 
 
+NOT_SET_UP = lambda: "The game is not set up yet: choose your disc image first." if JSON else "Run ./restreet setup GAME.iso first."
+
+
 def say(text, level="info"):
     if JSON: emit("log", level=level, text=text)
     else: print(text, flush=True)
@@ -183,13 +186,13 @@ def setup(iso):
         run("sh", ROOT / "engine/scripts/fetch_wgpu.sh", env={**os.environ, "WGPU_DIR": str(tmp), **downloads})
         shutil.rmtree(paths.WGPU, ignore_errors=True); os.replace(tmp, paths.WGPU)
     build(SETUP_STAGES)
-    say("Ready. Play with:  ./restreet play")
+    say("Ready." if JSON else "Ready. Play with:  ./restreet play")  # the launcher has its own Play button
     return 0
 
 
 def elf():
     found = list(paths.DISC.rglob(disc_kind()[1]["elf"]))
-    if not found: raise Failure("not_set_up", "Run ./restreet setup GAME.iso first.")
+    if not found: raise Failure("not_set_up", NOT_SET_UP())
     if hashlib.sha256(found[0].read_bytes()).hexdigest() != disc_kind()[1]["elf_sha256"]: raise Failure("wrong_disc", f"{found[0]} is not the game's program")
     return found[0]
 
@@ -254,10 +257,20 @@ def tune():
 
 # --- play ---
 
+def play_event(line, level):
+    """restreet_play.py says what it is doing in lines of its own ({"step": "first-run", "status": "..."}): stages for the launcher."""
+    try: step = json.loads(line) if line.startswith("{") else None
+    except ValueError: step = None
+    if isinstance(step, dict) and step.get("step") == "play":  # the game window opens now
+        emit("stage", name="game", label="Playing. Close the game window to come back here")
+    elif isinstance(step, dict) and isinstance(step.get("step"), str) and isinstance(step.get("status"), str):
+        emit("stage", name=step["step"], label=step["status"][:1].upper() + step["status"][1:])
+    else: emit("log", level=level, text=line)
+
 def play(args):
     """The game's exit code. Everything restreet_play.py and the game print also goes to DATA/logs/last-play.log; the game keeps its own
     log of each window run there too (logs/ps2run_<date>_<time>.log, engine/host/main.cpp)."""
-    if not paths.EXE.is_file(): raise Failure("not_set_up", "Run ./restreet setup GAME.iso first.")
+    if not paths.EXE.is_file(): raise Failure("not_set_up", NOT_SET_UP())
     cmd = [*PY, str(ROOT / "tools/restreet_play.py"), "--exe", str(paths.EXE), "--elf", str(elf()), "--disc", str(paths.DISC),
            "--cwd", str(paths.EXE.parent), "--data-dir", str(paths.HOME), *args]
     paths.LOGS.mkdir(parents=True, exist_ok=True)
@@ -269,7 +282,7 @@ def play(args):
             for line in stream:
                 with lock:
                     log.write(line); log.flush()
-                    if JSON: emit("log", level=level, text=line.rstrip("\n"))
+                    if JSON: play_event(line.rstrip("\n"), level)
                     else: to.write(line); to.flush()
         threads = [threading.Thread(target=copy, args=(p.stdout, sys.stdout, "info")), threading.Thread(target=copy, args=(p.stderr, sys.stderr, "warning"))]
         for t in threads: t.start()

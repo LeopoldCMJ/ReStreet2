@@ -105,7 +105,8 @@ impl AppState {
     /// that is being played running.
     pub fn kill_running(&self) {
         self.stop_waiting.store(true, Ordering::SeqCst);
-        let playing = self.current.lock().unwrap().as_ref().is_some_and(|c| c.cmd == "play");
+        // a match in its window outlives the launcher; the save card and warm-up before it do not
+        let playing = self.current.lock().unwrap().as_ref().is_some_and(|c| c.cmd == "play" && c.game_open.load(Ordering::SeqCst));
         if !playing {
             protocol::cancel(self.host.as_ref(), &self.current);
         }

@@ -387,7 +387,8 @@ async function play() {
   $("play-status").textContent = "Playing. Close the game window to come back here.";
   let out;
   try {
-    out = await invoke("play", { onEvent: channel(() => {}) });
+    // first play after setup or an update: save card and warm-up take minutes before the game window opens
+    out = await invoke("play", { onEvent: channel((e) => { if (e.event === "stage" && e.label) $("play-status").textContent = e.name === "game" ? `${e.label}.` : `${e.label}…`; }) });
   } catch (e) {
     out = { ok: false, error: { code: "launcher", text: String(e) }, tail: [] };
   }
