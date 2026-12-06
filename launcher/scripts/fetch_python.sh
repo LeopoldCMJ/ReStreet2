@@ -3,7 +3,7 @@
 # python-build-standalone, "install_only" flavour for this system, checked against the release's SHA256SUMS,
 # then numpy, Pillow, cmake and ninja installed into it. Result: launcher/resources/python
 #   macOS (Apple Silicon), Linux (x86-64, ARM64): bin/python3, bin/cmake, bin/ninja
-#   Windows (x86-64, run from Git Bash): python.exe; cmake.exe and ninja.exe in Lib/site-packages/{cmake,ninja}/data/bin
+#   Windows (x86-64, run from Git Bash): python.exe; cmake.exe in Lib/site-packages/cmake/data/bin, ninja.exe in Scripts/
 #
 #   sh scripts/fetch_python.sh            # pinned version below
 #   PBS_DATE=... PY_VERSION=... sh scripts/fetch_python.sh
@@ -52,7 +52,8 @@ case "$TRIPLE" in *windows*)
     rm -rf "$out/Lib/test" "$out/Lib/idlelib" "$out/Lib/tkinter" "$out/tcl" 2>/dev/null || true
     "$py" -c "import numpy, PIL, sys; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
     "$out/Lib/site-packages/cmake/data/bin/cmake.exe" --version | head -n 1
-    "$out/Lib/site-packages/ninja/data/bin/ninja.exe" --version
+    # ninja's wheel puts the real ninja.exe in Scripts/ (newer) or ninja/data/bin (older); the launcher has both on PATH
+    for n in "$out/Lib/site-packages/ninja/data/bin/ninja.exe" "$out/Scripts/ninja.exe"; do [ -f "$n" ] && { "$n" --version; break; }; done
     du -sh "$out"
     exit 0 ;;
 esac
