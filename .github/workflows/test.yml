@@ -62,7 +62,8 @@ jobs:
           cmake --build zb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest -j 4
           zb/ps2netplaytest && zb/ps2codeentrytest && zb/ps2lobbylinktest
           t=engine/third_party
-          for f in main window quickmenu keymap stretch crash; do $t/zig-cc/bin/clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -I$t/wgpu-native/include -I$t/sdl2/include/SDL2 engine/host/$f.cpp; done
+          # compiled to an object (Zig's clang++ cannot do -fsyntax-only: it still renames an output in its cache)
+          for f in main window quickmenu keymap stretch crash; do $t/zig-cc/bin/clang++ -std=gnu++20 -c -o "$RUNNER_TEMP/$f.o" -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -I$t/wgpu-native/include -I$t/sdl2/include/SDL2 engine/host/$f.cpp; done
   launcher-windows:
     runs-on: windows-latest
     defaults:
@@ -97,8 +98,9 @@ jobs:
           python.exe tools/toolchain.py
           args=$(cd tools && python.exe -c "import toolchain; print(' '.join(toolchain.cmake_args()))")
           cmake -S engine -B wb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-ffp-contract=off" $args
-          cmake --build wb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest -j 4
-          wb/ps2netplaytest.exe && wb/ps2codeentrytest.exe && wb/ps2lobbylinktest.exe
+          # not ps2lobbylinktest: that test program uses POSIX sockets (the engine job runs it on Linux)
+          cmake --build wb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest -j 4
+          wb/ps2netplaytest.exe && wb/ps2codeentrytest.exe
       # restreet's own tests with the bundled Python (informational while Windows is new)
       - run: launcher/resources/python/python.exe restreet test
         continue-on-error: true
