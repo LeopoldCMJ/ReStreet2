@@ -5666,6 +5666,11 @@ void draw(const State &st, const Vertex *v, int count) {
     int sroute = 0;
     if (g_live) {  // a batch is wholly card or wholly painter, cut at a switch; lines and points are the painter's, a shape the chip draws nothing for goes with the batch it is in
         sroute = (rec[1] & kKindMask) > 1 ? 0 : cache.route;
+        // the scene pass (PS2_SCENE: colour, glow, contact shadows on the game's full-screen tint) exists in the painter's program only: its
+        // sprite goes to the painter, which costs the frame one write-back and one load; without this the card drew the plain tint and the
+        // Graphics page's effects did nothing with the GPU renderer. PS2_GPU_HW_SCENE=0 keeps it on the card (no effects).
+        static const bool scene_painter = os::env("PS2_GPU_HW_SCENE") != "0";
+        if (scene_painter && (key & kSceneKey)) sroute = 0;
         if (sroute == 2) sroute = b.prims.empty() ? 0 : b.route;
         if (!b.prims.empty() && sroute != b.route) {
             g_why = kWhyRoute;
