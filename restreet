@@ -367,7 +367,9 @@ def mod_add(source):
         elif local.exists(): raise Failure("mod_error", f"{local}: a mod is a folder, a .zip or a Git address")
         else:
             name, root = source.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"), tmp
-            run("git", "clone", "--depth", "1", source, tmp, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            try: run("git", "clone", "--depth", "1", source, tmp, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            except subprocess.CalledProcessError:
+                raise Failure("download_failed", f"Could not download the mod from {source}: the address does not answer or the mod is not public.")
         at = mods / name
         if at.exists(): raise Failure("mod_exists", f"{at} exists already")
         os.replace(root, at)

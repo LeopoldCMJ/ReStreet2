@@ -422,15 +422,16 @@ pub async fn toggle_mod(state: State<'_, AppState>, folder: String, enabled: boo
 #[tauri::command]
 pub async fn copy_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
     let info = state.host.info();
+    let tag = state.bundled_tag().await;
     let version = state.version.lock().unwrap().clone();
     let settings = state.settings.lock().unwrap().clone();
     let restreet = state.restreet();
     let mut t = String::from("ReStreet launcher diagnostics\n");
     t += &format!("Launcher: {}\n", app.package_info().version);
     t += &format!("{} {} ({}), chip: {}\n", info.os, info.os_version, info.machine, info.chip);
-    match &version {
-        Some(v) => t += &format!("restreet: {}\n", serde_json::to_string(v).unwrap_or_default()),
-        None => t += "restreet: version unknown\n",
+    t += &format!("restreet: {}\n", tag.as_deref().unwrap_or("version unknown"));
+    if let Some(v) = &version {
+        t += &format!("restreet version: {}\n", serde_json::to_string(v).unwrap_or_default());
     }
     match &restreet {
         Ok(r) => t += &format!("restreet files: {} (bundled: {})\n", home_relative(&r.source.display().to_string()), r.bundled),
@@ -454,6 +455,11 @@ pub async fn copy_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Res
     }
     t += "Last log lines:\n";
     for line in state.ring.lock().unwrap().tail(200) {
+        // event lines as the text they carry, so the issue reads like a log
+        let line = match protocol::parse_line(&line) {
+            Some(protocol::Event::Log { text, .. }) => text,
+            _ => line,
+        };
         t += &home_relative(&line);
         t.push('\n');
     }

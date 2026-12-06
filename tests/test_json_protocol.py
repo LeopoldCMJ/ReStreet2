@@ -94,7 +94,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual((r["folder"], r["setup_script"]), ("good", None)); self.assertTrue(Path(r["path"], "mod.json").is_file())
         self.run_json("mod-add", good, ok=False, code="mod_exists")
         self.run_json("mod-add", self.tmp / "nothing", ok=False, code="not_found")
-        self.run_json("mod-add", "file://" + str(self.tmp / "no-repo.git"), ok=False, code="failed")
+        self.run_json("mod-add", "file://" + str(self.tmp / "no-repo.git"), ok=False, code="download_failed")
         with zipfile.ZipFile(self.tmp / "bad.zip", "w") as z:  # a zip with the mod's folder inside
             z.writestr("broken/mod.json", '{"name": "Broken"}'); z.writestr("__MACOSX/broken/._mod.json", "")
         self.assertEqual(self.result(self.run_json("mod-add", self.tmp / "bad.zip", ok=True))["folder"], "broken")

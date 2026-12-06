@@ -28,7 +28,7 @@ Commands: `doctor`, `setup ISO`, `build`, `mods`, `mod-add SOURCE`, `mod-switch 
   (`play`: the game's exit code).
 
 Error codes: `missing_requirements`, `no_file` (the ISO is not there), `wrong_disc`, `not_set_up`, `not_found` (a mod source or mod),
-`mod_exists`, `mod_error`, `game_failed`, `failed` (a child process or anything unexpected; the text says what), `cancelled`
+`mod_exists`, `mod_error`, `download_failed`, `game_failed`, `failed` (a child process or anything unexpected; the text says what), `cancelled`
 (stopped by SIGTERM or Ctrl-C), `usage`.
 
 ## Results
@@ -77,7 +77,7 @@ sends `mod_error` after the result (the game does not start with it).
 ```
 
 `mod-add SOURCE`: a folder, a `.zip` (its top, or its one folder, holds `mod.json`), a name of `game/mods.json`, or a Git address.
-Errors: `not_found`, `mod_exists`, `mod_error` (a zip without `mod.json`), `failed` (git). `setup_script` is the mod's own
+Errors: `not_found`, `mod_exists`, `mod_error` (a zip without `mod.json`), `download_failed` (git could not fetch it). `setup_script` is the mod's own
 `setup.py`, which the player is asked to read and run (a `log` line says how), or null.
 
 ```json
