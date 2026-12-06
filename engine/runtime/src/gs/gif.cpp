@@ -454,9 +454,16 @@ static void transfer_now(int path, const std::uint8_t *data, std::uint32_t qwc);
 
 static void release_resume_wait() {
     if (g_resume_wait.empty()) return;
-    std::vector<std::uint8_t> data;
+    static std::vector<std::uint8_t> spare;  // kept with its capacity: a new vector each time grew (and copied) the held data again every frame
+    static bool busy = false;                // (a release from inside transfer_now uses a vector of its own)
+    std::vector<std::uint8_t> local;
+    std::vector<std::uint8_t> &data = busy ? local : spare;
+    const bool outer = !busy;
+    busy = true;
     data.swap(g_resume_wait);
     transfer_now(3, data.data(), static_cast<std::uint32_t>(data.size() / 16));
+    data.clear();
+    if (outer) busy = false;
 }
 
 void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {

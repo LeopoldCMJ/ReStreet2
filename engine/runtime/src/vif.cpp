@@ -45,6 +45,12 @@ std::atomic<std::uint64_t> g_vu_starts{0}, g_vu_held{0};  // one writer (the thr
 void count_up(std::atomic<std::uint64_t> &n) { n.store(n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
 // PS2_VIF_DEFER=0 starts every program at its MSCAL, as before the deferral (public pull request 64) was added: a way to tell whether
 // a game's trouble comes from it.
+// PS2_NO_VU_THREAD and PS2_VIF1_SCHEDULED_CONTINUATION together (set before the start; read once: getenv on every DMA transfer was 2-3 % of the
+// emulation thread in a match)
+bool scheduled_continuation() {
+    static const bool on = std::getenv("PS2_NO_VU_THREAD") && std::getenv("PS2_VIF1_SCHEDULED_CONTINUATION");
+    return on;
+}
 bool defer_enabled() {
     static const bool on = [] {
         const char *e = std::getenv("PS2_VIF_DEFER");
@@ -82,7 +88,8 @@ thread_local std::uint32_t g_source = 0xffffffffu;
 thread_local unsigned g_origin = 0; // 0 direct FIFO, 1 DMA data, 2 DMA tag
 bool ingress_enabled() { static bool enabled = std::getenv("PS2_VIF_INGRESS_DIAG") && std::getenv("PS2_NO_VU_THREAD"); return enabled; }
 void ingress_event(unsigned kind, std::uint64_t at, std::uint32_t end, std::uint32_t value) {
-    if (!ingress_enabled() || on_vu_thread() || at < (std::getenv("PS2_VIF_INGRESS_START") ? std::strtoull(std::getenv("PS2_VIF_INGRESS_START"), nullptr, 0) : 2205668376ull)) return;
+    static const std::uint64_t start = std::getenv("PS2_VIF_INGRESS_START") ? std::strtoull(std::getenv("PS2_VIF_INGRESS_START"), nullptr, 0) : 2205668376ull;
+    if (!ingress_enabled() || on_vu_thread() || at < start) return;
     const auto n = g_ingress_total++;
     g_ingress[n % kIngressCapacity] = {n, at, kind, value, end, dmac::read(0x10009000), dmac::read(0x10009010), dmac::read(0x10009020), dmac::read(0x10009030), g_source, static_cast<std::uint32_t>(g_units[1].pending.size()), g_units[1].stat, g_units[1].code, g_units[1].cycle, g_units[1].stalled, now()};
 }
@@ -673,8 +680,7 @@ void cancel_continuation() {
 }
 
 void continue_vif1() {
-    if (gs::queue::vu_active() || !std::getenv("PS2_NO_VU_THREAD") ||
-        !std::getenv("PS2_VIF1_SCHEDULED_CONTINUATION")) return;
+    if (gs::queue::vu_active() || !scheduled_continuation()) return;
     Unit &u = g_units[1];
     if (!u.stalled) return;
     u.stalled = false;
@@ -745,8 +751,10 @@ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
     const auto ingress_base = g_hist[hist_index(unit)].received;
     g_hist[hist_index(unit)].received += count;
     const auto maybe_dump = [&] {
-        const char *configured = std::getenv("PS2_VIF_INGRESS_TARGET");
-        const std::uint64_t target = configured ? std::strtoull(configured, nullptr, 0) : 2205672472ull;
+        static const std::uint64_t target = [] {
+            const char *configured = std::getenv("PS2_VIF_INGRESS_TARGET");
+            return configured ? std::strtoull(configured, nullptr, 0) : 2205672472ull;
+        }();
         if (unit == 1 && !on_vu_thread() && ingress_enabled() && !g_ingress_triggered &&
             ingress_base <= target && target - ingress_base < count) {
             ingress_event(7, g_hist[1].received, count, g_origin);
@@ -868,7 +876,7 @@ void write(int unit, std::uint32_t reg, std::uint32_t value) {
             u.stat &= ~0x3F00u;
             if (u.stalled) {
                 if (unit == 1 && !on_vu_thread() && !gs::queue::vu_active() &&
-                    std::getenv("PS2_NO_VU_THREAD") && std::getenv("PS2_VIF1_SCHEDULED_CONTINUATION")) {
+                    scheduled_continuation()) {
                     schedule_ee_checkpoint(hw::kEventVif1Continue, now(), continue_vif1);
                     request_interpreter_return();
                 } else {

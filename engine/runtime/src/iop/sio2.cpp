@@ -157,7 +157,8 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
     put(1, p.config ? kConfig : p.mode);
     put(2, 0x5A);
     const std::uint16_t raw = static_cast<std::uint16_t>(~p.buttons);
-    if (std::getenv("PS2_INPUT_TRACE") && cmd == 0x42 && ps2::frames_run() >= 16580 && ps2::frames_run() <= 17140)
+    static const bool input_trace = std::getenv("PS2_INPUT_TRACE") != nullptr;
+    if (input_trace && cmd == 0x42 && ps2::frames_run() >= 16580 && ps2::frames_run() <= 17140)
         std::fprintf(stderr, "[input-trace] frame %llu poll port %d mode %02X bytes %02X %02X axes %02X %02X %02X %02X connected %d\n", (unsigned long long)ps2::frames_run(), port + 1, p.mode, raw & 255, raw >> 8, p.axes[0], p.axes[1], p.axes[2], p.axes[3], p.connected);
     auto data = [&]() {
         put(3, static_cast<std::uint8_t>(raw));
@@ -703,11 +704,16 @@ struct TraceCounts { unsigned long long attempted=0, emitted=0, dropped=0, io_er
 TraceCounts trace_counts[33];
 unsigned long long trace_seq = 0, trace_emitted = 0;
 unsigned trace_next_checkpoint = 3799;
+// (the switches are read once: these run on every pad and card transfer)
 unsigned long long trace_frame() {
-    const char *f = std::getenv("FS2_DOWNSTREAM_FIXTURE_FRAME");
-    return std::getenv("FS2_DOWNSTREAM_FIXTURE") && f ? std::strtoull(f, nullptr, 10) : ps2::frames_run();
+    static const char *f = std::getenv("FS2_DOWNSTREAM_FIXTURE_FRAME");
+    static const bool fixture = std::getenv("FS2_DOWNSTREAM_FIXTURE") != nullptr;
+    return fixture && f ? std::strtoull(f, nullptr, 10) : ps2::frames_run();
 }
-bool trace_enabled() { return std::getenv("FS2_DOWNSTREAM_FIXTURE") || std::getenv("FS2_DOWNSTREAM_TRACE"); }
+bool trace_enabled() {
+    static const bool on = std::getenv("FS2_DOWNSTREAM_FIXTURE") || std::getenv("FS2_DOWNSTREAM_TRACE");
+    return on;
+}
 void trace_checkpoint() {
     if (!trace_enabled()) return;
     const auto now = trace_frame();
@@ -720,8 +726,9 @@ void trace_checkpoint() {
     }
 }
 bool trace_begin() {
+    if (!trace_enabled()) return false;
     const auto frame = trace_frame();
-    if (!trace_enabled() || frame < 3799 || frame > 3831) return false;
+    if (frame < 3799 || frame > 3831) return false;
     auto &c = trace_counts[frame - 3799];
     ++trace_seq; ++c.attempted;
     unsigned long long limit = 200000;
