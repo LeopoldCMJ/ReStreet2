@@ -1,4 +1,4 @@
-//! Windows 10 and 11 (x86-64): %LOCALAPPDATA%\ReStreet, Explorer, process trees.
+//! Windows 10 and 11 (x86-64): %LOCALAPPDATA%\ReStreetData, Explorer, process trees.
 //!
 //! Package layout (filled by `launcher/scripts/make_windows.sh`, Tauri's `resources` in `tauri.windows.conf.json`):
 //!   <exe folder>\restreet\   the pinned `restreet` release (git archive)
@@ -89,7 +89,8 @@ fn which_python() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The data folder of a Windows user: %LOCALAPPDATA%\ReStreet (tools/paths.py uses the same one).
+/// The data folder of a Windows user: %LOCALAPPDATA%\ReStreetData (tools/paths.py uses the same one). Not
+/// %LOCALAPPDATA%\ReStreet: the per-user installer puts the app itself there.
 fn local_app_data() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -102,7 +103,7 @@ impl Host for Windows {
         if let Some(d) = std::env::var_os("RESTREET_DATA") {
             return PathBuf::from(d);
         }
-        local_app_data().join("ReStreet")
+        local_app_data().join("ReStreetData")
     }
 
     fn restreet(&self) -> Result<Restreet, String> {

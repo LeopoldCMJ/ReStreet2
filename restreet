@@ -19,8 +19,8 @@
 --json (doctor, setup, build, mods, mod-add, mod-switch, check-disc, version, play): one JSON object per line on stdout, for the
 launcher (docs/json-protocol.md).
 
-Your files live in the data folder: RESTREET_DATA, else RESTREET_HOME, else ~/Library/Application Support/ReStreet on macOS and
-~/.local/share/restreet elsewhere: disc, save card, mods, logs. Nothing of the game is ever part of this repository.
+Your files live in the data folder: RESTREET_DATA, else RESTREET_HOME, else ~/Library/Application Support/ReStreet on macOS,
+%LOCALAPPDATA%\\ReStreetData on Windows and ~/.local/share/restreet elsewhere: disc, save card, mods, logs. Nothing of the game is ever part of this repository.
 """
 import hashlib, json, os, platform, re, shutil, signal, subprocess, sys, threading, time, zipfile
 from collections import deque

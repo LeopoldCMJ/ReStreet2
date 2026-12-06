@@ -1,6 +1,6 @@
-# ReStreet launcher (macOS, Apple Silicon)
+# ReStreet launcher (macOS, Linux, Windows)
 
-A small Mac app over the `restreet` command: a player with their own SLES-53797 disc image goes from the download to
+A small app over the `restreet` command, for Apple Silicon Macs, 64-bit Linux PCs and 64-bit Windows PCs: a player with their own SLES-53797 disc image goes from the download to
 a match without opening a terminal. It adds no game logic: every step runs `restreet <command> --json` and shows its
 events (plan: [docs/launcher-plan.md](../docs/launcher-plan.md), Track B).
 
@@ -15,7 +15,10 @@ launcher/
     src/commands.rs         what the page calls (system_check, run_setup, play, add_mod, ...)
     src/protocol.rs         runs restreet, parses its JSON lines, log files, ring buffer, cancel (+ unit tests)
     src/platform/mod.rs     the Host trait: the only interface to the operating system
-    src/platform/macos.rs   bundle paths, data folder, xcode-select, Finder, Console, sysctl, process groups
+    src/platform/macos.rs   bundle paths, data folder, xcode-select, Finder, Console, sysctl
+    src/platform/linux.rs   ~/.local/share/restreet, the distribution's clang++ and SDL2, xdg-open, AppImage variables
+    src/platform/windows.rs %LOCALAPPDATA%\ReStreetData, Explorer, Notepad, taskkill (setup downloads the compiler)
+    src/platform/unix.rs    what macOS and Linux share: process groups
     src/settings.rs         <data>/launcher.json: chosen disc, setup done, restreet tag built with
     src/update.rs           GitHub Releases check and version order (+ unit tests)
   scripts/
@@ -23,6 +26,8 @@ launcher/
     fetch_sdl2.sh           SDL2.framework from the official SDL release .dmg (headers, CMake config, library)
     stage_restreet.sh [TAG] git archive of the pinned restreet tag into resources/restreet
     make_dmg.sh             all of the above, tauri build, resources into the app, ad-hoc signature, DMG
+    make_linux.sh           Python + restreet, tauri build: AppImage and .deb (resources in /usr/lib/ReStreet)
+    make_windows.sh         Python + restreet, tauri build: per-user NSIS setup .exe (resources beside ReStreet.exe)
   docs/open-anyway.md       the guide in the DMG for Gatekeeper's "Open Anyway" (screenshots: docs/images/)
 ```
 
@@ -85,6 +90,29 @@ To release: tag the repository (`vX.Y.Z`), write that tag in `restreet-tag.txt`,
 `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, build, and attach the `.dmg` to the GitHub release: the
 launcher's update check looks for a `.dmg` asset on `releases/latest` and compares its tag with its own version.
 Replace the placeholder icons with `npx tauri icon artwork.png` and add the screenshots of `docs/images/README.md`.
+
+## Linux and Windows
+
+| | Linux | Windows |
+|---|---|---|
+| Data folder | `~/.local/share/restreet` (the same as `./restreet` in a terminal) | `%LOCALAPPDATA%\ReStreetData` (`%LOCALAPPDATA%\ReStreet` holds the installed app) |
+| Bundled | Python with numpy, Pillow, cmake, ninja; restreet | the same (cmake.exe and ninja.exe from the wheels' own `data/bin`) |
+| Compiler, SDL2 | from the distribution; the check screen shows the apt/dnf/pacman/zypper line; the .deb depends on them | downloaded by setup into the data folder (llvm-mingw, SDL2, wgpu-native: `tools/win_toolchain.py`) |
+| Show log / my files | file manager over D-Bus (`FileManager1.ShowItems`), else `xdg-open` | Explorer `/select`, Notepad |
+| Stop | process group: SIGTERM, then SIGKILL | `taskkill /T /F` on the tree; children get no console window |
+
+Build on each system (`npm install` first; Linux also needs Tauri's packages, see `scripts/make_linux.sh`):
+
+```sh
+sh scripts/make_linux.sh       # dist/ReStreet_<version>_amd64.AppImage and .deb
+sh scripts/make_windows.sh     # in Git Bash: dist/ReStreet_<version>_x64-setup.exe
+```
+
+`RESTREET_LAUNCHER_SELF_CHECK=report.json ./ReStreet` runs without clicks: it writes what the app finds (machine,
+bundled Python and restreet, the `version` and `doctor` results) and quits. CI (`.github/workflows/test.yml`,
+`launcher-linux`, `launcher-windows`) builds both packages, installs the Windows one silently and runs this check.
+The update check picks this system's file from the release: `.dmg`, `.AppImage` (else `.deb`) for the same processor,
+`-setup.exe` (else `.msi`).
 
 ## Which goal each part covers
 

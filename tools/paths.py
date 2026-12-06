@@ -1,7 +1,7 @@
 """Where things are.
 
 The data folder holds the player's disc, card, mods and logs: RESTREET_DATA, else RESTREET_HOME, else ~/Library/Application Support/ReStreet
-on macOS (where ~/.local/share/restreet, the folder of earlier versions, is moved once), %LOCALAPPDATA%\\ReStreet on Windows and
+on macOS (where ~/.local/share/restreet, the folder of earlier versions, is moved once), %LOCALAPPDATA%\\ReStreetData on Windows and
 ~/.local/share/restreet elsewhere.
 build/ holds what is compiled: RESTREET_BUILD, else DATA/build when RESTREET_DATA is set (the source may then be read-only), else ROOT/build.
 """
@@ -22,7 +22,7 @@ def data_home(env=os.environ, platform=sys.platform, home=None):
         chosen = Path(chosen).expanduser()
         # the launcher names the default macOS folder itself: the earlier folder is still moved there once
         if platform != "darwin" or chosen != new: return chosen
-    if platform == "win32": return Path(env.get("LOCALAPPDATA") or home / "AppData/Local") / "ReStreet"
+    if platform == "win32": return Path(env.get("LOCALAPPDATA") or home / "AppData/Local") / "ReStreetData"  # not ReStreet: the per-user installer puts the app there
     if platform != "darwin": return old
     # once: while the new folder holds nothing, or only what the launcher writes before its first run of this command
     if old.is_dir() and not old.is_symlink() and (not new.exists() or {p.name for p in new.iterdir()} <= LAUNCHER_FILES):

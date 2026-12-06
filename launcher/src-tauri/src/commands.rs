@@ -101,6 +101,26 @@ impl AppState {
         Some(v)
     }
 
+    /// RESTREET_LAUNCHER_SELF_CHECK: what the app finds on this computer, without the page (CI and support): the
+    /// machine, where `restreet` and its Python are, and the `version` and `doctor` results of running it for real.
+    pub async fn self_check(&self) -> Value {
+        let restreet = self.restreet();
+        let version = self.run(&["version", "--json"], None).await;
+        let doctor = self.run(&["doctor", "--json"], None).await;
+        let outcome = |o: &Result<Outcome, String>| match o {
+            Ok(o) => json!({"ok": o.ok, "exit_code": o.exit_code, "result": o.result, "error": o.error.as_ref().map(|e| &e.text), "tail": o.tail}),
+            Err(e) => json!({"ok": false, "error": e}),
+        };
+        json!({
+            "host": self.host.info(),
+            "data_dir": self.host.data_dir(),
+            "restreet": restreet.as_ref().map_err(|e| e.clone()).map(|r| json!({"python": r.python, "script": r.script, "bundled": r.bundled})).unwrap_or_else(|e| json!({"error": e})),
+            "tag": self.bundled_tag().await,
+            "version": outcome(&version),
+            "doctor": outcome(&doctor),
+        })
+    }
+
     /// When the launcher quits: stop setup, build and the rest (setup resumes later), but leave a game
     /// that is being played running.
     pub fn kill_running(&self) {

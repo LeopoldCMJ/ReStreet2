@@ -19,6 +19,16 @@ pub fn run() {
             let resources = app.path().resource_dir().ok();
             let host: Arc<dyn platform::Host> = Arc::from(platform::native(resources));
             app.manage(AppState::new(host));
+            if let Some(out) = std::env::var_os("RESTREET_LAUNCHER_SELF_CHECK") {
+                // no page needed: the report goes to that file, then the app quits (exit code 0 when restreet ran)
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let report = handle.state::<AppState>().self_check().await;
+                    let ran = report["version"]["ok"].as_bool().unwrap_or(false);
+                    let _ = std::fs::write(&out, serde_json::to_string_pretty(&report).unwrap_or_default());
+                    handle.exit(if ran { 0 } else { 1 });
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

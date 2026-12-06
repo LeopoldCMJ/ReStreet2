@@ -38,3 +38,48 @@ jobs:
       - run: b/ps2hwprobe || true  # the GPU features the card path asks for, on Metal (informational: the runner's GPU is virtual)
       - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include $(sdl2-config --cflags) engine/host/$f.cpp; done
       - run: python3 -m pip install --break-system-packages numpy pillow && ./restreet test
+  launcher-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libayatana-appindicator3-dev file xvfb
+      - run: cd launcher/src-tauri && cargo test
+      - run: cd launcher && node --check ui/app.js && BUNDLES=appimage RESTREET_TAG=HEAD sh scripts/make_linux.sh
+      # the real app finds its bundled Python and restreet and runs them (launcher/src-tauri/src/commands.rs self_check)
+      - run: |
+          app=$(ls launcher/dist/*.AppImage)
+          RESTREET_DATA="$RUNNER_TEMP/data" RESTREET_LAUNCHER_SELF_CHECK="$RUNNER_TEMP/check.json" APPIMAGE_EXTRACT_AND_RUN=1 timeout 300 xvfb-run -a "$app" || true
+          cat "$RUNNER_TEMP/check.json"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['restreet']['bundled'] and r['version']['ok'] and r['doctor']['result']['items'], r" "$RUNNER_TEMP/check.json"
+  launcher-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd launcher/src-tauri && cargo test
+      - run: cd launcher && RESTREET_TAG=HEAD sh scripts/make_windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReStreet-windows-setup
+          path: launcher/dist/*.exe
+      # installed the way a player does (per user, silent), then the installed app checks itself
+      - run: |
+          setup=$(ls launcher/dist/*-setup.exe)
+          "$setup" //S
+          sleep 5
+          app=$(find "$LOCALAPPDATA/ReStreet" "$LOCALAPPDATA/Programs" -iname 'restreet*.exe' ! -iname '*uninstall*' 2>/dev/null | head -n 1)
+          echo "installed: $app"; ls "$(dirname "$app")"
+          RESTREET_DATA="$(cygpath -w "$RUNNER_TEMP/data")" RESTREET_LAUNCHER_SELF_CHECK="$(cygpath -w "$RUNNER_TEMP/check.json")" timeout 300 "$app" || true
+          cat "$RUNNER_TEMP/check.json"
+          python -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['restreet']['bundled'] and r['version']['ok'] and r['doctor']['result']['items'], r" "$RUNNER_TEMP/check.json"
+      # restreet's own tests with the bundled Python (informational while Windows is new)
+      - run: launcher/resources/python/python.exe restreet test
+        continue-on-error: true
+  launcher-macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd launcher/src-tauri && cargo test
