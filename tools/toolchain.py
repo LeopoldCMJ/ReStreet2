@@ -16,7 +16,7 @@ Each archive is checked against the SHA-256 below before it is unpacked. A file 
 or DATA/downloads) under its own name is used instead of downloading, as engine/scripts/fetch_lib.sh does. Python only (no sh, curl,
 unzip). cmake and ninja are not here: the launcher brings them, and from a terminal `pip install cmake ninja`.
 """
-import hashlib, os, platform, shutil, stat, sys, tarfile, time, urllib.request, zipfile
+import hashlib, os, platform, shutil, ssl, stat, sys, tarfile, time, urllib.request, zipfile
 from pathlib import Path
 
 import paths
@@ -89,6 +89,18 @@ def wanted():
     return not shutil.which("clang++") or not (shutil.which("sdl2-config") or has("pkg-config", "--exists", "sdl2"))
 
 
+def tls():
+    """The system's certificates, plus certifi's where the launcher's Python has it: a minimal Linux (and a standalone Python on
+    macOS) has no certificate store for OpenSSL. The SHA-256 check below is what makes a file trusted; TLS only has to connect."""
+    context = ssl.create_default_context()
+    try:
+        import certifi
+        context.load_verify_locations(cafile=certifi.where())
+    except (ImportError, OSError):
+        pass
+    return context
+
+
 def download(url, sha256, to):
     by_hand = paths.DOWNLOADS / url.rsplit("/", 1)[1]
     if by_hand.is_file() and hashlib.sha256(by_hand.read_bytes()).hexdigest() == sha256:
@@ -96,7 +108,7 @@ def download(url, sha256, to):
     for attempt in range(5):  # release servers time out now and then
         try:
             print(f"downloading {url}", flush=True)
-            with urllib.request.urlopen(url, timeout=60) as r, open(to, "wb") as f: shutil.copyfileobj(r, f, 1 << 20)
+            with urllib.request.urlopen(url, timeout=60, context=tls()) as r, open(to, "wb") as f: shutil.copyfileobj(r, f, 1 << 20)
             break
         except OSError as e:
             if attempt == 4:

@@ -16,7 +16,7 @@ launcher/
     src/protocol.rs         runs restreet, parses its JSON lines, log files, ring buffer, cancel (+ unit tests)
     src/platform/mod.rs     the Host trait: the only interface to the operating system
     src/platform/macos.rs   bundle paths, data folder, xcode-select, Finder, Console, sysctl
-    src/platform/linux.rs   ~/.local/share/restreet, the distribution's clang++ and SDL2, xdg-open, AppImage variables
+    src/platform/linux.rs   ~/.local/share/restreet, RESTREET_TOOLCHAIN=own, xdg-open, AppImage variables
     src/platform/windows.rs %LOCALAPPDATA%\ReStreetData, Explorer, Notepad, taskkill (setup downloads the compiler)
     src/platform/unix.rs    what macOS and Linux share: process groups
     src/settings.rs         <data>/launcher.json: chosen disc, setup done, restreet tag built with
@@ -97,7 +97,7 @@ Replace the placeholder icons with `npx tauri icon artwork.png` and add the scre
 |---|---|---|
 | Data folder | `~/.local/share/restreet` (the same as `./restreet` in a terminal) | `%LOCALAPPDATA%\ReStreetData` (`%LOCALAPPDATA%\ReStreet` holds the installed app) |
 | Bundled | Python with numpy, Pillow, cmake, ninja; restreet | the same (cmake.exe and ninja.exe from the wheels' own `data/bin`) |
-| Compiler, SDL2 | from the distribution; the check screen shows the apt/dnf/pacman/zypper line; the .deb depends on them | downloaded by setup into the data folder (llvm-mingw, SDL2, wgpu-native: `tools/win_toolchain.py`) |
+| Compiler, SDL2, wgpu-native | downloaded by setup into the data folder (`RESTREET_TOOLCHAIN=own`, `tools/toolchain.py`): Zig's clang++ (LLD, libc++, C library headers), libSDL2 of the pysdl2-dll wheel with the SDL release's headers; nothing from the distribution | downloaded by setup into the data folder (llvm-mingw, SDL2, wgpu-native: `tools/toolchain.py`) |
 | Show log / my files | file manager over D-Bus (`FileManager1.ShowItems`), else `xdg-open` | Explorer `/select`, Notepad |
 | Stop | process group: SIGTERM, then SIGKILL | `taskkill /T /F` on the tree; children get no console window |
 

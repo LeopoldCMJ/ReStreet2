@@ -51,6 +51,18 @@ jobs:
           RESTREET_DATA="$RUNNER_TEMP/data" RESTREET_LAUNCHER_SELF_CHECK="$RUNNER_TEMP/check.json" APPIMAGE_EXTRACT_AND_RUN=1 timeout 300 xvfb-run -a "$app" || true
           cat "$RUNNER_TEMP/check.json"
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['restreet']['bundled'] and r['version']['ok'] and r['doctor']['result']['items'], r" "$RUNNER_TEMP/check.json"
+      # what setup downloads on Linux (tools/toolchain.py: Zig's clang++, SDL2, wgpu-native) builds and runs the engine's tests,
+      # with the launcher's Python, cmake and ninja: no compiler or SDL2 of the runner
+      - run: |
+          export PATH="$PWD/launcher/resources/python/bin:$PATH" RESTREET_TOOLCHAIN=own
+          python3 tools/toolchain.py
+          args=$(cd tools && python3 -c "import toolchain; print(' '.join(toolchain.cmake_args()))")
+          echo "$args" | grep -q zig-cc
+          cmake -S engine -B zb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-ffp-contract=off" $args
+          cmake --build zb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest -j 4
+          zb/ps2netplaytest && zb/ps2codeentrytest && zb/ps2lobbylinktest
+          t=engine/third_party
+          for f in main window quickmenu keymap stretch crash; do $t/zig-cc/bin/clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -I$t/wgpu-native/include -I$t/sdl2/include/SDL2 engine/host/$f.cpp; done
   launcher-windows:
     runs-on: windows-latest
     defaults:
@@ -78,6 +90,15 @@ jobs:
           if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "the self-check did not end in 5 minutes" }
           Get-Content $env:RESTREET_LAUNCHER_SELF_CHECK
           python -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['restreet']['bundled'] and r['version']['ok'] and r['doctor']['result']['items'], r" $env:RESTREET_LAUNCHER_SELF_CHECK
+      # what setup downloads on Windows (tools/toolchain.py: llvm-mingw, SDL2, wgpu-native) builds and runs the engine's tests
+      - run: |
+          py="$PWD/launcher/resources/python"
+          export PATH="$PWD/engine/third_party/llvm-mingw/bin:$py:$py/Lib/site-packages/cmake/data/bin:$py/Scripts:$PATH"
+          python.exe tools/toolchain.py
+          args=$(cd tools && python.exe -c "import toolchain; print(' '.join(toolchain.cmake_args()))")
+          cmake -S engine -B wb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-ffp-contract=off" $args
+          cmake --build wb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest -j 4
+          wb/ps2netplaytest.exe && wb/ps2codeentrytest.exe && wb/ps2lobbylinktest.exe
       # restreet's own tests with the bundled Python (informational while Windows is new)
       - run: launcher/resources/python/python.exe restreet test
         continue-on-error: true

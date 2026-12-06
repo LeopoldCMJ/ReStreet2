@@ -2,8 +2,8 @@
 # Builds the Linux packages players download: an AppImage (any distribution) and a .deb.
 #   1. resources: standalone Python with numpy, Pillow, cmake, ninja (fetch_python.sh), the pinned restreet release (stage_restreet.sh)
 #   2. tauri build, with the resources added to this build only (resource folder: /usr/lib/ReStreet, or its copy in the AppImage)
-# The compiler (clang++) and SDL2's development files come from the player's distribution: the launcher's first screen
-# says the package command. Result: launcher/dist/ReStreet_<version>_<arch>.AppImage and .deb
+# The compiler (Zig's clang++), SDL2 and wgpu-native are downloaded by the launcher's setup (tools/toolchain.py): the player
+# installs nothing from the distribution. Result: launcher/dist/ReStreet_<version>_<arch>.AppImage and .deb
 #
 #   sh scripts/make_linux.sh                    # everything; resources already present are kept (REFRESH=1 fetches again)
 #   RESTREET_TAG=HEAD sh scripts/make_linux.sh  # bundle the current commit instead of restreet-tag.txt (testing)
