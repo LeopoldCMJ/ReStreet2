@@ -51,6 +51,7 @@ override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (se
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
 override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
 override DEPTH_ONLY: bool = false;
+override SCENE: u32 = 0u;  // the scene pass of the game's full-screen tint (gs.wgsl SCENE, PS2_SCENE): 1 colour and dither, 2 glow; only in that sprite's pipeline
 override FINE: u32 = 7u;  // PS2_GPU_HW_FINE=<bits> (an A/B aid): 1 own sample, 2 bilinear between samples of drawn pictures, 4 sprite sampling; 0 as before 80d404e  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
 const STRIDE: u32 = 48u;
@@ -307,6 +308,49 @@ fn fine_bilinear(t: Tex, fu: f32, fv: f32, w: Wrap, from_target: bool, edge_mem:
     let top = mix(unpack(c.x), unpack(c.y), fx);
     let bottom = mix(unpack(c.z), unpack(c.w), fx);
     return mix(top, bottom, fy);
+}
+
+// ---- The scene pass (gs.wgsl enhance, same numbers): the tint sprite reads its own frame, here the copy bound as src_tex. x, y are the console
+// pixel, fx, fy the target pixel (the place of the sample). Contact shadows read depth and stay with the painter (gpu.cpp routes them there).
+fn scene_ign(x: i32, y: i32) -> f32 {
+    return fract(52.9829189 * fract(0.06711056 * f32(x) + 0.00583715 * f32(y)));
+}
+
+fn scene_texel(t: Tex, x: i32, y: i32) -> vec3<f32> {
+    let n = i32(hscale());
+    let d = min(vec2<i32>(textureDimensions(src_tex)) / n - vec2<i32>(1, 1), vec2<i32>(511, 511));
+    let p = clamp(vec2<i32>(x, y), vec2<i32>(0, 0), d);
+    return unpack(convert(t, target_raw_at(t, p * n))).rgb / 255.0;  // the texel's first sample, as gs.wgsl reads sample 0
+}
+
+fn scene_glow(t: Tex, x: i32, y: i32, noise: f32) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 5u; i = i + 1u) {
+        let angle = (f32(i) + noise) * 2.3999632;
+        let r = 18.0 * sqrt((f32(i) + noise) / 5.0);
+        let c = scene_texel(t, x + i32(round(cos(angle) * r)), y + i32(round(sin(angle) * r)));
+        sum = sum + c * max(dot(c, vec3<f32>(0.299, 0.587, 0.114)) - 0.6, 0.0) * (1.0 - r / 22.0);
+    }
+    return sum * 0.36;
+}
+
+fn scene_enhance(t: Tex, x: i32, y: i32, fx: i32, fy: i32, rgb: vec3<f32>) -> vec3<f32> {
+    let noise = scene_ign(fx, fy);
+    var c = rgb;
+    if ((SCENE & 2u) != 0u) {
+        let g = scene_glow(t, x, y, noise);
+        c = c + g * (vec3<f32>(1.0) - c) * clamp(max(c.r, max(c.g, c.b)) * 16.0 - 0.4, 0.0, 1.0);  // not into black bars
+    }
+    if ((SCENE & 1u) != 0u) {
+        c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+        let l = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+        c = mix(vec3<f32>(l), c, 1.08);
+        c = max(c, vec3<f32>(0.0));
+        let curve = c * c * (vec3<f32>(3.0) - 2.0 * c);
+        c = mix(c, curve, 0.17);
+        c = c * 1.03 + vec3<f32>(noise - 0.5) / 255.0;
+    }
+    return c;
 }
 
 fn texel_axes(t: Tex, ax: Axis, ay: Axis) -> vec4<f32> {
@@ -597,6 +641,14 @@ fn shade(in: VOut) -> Shaded {
                     a = ta;
                 }
             }
+        }
+        if (SCENE != 0u && from_target && in.spr != 0u) {  // after the texture function, as gs.wgsl plot()
+            let at = vec2<i32>(in.pos.xy);
+            let e = scene_enhance(tex, at.x / i32(n_sc), at.y / i32(n_sc), at.x, at.y, vec3<f32>(f32(r), f32(g), f32(bl)) / 255.0);
+            let o = vec3<i32>(clamp(e * 255.0 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(255.0)));
+            r = o.x;
+            g = o.y;
+            bl = o.z;
         }
     }
     if ((flags & F_FGE) != 0u) {

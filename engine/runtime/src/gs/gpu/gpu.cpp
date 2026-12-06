@@ -5666,11 +5666,11 @@ void draw(const State &st, const Vertex *v, int count) {
     int sroute = 0;
     if (g_live) {  // a batch is wholly card or wholly painter, cut at a switch; lines and points are the painter's, a shape the chip draws nothing for goes with the batch it is in
         sroute = (rec[1] & kKindMask) > 1 ? 0 : cache.route;
-        // the scene pass (PS2_SCENE: colour, glow, contact shadows on the game's full-screen tint) exists in the painter's program only: its
-        // sprite goes to the painter, which costs the frame one write-back and one load; without this the card drew the plain tint and the
-        // Graphics page's effects did nothing with the GPU renderer. PS2_GPU_HW_SCENE=0 keeps it on the card (no effects).
+        // the scene pass (PS2_SCENE: colour, glow, contact shadows on the game's full-screen tint): colour and glow are in the card's draw
+        // program too (hwdraw.wgsl scene_enhance); contact shadows read the depth buffer, so with them the tint sprite goes to the painter,
+        // which costs the frame one write-back and one load. PS2_GPU_HW_SCENE=0 keeps it on the card always.
         static const bool scene_painter = os::env("PS2_GPU_HW_SCENE") != "0";
-        if (scene_painter && (key & kSceneKey)) sroute = 0;
+        if (scene_painter && (key & kSceneKey) && (g_scene & 4u)) sroute = 0;  // contact shadows read depth: painter only (colour and glow: hwdraw.wgsl)
         if (sroute == 2) sroute = b.prims.empty() ? 0 : b.route;
         if (!b.prims.empty() && sroute != b.route) {
             g_why = kWhyRoute;
@@ -6071,6 +6071,13 @@ void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
     submit();
     read_back(g_scratch, bytes, memory + offset, offset);
+}
+
+// The scene pass for the card path (hwdraw.cpp): its setting, and whether a setup is the game's full-screen tint (the test of draw(), less the sprite kind).
+std::uint32_t scene_bits() { return g_scene; }
+bool scene_setup(const std::uint32_t *w) {
+    return g_scene && w[12] == w[1] && w[13] == w[2] && w[14] == w[3] && w[4] == 0xFF000000u && w[23] == 0xFFFFu && (w[0] & 0x2Au) == 0x2Au && w[15] == 0x909u &&
+           ((w[7] >> 12) & 0xCFu) == 0x0Au;
 }
 
 // The depth round trip: a copy of graphics memory taken where a depth download stands in the drawing order,

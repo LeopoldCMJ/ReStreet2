@@ -10,6 +10,11 @@
 #include <utility>
 #include <vector>
 
+namespace ps2::gs::gpu {
+std::uint32_t scene_bits();                 // gpu.cpp: PS2_SCENE as it is now
+bool scene_setup(const std::uint32_t *setup);  // gpu.cpp: the setup is the game's full-screen tint (the scene pass)
+}
+
 namespace ps2::gs::gpu::hw {
 
 bool enabled();  // PS2_GPU_HW=1

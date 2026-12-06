@@ -517,8 +517,9 @@ struct Look {
     std::uint32_t date = 0;  // destination alpha test: 0 off, 1 passes where the alpha's top bit is 0, 2 where it is 1 (stencil, see g_stencil)
     bool date_mark = false;  // DATM 0 with FBA: a pixel that passes gets its top bit, so the stencil goes to 1
     bool fine = false;       // the setup reads a picture the GS drew, bilinear: the pipeline filters between its samples (hwdraw.wgsl FINE bit 1; set per batch)
+    std::uint32_t scene = 0; // the game's full-screen tint with the scene pass's colour (1) and glow (2) (hwdraw.wgsl SCENE; set per batch)
     bool operator==(const Look &o) const {
-        return fine == o.fine && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
+        return fine == o.fine && scene == o.scene && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
     }
 };
 
@@ -1967,7 +1968,7 @@ WGPUBlendFactor factor_of(std::uint32_t f) {
 // the live path routes a shape to the painter meanwhile. The keys that were needed are written to games/<name>/hw/pipelines.txt and made at the next start.
 std::uint32_t pipe_key(const Look &l, bool depth_only, bool alpha_only) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
-    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26);
+    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26) | ((l.scene & 3u) << 27);
 }
 std::mutex g_scope_mutex;
 std::set<std::uint32_t> g_pending;  // keys whose creation was started
@@ -2032,7 +2033,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
         ds.stencilReadMask = ds.stencilWriteMask = 0xFFu;
     }
     ds.depthCompare = l.ztest == 0 ? WGPUCompareFunction_Always : l.ztest == 1 ? WGPUCompareFunction_GreaterEqual : WGPUCompareFunction_Greater;
-    WGPUConstantEntry k[9];
+    WGPUConstantEntry k[10];
     for (auto &e : k) e = WGPU_CONSTANT_ENTRY_INIT;
     k[0].key = sv("DEPTH_ONLY");
     k[0].value = depth_only ? 1.0 : 0.0;
@@ -2061,10 +2062,12 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     // pipeline it made the shader slower for all pixels (3x throughput 76 -> 62 fps unpaced)
     static const std::uint32_t fine = os::env("PS2_GPU_HW_FINE").empty() ? 7u : static_cast<std::uint32_t>(std::atoi(os::env("PS2_GPU_HW_FINE").c_str()));
     k[8].value = static_cast<double>(l.fine ? fine : fine & ~2u);
+    k[9].key = sv("SCENE");
+    k[9].value = static_cast<double>(depth_only || alpha_only ? 0u : l.scene);
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
     fs.module = g_gpu.render_module;
     fs.entryPoint = sv(dual ? "fs_dual" : "fs");
-    fs.constantCount = 9;
+    fs.constantCount = 10;
     fs.constants = k;
     fs.targetCount = 1;
     fs.targets = &ct;
@@ -2170,6 +2173,7 @@ WGPURenderPipeline pipeline_for(const Look &l, bool depth_only, bool alpha_only 
     }
     WGPURenderPipeline p = build_pipeline(l, depth_only, alpha_only);
     g_gpu.pipelines[key] = p;
+    record_pipeline_key(key);  // made here while drawing (a look set per batch, such as Look::fine or Look::scene): made ahead at the next start
     return p;
 }
 
@@ -3270,7 +3274,7 @@ void load_pipeline_keys() {
         l.blend = k & 1u, l.src = (k >> 1) & 7u, l.dst = (k >> 4) & 7u, l.op = (k >> 7) & 3u, l.ztest = (k >> 9) & 3u, l.zwrite = (k >> 11) & 1u, l.mask = (k >> 12) & 15u, l.two_pass = (k >> 16) & 1u;
         const bool depth_only = (k >> 17) & 1u, alpha_only = (k >> 18) & 1u, dual = (k >> 19) & 1u;
         l.alpha_two = dual;  // the key only holds "dual" (alpha_two with dual-source blending); a key made without it has alpha_only set or alpha_two is not part of it
-        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u;
+        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u, l.scene = (k >> 27) & 3u;
         if (pipe_key(l, depth_only, alpha_only) != k) continue;  // made on a device without dual-source blending: not this one's key
         if (!g_gpu.pipelines.count(k)) pipeline_for(l, depth_only, alpha_only, true), ++made;
     }
@@ -3812,6 +3816,7 @@ bool batch(const LiveBatch &b) {
         w[41] = (fed[i] ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u);  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew
         w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
         if (g_gpu.ctx->scale > 1 && (w[0] & 16384u) && (w[41] & 5u)) looks[i].fine = alts[i].fine = true;  // (alts: read only when has_alt)
+        if ((w[41] & 1u) && scene_setup(w) && os::env("PS2_GPU_HW_SCENE") != "0") looks[i].scene = alts[i].scene = scene_bits() & 3u;  // reads its own frame on the card
         if (w[42]) ++g_filter_pick_setups;
     }
     if (g_log && b.mips)  // PS2_GPU_HW_LOG=1: how many corners of the filter-choosing shapes reduce (LOD > 0, MMIN's filter)
