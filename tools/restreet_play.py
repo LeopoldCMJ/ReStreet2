@@ -24,7 +24,6 @@ The extracted disc comes from `ps2_disc_toolkit extract` and is only read. Print
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -228,7 +227,9 @@ def main(argv=None) -> int:
     lock = None
     if a.gpu_lock and not a.dry_run:
         lock = open(Path(a.gpu_lock).expanduser(), "a+")
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if sys.platform != "win32":  # Windows: no lock between runs (only the bench and tests use one)
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
 
     setup = ensure_layer("setup", disc, data)
     play = ensure_layer("play", disc, data)

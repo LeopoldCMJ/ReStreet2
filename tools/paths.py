@@ -1,7 +1,8 @@
 """Where things are.
 
 The data folder holds the player's disc, card, mods and logs: RESTREET_DATA, else RESTREET_HOME, else ~/Library/Application Support/ReStreet
-on macOS (where ~/.local/share/restreet, the folder of earlier versions, is moved once) and ~/.local/share/restreet elsewhere.
+on macOS (where ~/.local/share/restreet, the folder of earlier versions, is moved once), %LOCALAPPDATA%\\ReStreet on Windows and
+~/.local/share/restreet elsewhere.
 build/ holds what is compiled: RESTREET_BUILD, else DATA/build when RESTREET_DATA is set (the source may then be read-only), else ROOT/build.
 """
 import os, shutil, sys
@@ -21,6 +22,7 @@ def data_home(env=os.environ, platform=sys.platform, home=None):
         chosen = Path(chosen).expanduser()
         # the launcher names the default macOS folder itself: the earlier folder is still moved there once
         if platform != "darwin" or chosen != new: return chosen
+    if platform == "win32": return Path(env.get("LOCALAPPDATA") or home / "AppData/Local") / "ReStreet"
     if platform != "darwin": return old
     # once: while the new folder holds nothing, or only what the launcher writes before its first run of this command
     if old.is_dir() and not old.is_symlink() and (not new.exists() or {p.name for p in new.iterdir()} <= LAUNCHER_FILES):
@@ -44,6 +46,9 @@ BUILD = Path(os.environ.get("RESTREET_BUILD") or (HOME / "build" if os.environ.g
 DISC = HOME / "disc"
 LOGS = HOME / "logs"
 GENERATED = BUILD / "generated"
-EXE = Path(os.environ.get("RESTREET_EXE", BUILD / "game" / "ps2run"))
-# wgpu-native, fetched by engine/scripts/fetch_wgpu.sh: inside the source unless RESTREET_DATA says the source is not to be written
-WGPU = Path(os.environ.get("RESTREET_WGPU") or (HOME / "third_party/wgpu-native" if os.environ.get("RESTREET_DATA") else ROOT / "engine/third_party/wgpu-native")).expanduser()
+EXE = Path(os.environ.get("RESTREET_EXE", BUILD / "game" / ("ps2run.exe" if sys.platform == "win32" else "ps2run")))
+# Downloaded libraries (wgpu-native; on Windows also llvm-mingw and SDL2, tools/win_toolchain.py): inside the source unless RESTREET_DATA says
+# the source is not to be written. DOWNLOADS: where a file saved by hand is looked for (engine/scripts/fetch_lib.sh).
+THIRD = HOME / "third_party" if os.environ.get("RESTREET_DATA") else ROOT / "engine/third_party"
+DOWNLOADS = HOME / "downloads" if os.environ.get("RESTREET_DATA") else ROOT / "downloads"
+WGPU = Path(os.environ.get("RESTREET_WGPU") or THIRD / "wgpu-native").expanduser()

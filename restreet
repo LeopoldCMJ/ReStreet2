@@ -43,6 +43,18 @@ def cpu_flags():
 
 
 PY = [sys.executable]
+EXE = ".exe" if sys.platform == "win32" else ""
+
+
+def windows_path():
+    """Windows: llvm-mingw's clang++ (tools/win_toolchain.py puts it in paths.THIRD) and pip's cmake and ninja (pip install --user puts
+    them in a folder that is often not on PATH) are found without changing the player's PATH."""
+    import sysconfig
+    for d in (paths.THIRD / "llvm-mingw/bin", Path(sysconfig.get_path("scripts", "nt_user")), Path(sysconfig.get_path("scripts"))):
+        if d.is_dir() and str(d) not in os.environ["PATH"].split(os.pathsep): os.environ["PATH"] = f"{d}{os.pathsep}{os.environ['PATH']}"
+
+
+if sys.platform == "win32": windows_path()
 NINJA = re.compile(r"^\[(\d+)/(\d+)\] ")
 
 
@@ -98,8 +110,10 @@ def disc_kind():
 # --- doctor ---
 
 def requirements():
-    """Each thing the build needs: id, ok, label, fix (xcode-select: the Command Line Tools; bundled: the macOS launcher ships it)."""
-    mac = sys.platform == "darwin"
+    """Each thing the build needs: id, ok, label, fix (xcode-select: the Command Line Tools; bundled: the launcher ships it; download:
+    setup downloads it, Windows only, tools/win_toolchain.py)."""
+    mac, win = sys.platform == "darwin", sys.platform == "win32"
+    if win: return windows_requirements()
     has = lambda *cmd: subprocess.run(cmd, capture_output=True).returncode == 0
     items = [("python", sys.version_info >= (3, 11), "Python 3.11 or newer", "bundled" if mac else None),
              ("compiler", bool(shutil.which("clang++")) and (not mac or has("xcode-select", "-p")), "clang++: compiler (also used while playing)",
@@ -113,7 +127,23 @@ def requirements():
     sdl = bool(shutil.which("sdl2-config")) or (bool(shutil.which("pkg-config")) and has("pkg-config", "--exists", "sdl2")) or (ROOT / "engine/third_party/sdl2").is_dir() \
         or any(os.environ.get(v) and Path(os.environ[v]).exists() for v in ("SDL2_DIR", "RESTREET_SDL2"))  # the launcher's bundled SDL2
     items.append(("sdl2", sdl, "SDL2 development files", "bundled" if mac else None))
-    items.append(("platform", sys.platform in ("linux", "darwin"), "Linux or macOS (Windows is not supported by this launcher yet)", None))
+    items.append(("platform", sys.platform in ("linux", "darwin"), "Linux, macOS or Windows", None))
+    return [{"id": i, "ok": ok, "label": label, "fix": fix} for i, ok, label, fix in items]
+
+
+def windows_requirements():
+    """Windows: clang++ (llvm-mingw), SDL2 and wgpu-native are downloaded by setup, so they never block it; cmake, ninja, numpy and Pillow
+    come with the launcher's Python or from pip."""
+    import win_toolchain
+    items = [("python", sys.version_info >= (3, 11), "Python 3.11 or newer", "bundled")]
+    for tool in ("cmake", "ninja"): items.append((tool, bool(shutil.which(tool)), f"{tool}: build", "bundled"))
+    for module, name in (("numpy", "numpy"), ("PIL", "Pillow")):
+        try: __import__(module); ok = True
+        except ImportError: ok = False
+        items.append((name.lower(), ok, f"Python package {name}", "bundled"))
+    for name, label in (("llvm-mingw", "clang++ (llvm-mingw): compiler, also used while playing"), ("sdl2", "SDL2"), ("wgpu-native", "wgpu-native")):
+        there = win_toolchain.present(name)
+        items.append((name, True, label + ("" if there else " (setup downloads it)"), None if there else "download"))
     return [{"id": i, "ok": ok, "label": label, "fix": fix} for i, ok, label, fix in items]
 
 
@@ -125,6 +155,8 @@ def doctor():
         emit("result", ok=not problems, items=items, hints=[{"what": h.what, "why": h.why, "fix": h.fix} for h in speed_hints.hints()])
         if problems: raise Failure("missing_requirements", "Missing: " + "; ".join(problems))
         return 0
+    if sys.platform == "win32" and problems:
+        problems.append("on Windows: py -m pip install --user cmake ninja numpy pillow; ./restreet setup downloads llvm-mingw, SDL2 and wgpu-native")
     if sys.platform == "darwin" and problems:
         problems.append("on macOS: xcode-select --install, then brew install cmake ninja sdl2 pkg-config python, then python3 -m venv .venv && . .venv/bin/activate && pip install numpy pillow")
     print("\n".join(["Missing:"] + [f"  - {p}" for p in problems]) if problems else "Everything needed is here.")
@@ -178,11 +210,19 @@ def setup(iso):
         run(*PY, "-c", "from ps2_disc_toolkit.cli import main; import sys; sys.exit(main(sys.argv[1:]))", "extract", iso.resolve(), tmp, env={**os.environ, "PYTHONPATH": str(ROOT / "engine" / "tools")})
         shutil.rmtree(paths.DISC, ignore_errors=True)  # a folder without manifest is not a finished one
         os.replace(tmp, paths.DISC)
+    if sys.platform == "win32":  # no sh: llvm-mingw, SDL2 and wgpu-native in Python (tools/win_toolchain.py)
+        import win_toolchain
+        fetched = all(win_toolchain.present(n) for n in win_toolchain.PINS)
+        stage("fetch_wgpu", SETUP_STAGES, fetched)
+        if not fetched: win_toolchain.fetch_all(); windows_path()
+        build(SETUP_STAGES)
+        say("Ready." if JSON else "Ready. Play with:  ./restreet play")
+        return 0
     fetched = (paths.WGPU / "lib/libwgpu_native.a").is_file()
     stage("fetch_wgpu", SETUP_STAGES, fetched)
     if not fetched:
         tmp = paths.WGPU.with_name(paths.WGPU.name + ".new"); shutil.rmtree(tmp, ignore_errors=True); tmp.parent.mkdir(parents=True, exist_ok=True)
-        downloads = {"FETCH_DOWNLOADS": str(paths.HOME / "downloads")} if os.environ.get("RESTREET_DATA") else {}
+        downloads = {"FETCH_DOWNLOADS": str(paths.DOWNLOADS)} if os.environ.get("RESTREET_DATA") else {}
         run("sh", ROOT / "engine/scripts/fetch_wgpu.sh", env={**os.environ, "WGPU_DIR": str(tmp), **downloads})
         shutil.rmtree(paths.WGPU, ignore_errors=True); os.replace(tmp, paths.WGPU)
     build(SETUP_STAGES)
@@ -198,7 +238,8 @@ def elf():
 
 
 def cmake_configure(out, *extra):
-    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", f"-DPS2_WGPU_DIR={paths.WGPU}", *extra, quiet=True)
+    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", f"-DPS2_WGPU_DIR={paths.WGPU}",
+        *([f"-DCMAKE_PREFIX_PATH={paths.THIRD / 'sdl2'}"] if sys.platform == "win32" else []), *extra, quiet=True)
 
 
 def build(stages=BUILD_STAGES):
@@ -208,12 +249,12 @@ def build(stages=BUILD_STAGES):
     tools = paths.BUILD / "tools"
     cmake_configure(tools)
     run("cmake", "--build", tools, "--target", "eerecomp", "-j", jobs)
-    h = hashlib.sha256((tools / "eerecomp").read_bytes() + game.read_bytes())
+    h = hashlib.sha256((tools / f"eerecomp{EXE}").read_bytes() + game.read_bytes())
     for name in ("entries.txt", "code-edits.json", "hooks.inc"): h.update((ROOT / "game" / name).read_bytes())
     stamp = paths.GENERATED / "stamp"
     if not stamp.is_file() or stamp.read_text() != h.hexdigest():
         fresh = paths.BUILD / "generated.new"; shutil.rmtree(fresh, ignore_errors=True)
-        run(tools / "eerecomp", game, "--entries", ROOT / "game/entries.txt", "--out", fresh, env={**os.environ, "PS2_TRANSLATED_FBRST_RETURN": "1"}, quiet=True)
+        run(tools / f"eerecomp{EXE}", game, "--entries", ROOT / "game/entries.txt", "--out", fresh, env={**os.environ, "PS2_TRANSLATED_FBRST_RETURN": "1"}, quiet=True)
         run(*PY, ROOT / "tools/game_edits.py", fresh)
         paths.GENERATED.mkdir(parents=True, exist_ok=True)
         stamp.unlink(missing_ok=True)  # written again last: a copy stopped half-way is done again on the next run

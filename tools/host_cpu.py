@@ -36,7 +36,10 @@ def _sysctl(names):
 def flags(system: str = sys.platform, machine: str = platform.machine()) -> str:
     wide = False
     if machine in ("x86_64", "AMD64"):
-        if system == "darwin":
+        if system == "win32":  # PF_AVX2_INSTRUCTIONS_AVAILABLE (40); every AVX2 processor also has BMI1/2, LZCNT and POPCNT
+            import ctypes
+            wide = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+        elif system == "darwin":
             wide = mac_has_wide(_sysctl(("machdep.cpu.leaf7_features", "machdep.cpu.features", "machdep.cpu.extfeatures")))
         else:
             try:
