@@ -116,7 +116,7 @@ impl AppState {
 type Res<T> = Result<T, String>;
 
 fn home_relative(path: &str) -> String {
-    match std::env::var("HOME") {
+    match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         Ok(home) if !home.is_empty() && path.starts_with(&home) => format!("~{}", &path[home.len()..]),
         _ => path.to_string(),
     }
@@ -171,12 +171,12 @@ fn item(id: &str, ok: bool, label: &str, fix: Option<&str>) -> CheckItem {
     CheckItem { id: id.into(), ok, label: label.into(), fix: fix.map(str::to_string) }
 }
 
-/// `restreet doctor --json`, plus what only the launcher can know (Apple Silicon, the app's own files).
+/// `restreet doctor --json`, plus what only the launcher can know (the machine, the app's own files).
 #[tauri::command]
 pub async fn system_check(state: State<'_, AppState>) -> Res<CheckReport> {
     let mut items = Vec::new();
     let info = state.host.info();
-    items.push(item("apple_silicon", info.supported, "A Mac with Apple Silicon (M1 or newer)", None));
+    items.push(item("machine", info.supported, &info.requirement, None));
     if let Err(problem) = state.restreet() {
         items.push(item("restreet", false, &problem, None));
         return Ok(CheckReport { ok: false, items, notes: vec![] });
@@ -201,11 +201,18 @@ pub async fn system_check(state: State<'_, AppState>) -> Res<CheckReport> {
             }
         }
     }
-    // The compiler check the launcher can always do itself, even if the doctor did not list it.
-    if !items.iter().any(|i| i.fix.as_deref() == Some("xcode-select")) && !state.host.compiler_ready() {
-        items.push(item("compiler", false, "Apple's Command Line Tools (the compiler)", Some("xcode-select")));
+    // The compiler check the launcher can always do itself (macOS), even if the doctor did not list it.
+    if let Some((label, fix)) = &info.compiler_fix {
+        if !items.iter().any(|i| i.fix.as_deref() == Some(fix.as_str())) && !state.host.compiler_ready() {
+            items.push(item("compiler", false, label, Some(fix)));
+        }
     }
     let ok = items.iter().all(|i| i.ok);
+    if !ok {
+        if let Some(hint) = &info.install_hint {
+            notes.insert(0, hint.clone());
+        }
+    }
     Ok(CheckReport { ok, items, notes })
 }
 
@@ -417,7 +424,7 @@ pub async fn toggle_mod(state: State<'_, AppState>, folder: String, enabled: boo
 // ---------------------------------------------------------------------------------------------------------
 // Diagnostics and logs (goal 9)
 
-/// macOS version, chip, launcher version, `restreet` tag, mods and the last 200 log lines, to the clipboard.
+/// System version, chip, launcher version, `restreet` tag, mods and the last 200 log lines, to the clipboard.
 /// Paths under the home folder are shown as `~/...`. Returns the text too.
 #[tauri::command]
 pub async fn copy_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
@@ -467,7 +474,7 @@ pub async fn copy_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Res
     Ok(t)
 }
 
-/// Shows a log in Finder (default) or opens it in Console. Without `path`, the launcher's latest log.
+/// Shows a log in the file manager (default) or opens it in the log viewer (Console, a text editor). Without `path`, the launcher's latest log.
 #[tauri::command]
 pub fn show_log(state: State<'_, AppState>, path: Option<String>, console: Option<bool>) -> Res<()> {
     let path = match path {
@@ -481,7 +488,7 @@ pub fn show_log(state: State<'_, AppState>, path: Option<String>, console: Optio
     }
 }
 
-/// Shows the data folder (disc, card, mods) in Finder.
+/// Shows the data folder (disc, card, mods) in the file manager.
 #[tauri::command]
 pub fn show_data_folder(state: State<'_, AppState>, sub: Option<String>) -> Res<()> {
     let mut dir = state.host.data_dir();

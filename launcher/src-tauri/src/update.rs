@@ -16,7 +16,7 @@ pub struct UpdateInfo {
     pub newer: bool,
     /// The release page.
     pub url: String,
-    /// The `.dmg` of that release, if it has one.
+    /// The package of that release for this system (.dmg, AppImage/.deb, setup .exe/.msi), if it has one.
     pub download_url: Option<String>,
     pub notes: Option<String>,
 }
@@ -72,6 +72,37 @@ fn compare_pre(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// The release file for this system: kinds in order of preference, and for Linux and Windows the right processor
+/// (Tauri names them ReStreet_0.2.0_amd64.AppImage, ReStreet_0.2.0_x64-setup.exe, ReStreet_0.2.0_aarch64.dmg).
+pub fn pick_asset(assets: &[(String, String)], os: &str, arch: &str) -> Option<String> {
+    let kinds: &[&str] = match os {
+        "macos" => &[".dmg"],
+        "windows" => &["-setup.exe", ".msi", ".exe"],
+        "linux" => &[".appimage", ".deb"],
+        _ => &[],
+    };
+    let ours: &[&str] = match arch {
+        "x86_64" => &["x86_64", "amd64", "x64"],
+        "aarch64" => &["aarch64", "arm64"],
+        _ => &[],
+    };
+    let others: Vec<&str> = ["x86_64", "amd64", "x64", "aarch64", "arm64", "i686", "x86"]
+        .into_iter()
+        .filter(|a| !ours.contains(a))
+        .collect();
+    // a name for another processor is never ours; a name with no processor in it is
+    let fits = |name: &str| {
+        let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').flat_map(|w| w.split('_')).collect();
+        words.iter().any(|w| ours.contains(w)) || !words.iter().any(|w| others.contains(w))
+    };
+    kinds.iter().find_map(|kind| {
+        assets.iter().find_map(|(name, link)| {
+            let lower = name.to_ascii_lowercase();
+            (lower.ends_with(kind) && fits(&lower)).then(|| link.clone())
+        })
+    })
+}
+
 /// Reads the release JSON (GitHub REST "get the latest release").
 pub fn from_release(current: &str, release: &Value) -> UpdateInfo {
     let latest = release.get("tag_name").and_then(Value::as_str).map(str::to_string);
@@ -82,13 +113,21 @@ pub fn from_release(current: &str, release: &Value) -> UpdateInfo {
         .filter(|u| u.starts_with("https://github.com/"))
         .unwrap_or(RELEASES_PAGE)
         .to_string();
-    let download_url = release.get("assets").and_then(Value::as_array).and_then(|assets| {
-        assets.iter().find_map(|a| {
-            let name = a.get("name").and_then(Value::as_str)?.to_ascii_lowercase();
-            let link = a.get("browser_download_url").and_then(Value::as_str)?;
-            (name.ends_with(".dmg") && link.starts_with("https://github.com/")).then(|| link.to_string())
+    let assets: Vec<(String, String)> = release
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|assets| {
+            assets
+                .iter()
+                .filter_map(|a| {
+                    let name = a.get("name").and_then(Value::as_str)?;
+                    let link = a.get("browser_download_url").and_then(Value::as_str)?;
+                    link.starts_with("https://github.com/").then(|| (name.to_string(), link.to_string()))
+                })
+                .collect()
         })
-    });
+        .unwrap_or_default();
+    let download_url = pick_asset(&assets, std::env::consts::OS, std::env::consts::ARCH);
     let notes = release.get("body").and_then(Value::as_str).map(|b| b.chars().take(2000).collect());
     UpdateInfo { current: current.to_string(), latest, newer, url, download_url, notes }
 }
@@ -143,6 +182,28 @@ mod tests {
     }
 
     #[test]
+    fn asset_for_each_system() {
+        let a: Vec<(String, String)> = [
+            "ReStreet_0.2.0_aarch64.dmg",
+            "ReStreet_0.2.0_amd64.AppImage",
+            "ReStreet_0.2.0_aarch64.AppImage",
+            "ReStreet_0.2.0_amd64.deb",
+            "ReStreet_0.2.0_x64-setup.exe",
+            "ReStreet_0.2.0_x64_en-US.msi",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), format!("https://github.com/r/{n}")))
+        .collect();
+        let pick = |os, arch| pick_asset(&a, os, arch).map(|l| l.rsplit('/').next().unwrap().to_string());
+        assert_eq!(pick("macos", "aarch64").as_deref(), Some("ReStreet_0.2.0_aarch64.dmg"));
+        assert_eq!(pick("linux", "x86_64").as_deref(), Some("ReStreet_0.2.0_amd64.AppImage"));
+        assert_eq!(pick("linux", "aarch64").as_deref(), Some("ReStreet_0.2.0_aarch64.AppImage"));
+        assert_eq!(pick("windows", "x86_64").as_deref(), Some("ReStreet_0.2.0_x64-setup.exe"));
+        assert_eq!(pick("windows", "aarch64"), None);
+        assert_eq!(pick("freebsd", "x86_64"), None);
+    }
+
+    #[test]
     fn release_json() {
         let r = json!({
             "tag_name": "v0.2.0", "html_url": "https://github.com/antpln/ReStreet2/releases/tag/v0.2.0", "body": "notes",
@@ -152,7 +213,9 @@ mod tests {
         let u = from_release("0.1.0", &r);
         assert!(u.newer);
         assert_eq!(u.latest.as_deref(), Some("v0.2.0"));
-        assert!(u.download_url.unwrap().ends_with(".dmg"));
+        if cfg!(target_os = "macos") {
+            assert!(u.download_url.unwrap().ends_with(".dmg"));
+        }
         assert!(!from_release("0.2.0", &r).newer);
         assert_eq!(from_release("0.1.0", &json!({"html_url": "http://evil"})).url, RELEASES_PAGE);
     }

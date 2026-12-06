@@ -8,10 +8,10 @@
 //! While developing (`tauri dev`), the resource folder has none of these, so the repository checkout this
 //! launcher sits in (or RESTREET_SOURCE) and a system Python (or RESTREET_PYTHON) are used instead.
 
+use super::unix::{output, run_quiet};
 use super::{Host, HostInfo, Restreet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 /// PATH for the child when everything comes from the bundle: a GUI app gets almost nothing from the shell.
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -29,11 +29,6 @@ impl MacOs {
         MacOs { resources, home }
     }
 
-    /// The launcher folder of the repository (`launcher/`), known at compile time; used only while developing.
-    fn dev_launcher_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
-    }
-
     fn bundled(&self) -> Option<(PathBuf, PathBuf, PathBuf)> {
         let r = self.resources.as_ref()?;
         let source = r.join("restreet");
@@ -42,17 +37,8 @@ impl MacOs {
     }
 
     fn dev(&self) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-        let launcher = Self::dev_launcher_dir();
-        let source = std::env::var_os("RESTREET_SOURCE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| launcher.join(".."));
-        let source = source.canonicalize().unwrap_or(source);
-        if !source.join("restreet").is_file() {
-            return Err(format!(
-                "The ReStreet files are missing from this app (looked in {}). Download the launcher again.",
-                source.display()
-            ));
-        }
+        let launcher = super::dev_launcher_dir();
+        let source = super::dev_source()?;
         let candidates = [
             std::env::var_os("RESTREET_PYTHON").map(PathBuf::from),
             Some(launcher.join("resources/python/bin/python3")),
@@ -101,26 +87,6 @@ impl MacOs {
     }
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn run_quiet(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("{program}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{program} {} failed ({status})", args.join(" ")))
-    }
-}
-
 impl Host for MacOs {
     fn data_dir(&self) -> PathBuf {
         if let Some(d) = std::env::var_os("RESTREET_DATA") {
@@ -155,7 +121,7 @@ impl Host for MacOs {
             ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
         ];
         Self::sdl_env(&sdl, &mut env);
-        Ok(Restreet { script: source.join("restreet"), source, python, bundled, env })
+        Ok(Restreet { script: source.join("restreet"), source, python, bundled, env, env_remove: vec![] })
     }
 
     fn info(&self) -> HostInfo {
@@ -164,7 +130,17 @@ impl Host for MacOs {
         let machine = output("/usr/bin/uname", &["-m"]).unwrap_or_default();
         // hw.optional.arm64 is 1 on Apple Silicon even when this process runs under Rosetta.
         let arm = output("/usr/sbin/sysctl", &["-n", "hw.optional.arm64"]).as_deref() == Some("1");
-        HostInfo { os: "macOS".into(), os_version, chip, supported: arm && machine == "arm64", machine }
+        HostInfo {
+            os: "macOS".into(),
+            os_version,
+            chip,
+            supported: arm && machine == "arm64",
+            machine,
+            device: "Mac".into(),
+            requirement: "A Mac with Apple Silicon (M1 or newer)".into(),
+            compiler_fix: Some(("Apple's Command Line Tools (the compiler)".into(), "xcode-select".into())),
+            install_hint: None,
+        }
     }
 
     fn compiler_ready(&self) -> bool {
@@ -211,17 +187,10 @@ impl Host for MacOs {
     }
 
     fn prepare_child(&self, cmd: &mut Command) {
-        use std::os::unix::process::CommandExt;
-        // Its own process group (id = its pid), so kill_tree reaches cmake, ninja and the game too.
-        cmd.process_group(0);
+        super::unix::prepare_child(cmd);
     }
 
     fn kill_tree(&self, pid: u32) {
-        let group = format!("-{pid}");
-        let _ = run_quiet("/bin/kill", &["-TERM", "--", &group]);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
-            let _ = run_quiet("/bin/kill", &["-KILL", "--", &group]);
-        });
+        super::unix::kill_tree(pid);
     }
 }

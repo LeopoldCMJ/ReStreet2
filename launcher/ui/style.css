@@ -13,7 +13,7 @@
   --note-bg: #eef6f5;
   --log-bg: #f0f2f5;
   --radius: 10px;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Cantarell", "Ubuntu", "Noto Sans", "Helvetica Neue", sans-serif;
   font-size: 14px;
   color: var(--text);
   background: var(--bg);
@@ -84,7 +84,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 
 .note { background: var(--note-bg); border-radius: 8px; padding: 10px 12px; }
 .error-box { background: var(--error-bg); color: var(--text); border-left: 3px solid var(--bad); border-radius: 6px; padding: 10px 12px; white-space: pre-wrap; -webkit-user-select: text; user-select: text; }
-.file-pill { display: inline-block; font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; word-break: break-all; }
+.file-pill { display: inline-block; font-family: ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 6px 0; word-break: break-all; }
 
 .progress-wrap { margin-top: 18px; }
 .progress { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; position: relative; }
@@ -93,7 +93,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 .progress.indeterminate .bar { width: 30%; position: absolute; animation: slide 1.4s ease-in-out infinite; }
 @keyframes slide { from { left: -30%; } to { left: 100%; } }
 .progress-meta { display: flex; justify-content: space-between; margin-top: 6px; }
-.last-line { font-family: ui-monospace, Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.5em; }
+.last-line { font-family: ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.5em; }
 
 .stages { list-style: none; padding: 0; margin: 18px 0 0; }
 .stages li { display: flex; align-items: center; gap: 10px; padding: 5px 0; color: var(--muted); }
@@ -106,7 +106,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 
 details { margin-top: 14px; }
 summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
-.log { background: var(--log-bg); border-radius: 6px; padding: 10px; max-height: 220px; overflow: auto; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; -webkit-user-select: text; user-select: text; }
+.log { background: var(--log-bg); border-radius: 6px; padding: 10px; max-height: 220px; overflow: auto; font-family: ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; -webkit-user-select: text; user-select: text; }
 
 .hero { text-align: center; padding: 26px 0 22px; }
 .play { font-size: 20px; font-weight: 700; padding: 16px 64px; border-radius: 14px; background: var(--accent); color: var(--accent-text); border: 0; }

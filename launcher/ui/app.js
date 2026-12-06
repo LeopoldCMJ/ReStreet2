@@ -38,6 +38,9 @@ function toast(text) {
 
 const state = { info: null, busy: false, lastLog: null };
 
+// What the screens call this computer: "Mac" or "PC" (platform/*.rs, HostInfo.device).
+const device = () => (state.info && state.info.host && state.info.host.device) || "computer";
+
 // ------------------------------------------------------------------------------------------------
 // Start
 
@@ -45,6 +48,8 @@ async function boot() {
   try {
     state.info = await invoke("app_info");
     $("version-label").textContent = `Launcher ${state.info.launcher_version}`;
+    for (const el of document.querySelectorAll(".device")) el.textContent = device();
+    STAGE_LABELS.check = STAGE_LABELS.doctor = `Checking this ${device()}`;
   } catch (e) {
     console.error(e);
   }
@@ -60,7 +65,7 @@ const FIX_LABEL = { "xcode-select": "Install" };
 async function runCheck(auto) {
   if (!auto) screen("check");
   $("check-continue").disabled = true;
-  $("check-list").replaceChildren(row({ id: "wait", ok: null, label: "Checking this Mac..." }));
+  $("check-list").replaceChildren(row({ id: "wait", ok: null, label: `Checking this ${device()}...` }));
   let report;
   try {
     report = await invoke("system_check");

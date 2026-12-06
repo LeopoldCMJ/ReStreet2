@@ -283,7 +283,11 @@ impl Runner<'_> {
             .args(args)
             .current_dir(&data)
             .env_remove("PYTHONHOME")
-            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONPATH");
+        for name in &restreet.env_remove {
+            std_cmd.env_remove(name);
+        }
+        std_cmd
             .envs(restreet.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

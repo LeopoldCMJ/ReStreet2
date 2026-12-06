@@ -1,7 +1,9 @@
 #!/bin/sh
-# A standalone Python for the app bundle (goal 1: nothing to install by hand except Apple's compiler).
-# python-build-standalone, aarch64-apple-darwin, "install_only" flavour, checked against the release's SHA256SUMS,
-# then numpy, Pillow, cmake and ninja installed into it. Result: launcher/resources/python (bin/python3, bin/cmake, bin/ninja).
+# A standalone Python for the app (goal 1: nothing to install by hand except the compiler).
+# python-build-standalone, "install_only" flavour for this system, checked against the release's SHA256SUMS,
+# then numpy, Pillow, cmake and ninja installed into it. Result: launcher/resources/python
+#   macOS (Apple Silicon), Linux (x86-64, ARM64): bin/python3, bin/cmake, bin/ninja
+#   Windows (x86-64, run from Git Bash): python.exe; cmake.exe and ninja.exe in Lib/site-packages/{cmake,ninja}/data/bin
 #
 #   sh scripts/fetch_python.sh            # pinned version below
 #   PBS_DATE=... PY_VERSION=... sh scripts/fetch_python.sh
@@ -9,7 +11,14 @@ set -eu
 
 PBS_DATE="${PBS_DATE:-20241016}"
 PY_VERSION="${PY_VERSION:-3.12.7}"
-TRIPLE="aarch64-apple-darwin"
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) TRIPLE="aarch64-apple-darwin" ;;
+    Linux-x86_64) TRIPLE="x86_64-unknown-linux-gnu" ;;
+    Linux-aarch64) TRIPLE="aarch64-unknown-linux-gnu" ;;
+    MINGW*-x86_64|MSYS*-x86_64) TRIPLE="x86_64-pc-windows-msvc" ;;
+    *) echo "fetch_python.sh: no Python for $(uname -s) $(uname -m)" >&2; exit 1 ;;
+esac
+TRIPLE="${PY_TRIPLE:-$TRIPLE}"
 NAME="cpython-${PY_VERSION}+${PBS_DATE}-${TRIPLE}-install_only.tar.gz"
 BASE="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_DATE}"
 
@@ -17,8 +26,6 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 out="$here/resources/python"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-
-[ "$(uname -s)" = Darwin ] || { echo "fetch_python.sh: run this on a Mac" >&2; exit 1; }
 
 echo "Python $PY_VERSION ($PBS_DATE) for $TRIPLE"
 curl -fL --retry 3 -o "$work/$NAME" "$BASE/$(printf %s "$NAME" | sed 's/+/%2B/')"
@@ -28,17 +35,27 @@ else
     curl -fsL --retry 3 -o "$work/SHA256SUMS" "$BASE/SHA256SUMS" || { echo "no SHA256SUMS in that release: pass PY_SHA256=<sha256>" >&2; exit 1; }
     want="$(awk -v n="$NAME" '$2 == n || $2 == "*"n { print $1 }' "$work/SHA256SUMS")"
 fi
-got="$(shasum -a 256 "$work/$NAME" | awk '{print $1}')"
+if command -v sha256sum >/dev/null; then got="$(sha256sum "$work/$NAME" | awk '{print $1}')"; else got="$(shasum -a 256 "$work/$NAME" | awk '{print $1}')"; fi
 [ -n "$want" ] && [ "$want" = "$got" ] || { echo "SHA-256 mismatch for $NAME: expected '$want', got $got" >&2; exit 1; }
 
 rm -rf "$out"
 mkdir -p "$work/x" "$(dirname "$out")"
 tar -xzf "$work/$NAME" -C "$work/x"
 mv "$work/x/python" "$out"
-py="$out/bin/python3"
+case "$TRIPLE" in *windows*) py="$out/python.exe" ;; *) py="$out/bin/python3" ;; esac
 
 # What the restreet command needs from Python (README: numpy, Pillow) and the build tools it calls (cmake, ninja).
 "$py" -m pip install --no-cache-dir --disable-pip-version-check --no-warn-script-location numpy pillow cmake ninja
+
+case "$TRIPLE" in *windows*)
+    # pip's Scripts/*.exe name this machine's python.exe: the launcher puts the wheels' own cmake.exe and ninja.exe on PATH instead
+    rm -rf "$out/Lib/test" "$out/Lib/idlelib" "$out/Lib/tkinter" "$out/tcl" 2>/dev/null || true
+    "$py" -c "import numpy, PIL, sys; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
+    "$out/Lib/site-packages/cmake/data/bin/cmake.exe" --version | head -n 1
+    "$out/Lib/site-packages/ninja/data/bin/ninja.exe" --version
+    du -sh "$out"
+    exit 0 ;;
+esac
 
 # Console scripts (bin/cmake, bin/ninja, bin/pip...) were written with this machine's absolute path to python3.
 # Make them find the python3 next to them wherever the app is, with the usual sh/python polyglot first lines.
