@@ -23,7 +23,8 @@ trap cleanup EXIT
 echo "SDL2 $SDL_VERSION"
 curl -fL --retry 3 -o "$work/SDL2.dmg" "$URL"
 got="$(shasum -a 256 "$work/SDL2.dmg" | awk '{print $1}')"
-if [ -n "${SDL_SHA256:-}" ]; then
+SDL_SHA256="${SDL_SHA256:-$( [ "$SDL_VERSION" = 2.30.9 ] && echo e8f69d97dcab8faf41654d915ee1451d38a155e31c20945e974643d8d776ca9b )}"
+if [ -n "$SDL_SHA256" ]; then
     [ "$SDL_SHA256" = "$got" ] || { echo "SHA-256 mismatch: expected $SDL_SHA256, got $got" >&2; exit 1; }
 else
     echo "SHA-256 $got (pin it with SDL_SHA256=... once checked against the release's .sig)"

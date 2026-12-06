@@ -32,7 +32,7 @@ got="$(shasum -a 256 "$work/$NAME" | awk '{print $1}')"
 [ -n "$want" ] && [ "$want" = "$got" ] || { echo "SHA-256 mismatch for $NAME: expected '$want', got $got" >&2; exit 1; }
 
 rm -rf "$out"
-mkdir -p "$work/x"
+mkdir -p "$work/x" "$(dirname "$out")"
 tar -xzf "$work/$NAME" -C "$work/x"
 mv "$work/x/python" "$out"
 py="$out/bin/python3"
