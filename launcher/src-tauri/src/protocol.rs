@@ -1,0 +1,505 @@
+//! Runs the `restreet` command and turns its output into events for the screens.
+//!
+//! Contract: `<python> <restreet> <cmd> ... --json` prints one JSON object per line on stdout:
+//!   {"event": "stage", "name": "translate", "index": 2, "count": 5}
+//!   {"event": "progress", "done": 120, "total": 400}
+//!   {"event": "log", "level": "info", "text": "..."}
+//!   {"event": "error", "code": "wrong_disc", "text": "..."}
+//!   {"event": "result", ...command-specific fields...}
+//!   {"event": "done", "ok": true}
+//! Parsing is defensive: unknown events and fields are ignored, lines that are not JSON objects become log
+//! lines, and stderr is read too. Every raw line goes to a log file in `<data>/logs/` and to a ring buffer
+//! (the last lines, for Copy diagnostics).
+
+use crate::platform::{Host, Restreet};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::sync::mpsc;
+
+/// One event from the `restreet` command, in the same shape it is sent to the page (`{"event": ...}`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Stage {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        index: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<u64>,
+        /// A human label, if the command sends one (`label` or `text`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Done by an earlier run (setup resumes).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        skipped: bool,
+    },
+    Progress {
+        done: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
+    },
+    Log { level: String, text: String },
+    Error { code: String, text: String },
+    /// Command-specific data: the object without its `event` key.
+    Result { data: Value },
+    Done { ok: bool },
+}
+
+fn log(level: &str, text: &str) -> Event {
+    Event::Log { level: level.to_string(), text: text.to_string() }
+}
+
+fn number(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+}
+
+fn string(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| map.get(*k).and_then(Value::as_str)).map(str::to_string)
+}
+
+/// Turns one line of output into an event. `None` for blank lines and for events this launcher does not know.
+pub fn parse_line(raw: &str) -> Option<Event> {
+    let line = raw.trim_end_matches(['\r', '\n']);
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            let kind = map.get("event").and_then(Value::as_str).map(str::to_string);
+            return match kind {
+                Some(kind) => from_object(&kind, map),
+                None => Some(log("info", line)),
+            };
+        }
+    }
+    Some(log("info", line))
+}
+
+fn from_object(kind: &str, mut map: Map<String, Value>) -> Option<Event> {
+    match kind {
+        "stage" => Some(Event::Stage {
+            name: string(&map, &["name"]).unwrap_or_else(|| "working".into()),
+            index: number(map.get("index")),
+            count: number(map.get("count")),
+            label: string(&map, &["label", "text"]),
+            skipped: map.get("skipped").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "progress" => Some(Event::Progress { done: number(map.get("done"))?, total: number(map.get("total")) }),
+        "log" => {
+            let level = string(&map, &["level"]).unwrap_or_else(|| "info".into());
+            Some(Event::Log { level, text: string(&map, &["text", "message"]).unwrap_or_default() })
+        }
+        "error" => {
+            let code = string(&map, &["code"]).unwrap_or_else(|| "error".into());
+            let text = string(&map, &["text", "message"]).unwrap_or_else(|| code.clone());
+            Some(Event::Error { code, text })
+        }
+        "result" => {
+            map.remove("event");
+            // Accept both {"event":"result","items":[...]} and {"event":"result","data":{"items":[...]}}.
+            let data = match map.get("data") {
+                Some(Value::Object(inner)) if map.len() == 1 => Value::Object(inner.clone()),
+                _ => Value::Object(map),
+            };
+            Some(Event::Result { data })
+        }
+        "done" => Some(Event::Done { ok: map.get("ok").and_then(Value::as_bool).unwrap_or(false) }),
+        _ => None,
+    }
+}
+
+/// Paths to a `.log` file mentioned in a line (`play` prints where the crash log is), longest first.
+/// Paths may hold spaces ("Application Support"), so every `/` or `~/` that starts a word is a candidate
+/// start; the caller keeps the first that exists.
+pub fn log_path_candidates(text: &str) -> Vec<String> {
+    let Some(end) = text.rfind(".log").map(|i| i + 4) else { return Vec::new() };
+    if text[end..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return Vec::new();
+    }
+    let head = &text[..end];
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    for (i, c) in head.char_indices() {
+        let starts_word = prev.map_or(true, |p| p.is_whitespace() || "\"'(=:".contains(p));
+        if starts_word && (c == '/' || head[i..].starts_with("~/")) {
+            out.push(head[i..].to_string());
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// The mentioned log that exists (with `~` expanded), else the shortest candidate.
+pub fn find_log_path(text: &str) -> Option<String> {
+    let candidates = log_path_candidates(text);
+    let expand = |p: &str| match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest).display().to_string(),
+        _ => p.to_string(),
+    };
+    candidates.iter().map(|p| expand(p)).find(|p| Path::new(p).is_file()).or_else(|| candidates.last().map(|p| expand(p)))
+}
+
+/// The last lines of output across runs (Copy diagnostics shows the last 200).
+pub struct LogRing {
+    lines: VecDeque<String>,
+    cap: usize,
+}
+
+impl LogRing {
+    pub fn new(cap: usize) -> Self {
+        LogRing { lines: VecDeque::with_capacity(cap.min(4096)), cap: cap.max(1) }
+    }
+    pub fn push(&mut self, line: String) {
+        if self.lines.len() == self.cap {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+    pub fn tail(&self, n: usize) -> Vec<String> {
+        self.lines.iter().skip(self.lines.len().saturating_sub(n)).cloned().collect()
+    }
+}
+
+/// The child that is running now, so `cancel` can stop it.
+pub struct Current {
+    pub pid: u32,
+    /// The `restreet` subcommand (`setup`, `play`, ...).
+    pub cmd: String,
+    pub cancelled: Arc<AtomicBool>,
+    /// For `play`: the game window is open (stage `game`). Before that (save card, warm-up) nothing is on screen.
+    pub game_open: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ErrorInfo {
+    pub code: String,
+    pub text: String,
+}
+
+/// What a run of the `restreet` command came to.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Outcome {
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub cancelled: bool,
+    /// The data of the last `result` event.
+    pub result: Option<Value>,
+    /// The last `error` event.
+    pub error: Option<ErrorInfo>,
+    /// The full output of this run, written by the launcher.
+    pub log_path: Option<String>,
+    /// A `.log` path the command itself printed (the game's crash log for `play`).
+    pub mentioned_log: Option<String>,
+    /// The last lines of this run, for messages.
+    pub tail: Vec<String>,
+}
+
+const TAIL: usize = 40;
+const KEEP_LOGS: usize = 40;
+
+fn stamp() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn open_log(dir: &Path, cmd: &str) -> Option<(PathBuf, std::fs::File)> {
+    std::fs::create_dir_all(dir).ok()?;
+    prune_logs(dir);
+    let safe: String = cmd.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = dir.join(format!("launcher-{}-{safe}.log", stamp()));
+    let file = std::fs::File::create(&path).ok()?;
+    Some((path, file))
+}
+
+fn prune_logs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut logs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("launcher-") && n.ends_with(".log")))
+        .collect();
+    if logs.len() < KEEP_LOGS {
+        return;
+    }
+    logs.sort();
+    for old in &logs[..logs.len() + 1 - KEEP_LOGS] {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+async fn pump<R: AsyncRead + Unpin>(reader: R, is_err: bool, tx: mpsc::UnboundedSender<(bool, String)>) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                if tx.send((is_err, line)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Shared pieces a run needs from the app state.
+pub struct Runner<'a> {
+    pub host: &'a dyn Host,
+    pub ring: &'a Mutex<LogRing>,
+    pub current: &'a Mutex<Option<Current>>,
+    pub last_log: &'a Mutex<Option<PathBuf>>,
+}
+
+impl Runner<'_> {
+    /// Runs `restreet <args>` to the end, sending each event to `sink`. Only one run at a time is expected
+    /// (the caller holds the job lock); `cancel` kills it.
+    pub async fn run(&self, restreet: &Restreet, args: &[String], sink: &(dyn Fn(Event) + Send + Sync)) -> Result<Outcome, String> {
+        let data = self.host.data_dir();
+        std::fs::create_dir_all(&data).map_err(|e| format!("Cannot create {}: {e}", data.display()))?;
+        let cmd_name = args.first().cloned().unwrap_or_default();
+        let log = open_log(&data.join("logs"), &cmd_name);
+        let (log_path, mut log_file) = match log {
+            Some((p, f)) => (Some(p), Some(std::io::BufWriter::new(f))),
+            None => (None, None),
+        };
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(f, "$ {} {} {}", restreet.python.display(), restreet.script.display(), args.join(" "));
+        }
+        *self.last_log.lock().unwrap() = log_path.clone();
+
+        let mut std_cmd = std::process::Command::new(&restreet.python);
+        std_cmd
+            .arg(&restreet.script)
+            .args(args)
+            .current_dir(&data)
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH")
+            .envs(restreet.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        self.host.prepare_child(&mut std_cmd);
+        let mut cmd = tokio::process::Command::from(std_cmd);
+        cmd.kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| format!("Could not start ReStreet ({}): {e}", restreet.python.display()))?;
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let game_open = Arc::new(AtomicBool::new(false));
+        if let Some(pid) = child.id() {
+            *self.current.lock().unwrap() =
+                Some(Current { pid, cmd: cmd_name.clone(), cancelled: cancelled.clone(), game_open: game_open.clone() });
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        if let Some(out) = child.stdout.take() {
+            tokio::spawn(pump(out, false, tx.clone()));
+        }
+        if let Some(err) = child.stderr.take() {
+            tokio::spawn(pump(err, true, tx.clone()));
+        }
+        drop(tx);
+
+        let mut outcome = Outcome { log_path: log_path.as_ref().map(|p| p.display().to_string()), ..Default::default() };
+        let mut done: Option<bool> = None;
+        let mut tail: VecDeque<String> = VecDeque::with_capacity(TAIL);
+        while let Some((is_err, line)) = rx.recv().await {
+            if let Some(f) = log_file.as_mut() {
+                let _ = writeln!(f, "{}{line}", if is_err { "! " } else { "" });
+                let _ = f.flush(); // readable while the command runs (Show log), and kept if the launcher dies
+            }
+            self.ring.lock().unwrap().push(line.clone());
+            let Some(mut event) = parse_line(&line) else { continue };
+            if matches!(&event, Event::Stage { name, .. } if name == "game") {
+                game_open.store(true, Ordering::SeqCst);
+            }
+            if is_err {
+                if let Event::Log { level, .. } = &mut event {
+                    if level.as_str() == "info" {
+                        *level = "warn".into();
+                    }
+                }
+            }
+            match &event {
+                Event::Log { text, .. } => {
+                    if tail.len() == TAIL {
+                        tail.pop_front();
+                    }
+                    tail.push_back(text.clone());
+                    if let Some(p) = find_log_path(text) {
+                        outcome.mentioned_log = Some(p);
+                    }
+                }
+                Event::Error { code, text } => {
+                    if let Some(p) = find_log_path(text) {
+                        outcome.mentioned_log = Some(p);
+                    }
+                    outcome.error = Some(ErrorInfo { code: code.clone(), text: text.clone() })
+                }
+                Event::Result { data } => {
+                    // `play`: the game's own log of this run, else the whole output's log.
+                    if let Some(p) = ["game_log", "log"].iter().find_map(|k| data.get(*k).and_then(Value::as_str)) {
+                        outcome.mentioned_log = Some(p.to_string());
+                    }
+                    outcome.result = Some(data.clone())
+                }
+                Event::Done { ok } => done = Some(*ok),
+                _ => {}
+            }
+            sink(event);
+        }
+
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+        *self.current.lock().unwrap() = None;
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(f, "[exit: {status}]");
+            let _ = f.flush();
+        }
+        outcome.exit_code = status.code();
+        outcome.cancelled = cancelled.load(Ordering::SeqCst);
+        // `done` decides when the command sends it; a non-zero exit always means failure.
+        outcome.ok = !outcome.cancelled && status.success() && done.unwrap_or(true);
+        outcome.tail = tail.into_iter().collect();
+        Ok(outcome)
+    }
+}
+
+/// Stops the running child, if any. Returns whether there was one.
+pub fn cancel(host: &dyn Host, current: &Mutex<Option<Current>>) -> bool {
+    let guard = current.lock().unwrap();
+    match guard.as_ref() {
+        Some(c) => {
+            c.cancelled.store(true, Ordering::SeqCst);
+            host.kill_tree(c.pid);
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stage() {
+        assert_eq!(
+            parse_line(r#"{"event": "stage", "name": "translate", "index": 2, "count": 5}"#),
+            Some(Event::Stage { name: "translate".into(), index: Some(2), count: Some(5), label: None, skipped: false })
+        );
+    }
+
+    #[test]
+    fn skipped_stage() {
+        assert_eq!(
+            parse_line(r#"{"event":"stage","name":"extract","index":2,"count":5,"skipped":true}"#),
+            Some(Event::Stage { name: "extract".into(), index: Some(2), count: Some(5), label: None, skipped: true })
+        );
+    }
+
+    #[test]
+    fn stage_with_missing_fields_and_label() {
+        assert_eq!(
+            parse_line(r#"{"event":"stage","label":"Compiling"}"#),
+            Some(Event::Stage { name: "working".into(), index: None, count: None, label: Some("Compiling".into()), skipped: false })
+        );
+    }
+
+    #[test]
+    fn progress() {
+        assert_eq!(parse_line(r#"{"event":"progress","done":120,"total":400}"#), Some(Event::Progress { done: 120, total: Some(400) }));
+        assert_eq!(parse_line(r#"{"event":"progress","done":3.0}"#), Some(Event::Progress { done: 3, total: None }));
+        // No `done`: not a usable progress event.
+        assert_eq!(parse_line(r#"{"event":"progress","total":4}"#), None);
+        assert_eq!(parse_line(r#"{"event":"progress","done":-1}"#), None);
+    }
+
+    #[test]
+    fn log_and_error() {
+        assert_eq!(parse_line(r#"{"event":"log","level":"warn","text":"hot"}"#), Some(log("warn", "hot")));
+        assert_eq!(parse_line(r#"{"event":"log","text":"x"}"#), Some(log("info", "x")));
+        assert_eq!(
+            parse_line(r#"{"event":"error","code":"wrong_disc","text":"This is not SLES-53797"}"#),
+            Some(Event::Error { code: "wrong_disc".into(), text: "This is not SLES-53797".into() })
+        );
+        assert_eq!(parse_line(r#"{"event":"error"}"#), Some(Event::Error { code: "error".into(), text: "error".into() }));
+    }
+
+    #[test]
+    fn done() {
+        assert_eq!(parse_line(r#"{"event":"done","ok":true}"#), Some(Event::Done { ok: true }));
+        assert_eq!(parse_line(r#"{"event":"done","ok":false}"#), Some(Event::Done { ok: false }));
+        assert_eq!(parse_line(r#"{"event":"done"}"#), Some(Event::Done { ok: false }));
+    }
+
+    #[test]
+    fn result_keeps_fields_without_event() {
+        let line = r#"{"event":"result","items":[{"id":"clang","ok":false,"label":"Compiler","fix":"xcode-select"}]}"#;
+        let Some(Event::Result { data }) = parse_line(line) else { panic!("not a result") };
+        assert_eq!(data, json!({"items":[{"id":"clang","ok":false,"label":"Compiler","fix":"xcode-select"}]}));
+        let Some(Event::Result { data }) = parse_line(r#"{"event":"result","data":{"tag":"v1.0.0"}}"#) else { panic!() };
+        assert_eq!(data, json!({"tag":"v1.0.0"}));
+    }
+
+    #[test]
+    fn unknown_events_and_fields_are_ignored() {
+        assert_eq!(parse_line(r#"{"event":"telemetry","x":1}"#), None);
+        assert_eq!(parse_line(r#"{"event":"done","ok":true,"extra":[1,2]}"#), Some(Event::Done { ok: true }));
+    }
+
+    #[test]
+    fn non_json_becomes_log() {
+        assert_eq!(parse_line("+ cmake --build build"), Some(log("info", "+ cmake --build build")));
+        assert_eq!(parse_line("{not json"), Some(log("info", "{not json")));
+        assert_eq!(parse_line("[1,2]"), Some(log("info", "[1,2]")));
+        assert_eq!(parse_line(r#"{"no_event":1}"#), Some(log("info", r#"{"no_event":1}"#)));
+        assert_eq!(parse_line("   "), None);
+        assert_eq!(parse_line("line\r\n"), Some(log("info", "line")));
+    }
+
+    #[test]
+    fn event_serializes_like_the_command() {
+        let v = serde_json::to_value(Event::Stage { name: "disc".into(), index: Some(1), count: Some(5), label: None, skipped: false }).unwrap();
+        assert_eq!(v, json!({"event":"stage","name":"disc","index":1,"count":5}));
+        let v = serde_json::to_value(Event::Stage { name: "extract".into(), index: None, count: None, label: None, skipped: true }).unwrap();
+        assert_eq!(v, json!({"event":"stage","name":"extract","skipped":true}));
+        let v = serde_json::to_value(Event::Done { ok: true }).unwrap();
+        assert_eq!(v, json!({"event":"done","ok":true}));
+    }
+
+    #[test]
+    fn log_path_in_text() {
+        let text = "The game stopped (code 139). Log: /Users/a/Library/Application Support/ReStreet/logs/x.log";
+        assert_eq!(
+            log_path_candidates(text),
+            vec!["/Users/a/Library/Application Support/ReStreet/logs/x.log".to_string()]
+        );
+        assert_eq!(log_path_candidates("crash log: /tmp/restreet/crash-1.log."), vec!["/tmp/restreet/crash-1.log"]);
+        assert_eq!(log_path_candidates("see ~/logs/a.log, then retry"), vec!["~/logs/a.log"]);
+        assert_eq!(log_path_candidates("a /b c /d/x.log"), vec!["/b c /d/x.log", "/d/x.log"]);
+        assert!(log_path_candidates("nothing here").is_empty());
+        assert!(log_path_candidates("/a/b.logger").is_empty());
+        // None of these exist: the shortest is kept.
+        assert_eq!(find_log_path("x /no such/dir /nope/y.log").as_deref(), Some("/nope/y.log"));
+    }
+
+    #[test]
+    fn ring_keeps_the_last_lines() {
+        let mut r = LogRing::new(3);
+        for i in 0..5 {
+            r.push(i.to_string());
+        }
+        assert_eq!(r.tail(10), vec!["2", "3", "4"]);
+        assert_eq!(r.tail(2), vec!["3", "4"]);
+    }
+}

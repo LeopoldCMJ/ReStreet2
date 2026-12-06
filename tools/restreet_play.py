@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ReStreet launcher: prepare once, then play.
 
-On every start it makes sure, in DATA_DIR (default ~/.local/share/restreet):
+On every start it makes sure, in DATA_DIR (default: the data folder of tools/paths.py):
   1. layers/  two FE.VIV override layers built from the player's extracted disc
        setup: Options list without Save / Load and save prompts (options_list_autosave.py)
        play:  the same, plus PAL60 applied whenever the main menu loads (main_menu_applies_pal60.py)
@@ -178,7 +178,8 @@ def main(argv=None) -> int:
     ap.add_argument("--exe", required=True); ap.add_argument("--elf", required=True)
     ap.add_argument("--disc", required=True, help="extracted disc folder (read only)")
     ap.add_argument("--cwd", required=True, help="runtime root directory")
-    ap.add_argument("--data-dir", default="~/.local/share/restreet")
+    import paths  # the data folder (tools/paths.py), read only now: importing it may move the old one
+    ap.add_argument("--data-dir", default=str(paths.HOME))
     ap.add_argument("--gpu-lock", default="",
                     help="shared GPU lock, so the game never runs at the same time as a runner job ('' to skip)")
     ap.add_argument("--frames", type=int, help="stop after N frames (tests)")

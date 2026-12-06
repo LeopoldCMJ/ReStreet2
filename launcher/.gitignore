@@ -1,0 +1,6 @@
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+# Filled by scripts/fetch_python.sh, fetch_sdl2.sh, stage_restreet.sh; copied into the app by make_dmg.sh
+resources/
+dist/

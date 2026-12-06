@@ -409,7 +409,8 @@ def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description=main.__doc__)
     ap.add_argument("out", type=Path, help="PNG to write")
-    ap.add_argument("--layer", type=Path, default=Path("~/.local/share/restreet/layers/play"))
+    import paths
+    ap.add_argument("--layer", type=Path, default=paths.HOME / "layers" / "play")
     a = ap.parse_args(argv)
     from PIL import Image
     import ssh_decode

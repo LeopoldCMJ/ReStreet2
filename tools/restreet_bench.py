@@ -151,7 +151,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("--exe", "--elf", "--disc", "--cwd"):
         ap.add_argument(name, required=True)
-    ap.add_argument("--data-dir", default="~/.local/share/restreet")
+    import paths
+    ap.add_argument("--data-dir", default=str(paths.HOME))
     ap.add_argument("--scale", type=int, default=3, help="inner resolution (1 to 4, default 3: about 1080 lines)")
     ap.add_argument("--renderers", default="classic,gpu")
     ap.add_argument("--measure", type=int, default=3000, help="frames measured (default 3000: 50 seconds)")

@@ -399,11 +399,13 @@ def build(base: Path, mods: Path, output: Path, skip=frozenset()) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mods", type=Path, help="folder containing NAME/mod.json packs (with --check, one pack also works)")
-    ap.add_argument("--base-layer", type=Path, default=Path("~/.local/share/restreet/layers/play"),
-                    help="existing layer directory (default: the launcher's)")
+    ap.add_argument("--base-layer", type=Path, help="existing layer directory (default: the launcher's)")
     ap.add_argument("--out", type=Path, help="merged output layer directory")
     ap.add_argument("--check", action="store_true", help="only report what is wrong with the packs, in words")
     args = ap.parse_args(argv)
+    if args.base_layer is None:
+        import paths  # the data folder, read only when needed: importing it may move the old one
+        args.base_layer = paths.HOME / "layers" / "play"
     if bool(args.out) == args.check:
         ap.error("give either --out or --check")
     try:
