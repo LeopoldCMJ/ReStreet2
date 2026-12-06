@@ -125,7 +125,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for cmd in ("show", "export"):
         p = sub.add_parser(cmd)
-        p.add_argument("--layer", type=Path, default=Path("~/.local/share/restreet/layers/play"))
+        import paths
+        p.add_argument("--layer", type=Path, default=paths.HOME / "layers" / "play")
         if cmd == "show":
             p.add_argument("table"); p.add_argument("--id", type=int)
         else:

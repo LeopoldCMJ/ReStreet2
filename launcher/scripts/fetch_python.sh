@@ -1,0 +1,73 @@
+#!/bin/sh
+# A standalone Python for the app bundle (goal 1: nothing to install by hand except Apple's compiler).
+# python-build-standalone, aarch64-apple-darwin, "install_only" flavour, checked against the release's SHA256SUMS,
+# then numpy, Pillow, cmake and ninja installed into it. Result: launcher/resources/python (bin/python3, bin/cmake, bin/ninja).
+#
+#   sh scripts/fetch_python.sh            # pinned version below
+#   PBS_DATE=... PY_VERSION=... sh scripts/fetch_python.sh
+set -eu
+
+PBS_DATE="${PBS_DATE:-20241016}"
+PY_VERSION="${PY_VERSION:-3.12.7}"
+TRIPLE="aarch64-apple-darwin"
+NAME="cpython-${PY_VERSION}+${PBS_DATE}-${TRIPLE}-install_only.tar.gz"
+BASE="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_DATE}"
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+out="$here/resources/python"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+[ "$(uname -s)" = Darwin ] || { echo "fetch_python.sh: run this on a Mac" >&2; exit 1; }
+
+echo "Python $PY_VERSION ($PBS_DATE) for $TRIPLE"
+curl -fL --retry 3 -o "$work/$NAME" "$BASE/$(printf %s "$NAME" | sed 's/+/%2B/')"
+if [ -n "${PY_SHA256:-}" ]; then
+    want="$PY_SHA256"
+else
+    curl -fsL --retry 3 -o "$work/SHA256SUMS" "$BASE/SHA256SUMS" || { echo "no SHA256SUMS in that release: pass PY_SHA256=<sha256>" >&2; exit 1; }
+    want="$(awk -v n="$NAME" '$2 == n || $2 == "*"n { print $1 }' "$work/SHA256SUMS")"
+fi
+got="$(shasum -a 256 "$work/$NAME" | awk '{print $1}')"
+[ -n "$want" ] && [ "$want" = "$got" ] || { echo "SHA-256 mismatch for $NAME: expected '$want', got $got" >&2; exit 1; }
+
+rm -rf "$out"
+mkdir -p "$work/x"
+tar -xzf "$work/$NAME" -C "$work/x"
+mv "$work/x/python" "$out"
+py="$out/bin/python3"
+
+# What the restreet command needs from Python (README: numpy, Pillow) and the build tools it calls (cmake, ninja).
+"$py" -m pip install --no-cache-dir --disable-pip-version-check --no-warn-script-location numpy pillow cmake ninja
+
+# Console scripts (bin/cmake, bin/ninja, bin/pip...) were written with this machine's absolute path to python3.
+# Make them find the python3 next to them wherever the app is, with the usual sh/python polyglot first lines.
+for f in "$out"/bin/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    [ "$(head -c 2 "$f" 2>/dev/null || true)" = "#!" ] || continue
+    if head -n 2 "$f" | tail -n 1 | grep -q "^'''exec'"; then
+        skip=4      # already pip's sh/python form (used for long paths), with an absolute path in it
+    elif head -n 1 "$f" | grep -q "python"; then
+        skip=2
+    else
+        continue
+    fi
+    tmp="$f.new"
+    {
+        echo '#!/bin/sh'
+        echo "'''exec' \"\$(dirname -- \"\$0\")/python3\" \"\$0\" \"\$@\""
+        echo "' '''"
+        tail -n +"$skip" "$f"
+    } > "$tmp"
+    chmod 755 "$tmp"
+    mv "$tmp" "$f"
+done
+
+# Smaller bundle: the test suite and IDLE/Tk are never used.
+rm -rf "$out"/lib/python3.*/test "$out"/lib/python3.*/idlelib "$out"/lib/python3.*/tkinter "$out"/lib/tcl* "$out"/lib/tk* "$out"/lib/itcl* 2>/dev/null || true
+find "$out" -name '__pycache__' -path '*/test*' -prune -exec rm -rf {} + 2>/dev/null || true
+
+"$py" -c "import numpy, PIL, sys; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
+"$out/bin/cmake" --version | head -n 1
+"$out/bin/ninja" --version
+du -sh "$out"

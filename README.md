@@ -20,6 +20,10 @@ C++ on your computer, and compiles it with the engine in this repository. See [L
 ./restreet play
 ```
 
+Your disc, save card, mods and logs live in `~/.local/share/restreet` (macOS: `~/Library/Application Support/ReStreet`, where an older
+`~/.local/share/restreet` is moved once; `RESTREET_DATA` picks another folder). Programs such as a launcher use `./restreet ... --json`
+([docs/json-protocol.md](docs/json-protocol.md)).
+
 A graphics chip with Vulkan (Metal on a Mac) is required; AVX2 is used where the processor has it. It is tuned for laptops with integrated graphics; it has been tried on one machine
 (Intel Core Ultra 7 155H, Arc), so reports from others are welcome.
 
@@ -62,7 +66,7 @@ together from match to match. No server: the code is the host's address, and the
 | `engine/` | the PS2 runtime, recompiler and window (modified MIT code, [ORIGIN.md](engine/ORIGIN.md)) |
 | `game/` | what is particular to this game: code changes, hooks |
 | `tools/` | disc, menu, mod and SDK tools |
-| `docs/` | [SDK](docs/sdk.md), [mods](docs/installing-mods.md), [how it works](docs/how-it-works.md), [online](docs/online.md) |
+| `docs/` | [SDK](docs/sdk.md), [mods](docs/installing-mods.md), [how it works](docs/how-it-works.md), [online](docs/online.md), [JSON lines](docs/json-protocol.md) |
 | `CONTRIBUTING.md` | how to change things, and the rules (for people and coding agents) |
 
 Known gaps: online play between real computers is untested, other discs and systems, career mode beyond short tests, long sessions on hot laptops. See the issues.

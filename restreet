@@ -8,15 +8,28 @@
   ./restreet play [options]      play (options: ./restreet play --help)
   ./restreet bench [--scale 3]   how smoothly a match plays here, with the classic and the GPU renderer (about 4 minutes)
   ./restreet mods                check the installed mods
-  ./restreet mod-add NAME|GIT-URL|FOLDER   install a mod (names: game/mods.json)
+  ./restreet mod-add NAME|GIT-URL|FOLDER|ZIP   install a mod (names: game/mods.json)
+  ./restreet mod-switch FOLDER on|off          turn an installed mod on or off (as the game's Mods page does)
   ./restreet sdk ...             make mods (./restreet sdk --help, docs/sdk.md)
   ./restreet remaster --model REALESRGAN.pth   upscaled textures from your disc
+  ./restreet check-disc GAME.iso is it the supported disc
+  ./restreet version             this version, Python and system
   ./restreet test                the tests that need no game
 
-Your files live in ~/.local/share/restreet (RESTREET_HOME): disc, save card, mods. Nothing of the game is ever part of this repository.
+--json (doctor, setup, build, mods, mod-add, mod-switch, check-disc, version, play): one JSON object per line on stdout, for the
+launcher (docs/json-protocol.md).
+
+Your files live in the data folder: RESTREET_DATA, else RESTREET_HOME, else ~/Library/Application Support/ReStreet on macOS and
+~/.local/share/restreet elsewhere: disc, save card, mods, logs. Nothing of the game is ever part of this repository.
 """
-import hashlib, json, os, shutil, subprocess, sys
+import hashlib, json, os, platform, re, shutil, signal, subprocess, sys, threading, time, zipfile
+from collections import deque
 from pathlib import Path
+
+JSON_COMMANDS = {"doctor", "setup", "build", "mods", "mod-add", "mod-switch", "check-disc", "version", "play"}
+JSON = len(sys.argv) > 2 and sys.argv[1] in JSON_COMMANDS and "--json" in sys.argv[2:]
+if JSON or os.environ.get("RESTREET_DATA"):  # the source may be a read-only app bundle: no __pycache__ in it
+    sys.dont_write_bytecode = True; os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -30,79 +43,177 @@ def cpu_flags():
 
 
 PY = [sys.executable]
+NINJA = re.compile(r"^\[(\d+)/(\d+)\] ")
 
 
-def run(*argv, **kw):
-    print("+", " ".join(map(str, argv)), flush=True)
-    subprocess.run([*map(str, argv)], check=True, **kw)
+# --- output: words for people, or JSON lines for the launcher (docs/json-protocol.md) ---
+
+def emit(event, **kw):
+    if JSON: print(json.dumps({"event": event, **kw}), flush=True)
+
+
+def say(text, level="info"):
+    if JSON: emit("log", level=level, text=text)
+    else: print(text, flush=True)
+
+
+class Failure(Exception):
+    def __init__(self, code, text):
+        super().__init__(text); self.code = code
+
+
+def stage(name, stages, skipped=False):
+    emit("stage", name=name, index=stages.index(name) + 1, count=len(stages), **({"skipped": True} if skipped else {}))
+
+
+def run(*argv, quiet=False, **kw):
+    """A child process. With --json its output becomes log lines (ninja's [n/m] lines progress); quiet output is shown only if it fails."""
+    argv = [*map(str, argv)]
+    if not JSON:
+        print("+", " ".join(argv), flush=True)
+        subprocess.run(argv, check=True, stdout=subprocess.DEVNULL if quiet else None, **kw); return
+    emit("log", level="info", text="+ " + " ".join(argv))
+    tail = deque(maxlen=40)
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **kw)
+    try:
+        for line in p.stdout:
+            line = line.rstrip("\n")
+            if m := NINJA.match(line): emit("progress", done=int(m[1]), total=int(m[2]))
+            elif quiet: tail.append(line)
+            elif line.strip(): say(line)
+    except BaseException:
+        p.kill(); p.wait(); raise
+    if p.wait():
+        for line in tail: say(line, "error")
+        raise subprocess.CalledProcessError(p.returncode, argv)
 
 
 def disc_kind():
-    return next(iter(json.loads((ROOT / "game" / "discs.json").read_text()).values()))
+    return next(iter(json.loads((ROOT / "game" / "discs.json").read_text()).items()))
+
+
+# --- doctor ---
+
+def requirements():
+    """Each thing the build needs: id, ok, label, fix (xcode-select: the Command Line Tools; bundled: the macOS launcher ships it)."""
+    mac = sys.platform == "darwin"
+    has = lambda *cmd: subprocess.run(cmd, capture_output=True).returncode == 0
+    items = [("python", sys.version_info >= (3, 11), "Python 3.11 or newer", "bundled" if mac else None),
+             ("compiler", bool(shutil.which("clang++")) and (not mac or has("xcode-select", "-p")), "clang++: compiler (also used while playing)",
+              "xcode-select" if mac else None)]
+    for tool, why in (("cmake", "build"), ("ninja", "build"), ("curl", "fetches wgpu-native"), ("unzip", "unpacks it")):
+        items.append((tool, bool(shutil.which(tool)), f"{tool}: {why}", "bundled" if mac and tool in ("cmake", "ninja") else None))
+    for module, name in (("numpy", "numpy"), ("PIL", "Pillow")):
+        try: __import__(module); ok = True
+        except ImportError: ok = False
+        items.append((name.lower(), ok, f"Python package {name}", "bundled" if mac else None))
+    sdl = bool(shutil.which("sdl2-config")) or (bool(shutil.which("pkg-config")) and has("pkg-config", "--exists", "sdl2")) or (ROOT / "engine/third_party/sdl2").is_dir() \
+        or any(os.environ.get(v) and Path(os.environ[v]).exists() for v in ("SDL2_DIR", "RESTREET_SDL2"))  # the launcher's bundled SDL2
+    items.append(("sdl2", sdl, "SDL2 development files", "bundled" if mac else None))
+    items.append(("platform", sys.platform in ("linux", "darwin"), "Linux or macOS (Windows is not supported by this launcher yet)", None))
+    return [{"id": i, "ok": ok, "label": label, "fix": fix} for i, ok, label, fix in items]
 
 
 def doctor():
-    problems = []
-    if sys.version_info < (3, 11): problems.append("Python 3.11 or newer")
-    for tool, why in (("clang++", "compiler (also used while playing)"), ("cmake", "build"), ("ninja", "build"),
-                      ("curl", "fetches wgpu-native"), ("unzip", "unpacks it")):
-        if not shutil.which(tool): problems.append(f"{tool}: {why}")
-    for module in ("numpy", "PIL"):
-        try: __import__(module)
-        except ImportError: problems.append(f"Python package {'Pillow' if module == 'PIL' else module}")
-    if not shutil.which("sdl2-config") and subprocess.run(["pkg-config", "--exists", "sdl2"], capture_output=True).returncode: problems.append("SDL2 development files")
-    if sys.platform not in ("linux", "darwin"): problems.append("Linux or macOS (Windows is not supported by this launcher yet)")
+    items = requirements()
+    problems = [i["label"] for i in items if not i["ok"]]
+    import speed_hints
+    if JSON:
+        emit("result", ok=not problems, items=items, hints=[{"what": h.what, "why": h.why, "fix": h.fix} for h in speed_hints.hints()])
+        if problems: raise Failure("missing_requirements", "Missing: " + "; ".join(problems))
+        return 0
     if sys.platform == "darwin" and problems:
         problems.append("on macOS: xcode-select --install, then brew install cmake ninja sdl2 pkg-config python, then python3 -m venv .venv && . .venv/bin/activate && pip install numpy pillow")
     print("\n".join(["Missing:"] + [f"  - {p}" for p in problems]) if problems else "Everything needed is here.")
-    import speed_hints
     if hints := speed_hints.report(): print(hints)
     return 1 if problems else 0
 
 
+# --- disc ---
+
 def check_disc(iso):
-    kind = disc_kind(); h = hashlib.sha256(); size = iso.stat().st_size
+    """SHA-256 of the image, with progress every 2%; Failure wrong_disc unless it is the supported disc."""
+    iso = Path(iso).expanduser()
+    if not iso.is_file(): raise Failure("no_file", f"{iso}: no such file")
+    disc_id, kind = disc_kind(); h = hashlib.sha256(); size = iso.stat().st_size; done = shown = 0
     with iso.open("rb") as f:
-        while block := f.read(1 << 22): h.update(block)
+        while block := f.read(1 << 22):
+            h.update(block); done += len(block)
+            if done * 50 // max(size, 1) != shown or done == size: shown = done * 50 // max(size, 1); emit("progress", done=done, total=size)
     if h.hexdigest() != kind["iso_sha256"]:
-        sys.exit(f"{iso.name}: not the supported disc image ({kind['name']}, SHA-256 {kind['iso_sha256'][:16]}...; this one is {h.hexdigest()[:16]}..., {size} bytes).\n"
-                 "Only a plain 2048-byte .iso of the PAL disc works. Make it from your own disc.")
+        raise Failure("wrong_disc", f"{iso.name}: not the supported disc image ({kind['name']}, SHA-256 {kind['iso_sha256'][:16]}...; this one is {h.hexdigest()[:16]}..., {size} bytes).\n"
+                      "Only a plain 2048-byte .iso of the PAL disc works. Make it from your own disc.")
+    return {"disc": disc_id, "name": kind["name"], "sha256": h.hexdigest(), "size": size}
+
+
+def check_disc_command(iso):
+    r = check_disc(iso)
+    emit("result", **r)
+    if not JSON: print(f"{Path(iso).name}: {r['disc']} {r['name']}, the supported disc.")
+    return 0
+
+
+# --- setup, build ---
+
+SETUP_STAGES = ("check_disc", "extract", "fetch_wgpu", "translate", "compile")
+BUILD_STAGES = ("translate", "compile")
 
 
 def setup(iso):
-    iso = Path(iso).expanduser().resolve(strict=True)
-    if doctor(): sys.exit(1)
-    check_disc(iso)
-    if not (paths.DISC / "disc_manifest.tsv").is_file():
+    """Each stage is skipped when already done, and an interrupted one starts again cleanly (folders are made aside, then renamed)."""
+    iso = Path(iso).expanduser()
+    if not iso.is_file(): raise Failure("no_file", f"{iso}: no such file")
+    if JSON:
+        if missing := [i["label"] for i in requirements() if not i["ok"]]: raise Failure("missing_requirements", "Missing: " + "; ".join(missing))
+    elif doctor(): sys.exit(1)
+    taken = (paths.DISC / "disc_manifest.tsv").is_file()
+    stage("check_disc", SETUP_STAGES, taken)
+    if not taken: check_disc(iso.resolve())
+    stage("extract", SETUP_STAGES, taken)
+    if not taken:
         tmp = paths.DISC.with_name("disc.new"); shutil.rmtree(tmp, ignore_errors=True); tmp.parent.mkdir(parents=True, exist_ok=True)
-        run(*PY, "-c", "from ps2_disc_toolkit.cli import main; import sys; sys.exit(main(sys.argv[1:]))", "extract", iso, tmp, env={**os.environ, "PYTHONPATH": str(ROOT / "engine" / "tools")})
+        run(*PY, "-c", "from ps2_disc_toolkit.cli import main; import sys; sys.exit(main(sys.argv[1:]))", "extract", iso.resolve(), tmp, env={**os.environ, "PYTHONPATH": str(ROOT / "engine" / "tools")})
+        shutil.rmtree(paths.DISC, ignore_errors=True)  # a folder without manifest is not a finished one
         os.replace(tmp, paths.DISC)
-    if not (ROOT / "engine/third_party/wgpu-native/lib/libwgpu_native.a").is_file(): run("sh", ROOT / "engine/scripts/fetch_wgpu.sh")
-    build()
-    print("Ready. Play with:  ./restreet play")
+    fetched = (paths.WGPU / "lib/libwgpu_native.a").is_file()
+    stage("fetch_wgpu", SETUP_STAGES, fetched)
+    if not fetched:
+        tmp = paths.WGPU.with_name(paths.WGPU.name + ".new"); shutil.rmtree(tmp, ignore_errors=True); tmp.parent.mkdir(parents=True, exist_ok=True)
+        downloads = {"FETCH_DOWNLOADS": str(paths.HOME / "downloads")} if os.environ.get("RESTREET_DATA") else {}
+        run("sh", ROOT / "engine/scripts/fetch_wgpu.sh", env={**os.environ, "WGPU_DIR": str(tmp), **downloads})
+        shutil.rmtree(paths.WGPU, ignore_errors=True); os.replace(tmp, paths.WGPU)
+    build(SETUP_STAGES)
+    say("Ready. Play with:  ./restreet play")
+    return 0
 
 
 def elf():
-    found = list(paths.DISC.rglob(disc_kind()["elf"]))
-    if not found: sys.exit("Run ./restreet setup GAME.iso first.")
-    if hashlib.sha256(found[0].read_bytes()).hexdigest() != disc_kind()["elf_sha256"]: sys.exit(f"{found[0]} is not the game's program")
+    found = list(paths.DISC.rglob(disc_kind()[1]["elf"]))
+    if not found: raise Failure("not_set_up", "Run ./restreet setup GAME.iso first.")
+    if hashlib.sha256(found[0].read_bytes()).hexdigest() != disc_kind()[1]["elf_sha256"]: raise Failure("wrong_disc", f"{found[0]} is not the game's program")
     return found[0]
 
 
-def build():
+def cmake_configure(out, *extra):
+    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", f"-DPS2_WGPU_DIR={paths.WGPU}", *extra, quiet=True)
+
+
+def build(stages=BUILD_STAGES):
     """The game's program becomes C++ (build/generated, never shared), which is compiled together with the engine."""
     game, jobs = elf(), os.environ.get("JOBS", str(os.cpu_count() or 4))
+    stage("translate", stages)
     tools = paths.BUILD / "tools"
-    run("cmake", "-S", ROOT / "engine", "-B", tools, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", stdout=subprocess.DEVNULL)
+    cmake_configure(tools)
     run("cmake", "--build", tools, "--target", "eerecomp", "-j", jobs)
     h = hashlib.sha256((tools / "eerecomp").read_bytes() + game.read_bytes())
     for name in ("entries.txt", "code-edits.json", "hooks.inc"): h.update((ROOT / "game" / name).read_bytes())
     stamp = paths.GENERATED / "stamp"
     if not stamp.is_file() or stamp.read_text() != h.hexdigest():
         fresh = paths.BUILD / "generated.new"; shutil.rmtree(fresh, ignore_errors=True)
-        run(tools / "eerecomp", game, "--entries", ROOT / "game/entries.txt", "--out", fresh, env={**os.environ, "PS2_TRANSLATED_FBRST_RETURN": "1"}, stdout=subprocess.DEVNULL)
+        run(tools / "eerecomp", game, "--entries", ROOT / "game/entries.txt", "--out", fresh, env={**os.environ, "PS2_TRANSLATED_FBRST_RETURN": "1"}, quiet=True)
         run(*PY, ROOT / "tools/game_edits.py", fresh)
         paths.GENERATED.mkdir(parents=True, exist_ok=True)
+        stamp.unlink(missing_ok=True)  # written again last: a copy stopped half-way is done again on the next run
         new = {p.name for p in fresh.iterdir()}
         for old in paths.GENERATED.iterdir():
             if old.name not in new: old.unlink()
@@ -110,14 +221,17 @@ def build():
             at = paths.GENERATED / p.name
             if not at.is_file() or at.read_bytes() != p.read_bytes(): shutil.copyfile(p, at)
         stamp.write_text(h.hexdigest())
+    elif JSON: say("the game's program is translated already")
+    stage("compile", stages)
     flags, profile = cpu_flags(), paths.BUILD / "game.profdata"
     if profile.is_file(): flags += f" -fprofile-use={profile} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
     compile_game(paths.EXE.parent, flags, jobs)
+    emit("result", exe=str(paths.EXE))
+    return 0
 
 
 def compile_game(out, flags, jobs):
-    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", f"-DPS2_GENERATED={paths.GENERATED}",
-        f"-DCMAKE_CXX_FLAGS={flags}", stdout=subprocess.DEVNULL)
+    cmake_configure(out, f"-DPS2_GENERATED={paths.GENERATED}", f"-DCMAKE_CXX_FLAGS={flags}")
     run("cmake", "--build", out, "--target", "ps2run", "-j", jobs)
 
 
@@ -138,10 +252,39 @@ def tune():
     print("Tuned. (Delete build/game.profdata and run ./restreet build to undo.)")
 
 
+# --- play ---
+
 def play(args):
-    if not paths.EXE.is_file(): sys.exit("Run ./restreet setup GAME.iso first.")
-    return subprocess.run([*PY, str(ROOT / "tools/restreet_play.py"), "--exe", str(paths.EXE), "--elf", str(elf()), "--disc", str(paths.DISC),
-                           "--cwd", str(paths.EXE.parent), "--data-dir", str(paths.HOME), *args]).returncode
+    """The game's exit code. Everything restreet_play.py and the game print also goes to DATA/logs/last-play.log; the game keeps its own
+    log of each window run there too (logs/ps2run_<date>_<time>.log, engine/host/main.cpp)."""
+    if not paths.EXE.is_file(): raise Failure("not_set_up", "Run ./restreet setup GAME.iso first.")
+    cmd = [*PY, str(ROOT / "tools/restreet_play.py"), "--exe", str(paths.EXE), "--elf", str(elf()), "--disc", str(paths.DISC),
+           "--cwd", str(paths.EXE.parent), "--data-dir", str(paths.HOME), *args]
+    paths.LOGS.mkdir(parents=True, exist_ok=True)
+    log_path, lock, started = paths.LOGS / "last-play.log", threading.Lock(), time.time()
+    with log_path.open("w", encoding="utf-8", errors="replace") as log:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1)
+
+        def copy(stream, to, level):
+            for line in stream:
+                with lock:
+                    log.write(line); log.flush()
+                    if JSON: emit("log", level=level, text=line.rstrip("\n"))
+                    else: to.write(line); to.flush()
+        threads = [threading.Thread(target=copy, args=(p.stdout, sys.stdout, "info")), threading.Thread(target=copy, args=(p.stderr, sys.stderr, "warning"))]
+        for t in threads: t.start()
+        try: rc = p.wait()
+        except BaseException:
+            p.terminate(); p.wait(); raise
+        for t in threads: t.join()
+    rc = 128 - rc if rc < 0 else rc  # killed by a signal: the shell's number for it
+    game_log = max((f for f in paths.LOGS.glob("ps2run_*.log") if f.stat().st_mtime >= started - 1), key=lambda f: f.stat().st_mtime, default=None)
+    emit("result", exit_code=rc, log=str(log_path), game_log=game_log and str(game_log))
+    if rc:
+        text = f"The game stopped with code {rc}. Its log: {log_path}" + (f" (and the game's own: {game_log})" if game_log else "")
+        if JSON: emit("error", code="game_failed", text=text)
+        else: print(text, file=sys.stderr)
+    return rc
 
 
 def bench(args):
@@ -150,16 +293,110 @@ def bench(args):
                            "--cwd", str(paths.EXE.parent), "--data-dir", str(paths.HOME), *args]).returncode
 
 
+# --- mods ---
+
+def mods_json():
+    """Every mod folder with its on/off state and what is wrong with it. Off: a folder ending in .off, or turned off in the game's
+    Mods page (DATA/mods.list, which play writes). The check uses the game's files when setup is done, otherwise only the packs."""
+    import restreet_mods
+    folder = paths.HOME / "mods"
+    off, listing = set(), paths.HOME / "mods.list"
+    if listing.is_file():
+        off = {p[1] for p in (l.split("\t") for l in listing.read_text(encoding="utf-8", errors="replace").splitlines()) if len(p) == 3 and p[0] == "0"}
+    dirs = sorted(d for d in folder.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name.casefold() not in restreet_mods.OS_FILES) if folder.is_dir() else []
+    base = paths.HOME / "layers" / "play"
+    if (paths.DISC / "disc_manifest.tsv").is_file():
+        import contextlib, restreet_play
+        with contextlib.redirect_stdout(sys.stderr):  # its progress lines are not ours
+            base = restreet_play.ensure_layer("play", paths.DISC, paths.HOME)
+    r = restreet_mods.check(folder, base if (base / "disc_manifest.tsv").is_file() else None) if dirs else {"packs": [], "errors": [], "warnings": []}
+    mods, by_folder, rest = [], {}, {"errors": [], "warnings": []}
+    for d in dirs:
+        try: meta = json.loads((d / "mod.json").read_text(encoding="utf-8-sig")); meta = meta if isinstance(meta, dict) else {}
+        except (OSError, ValueError): meta = {}
+        m = {"folder": d.name, "name": str(meta.get("name") or d.name), "version": meta.get("version"), "path": str(d),
+             "enabled": not d.name.casefold().endswith(".off") and d.name not in off, "ok": True, "errors": [], "warnings": []}
+        mods.append(m); by_folder[d.name] = m
+    for kind in ("errors", "warnings"):
+        for text in r[kind]:
+            head = re.split(r": | replaces ", text, maxsplit=1)[0]
+            if head in by_folder: by_folder[head][kind].append(text)
+            else: rest[kind].append(text)
+    for m in mods: m["ok"] = not m["errors"]
+    return {"mods": mods, "errors": rest["errors"], "warnings": rest["warnings"], "checked_with_disc": (base / "disc_manifest.tsv").is_file()}
+
+
+def mods_command():
+    r = mods_json()
+    emit("result", **r)
+    if errors := [e for m in r["mods"] if m["enabled"] for e in m["errors"]] + r["errors"]:  # the game does not start with these
+        raise Failure("mod_error", "; ".join(errors))
+    return 0
+
+
 def mod_add(source):
+    """A folder, a .zip, a name of game/mods.json or a Git address; made aside, then renamed, so a failed copy leaves nothing."""
     mods = paths.HOME / "mods"; mods.mkdir(parents=True, exist_ok=True)
     source = json.loads((ROOT / "game/mods.json").read_text()).get(source, source)
     local = Path(source).expanduser()
-    name = local.resolve().name if local.exists() else source.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
-    at = mods / name
-    if at.exists(): sys.exit(f"{at} exists already")
-    if local.exists(): shutil.copytree(local, at, ignore=shutil.ignore_patterns(".git"))
-    else: run("git", "clone", "--depth", "1", source, at)
-    if (at / "setup.py").is_file(): print(f"This mod makes some of its files on your computer. Read {at / 'setup.py'}, then run:\n  python3 {at / 'setup.py'} --restreet {ROOT} --help")
+    if not local.exists() and not re.match(r"^([a-z+]+://|git@)", source): raise Failure("not_found", f"{source}: no such folder or file, and not a known mod name or Git address")
+    tmp = mods / ".adding"; shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        if local.is_file() and zipfile.is_zipfile(local):
+            with zipfile.ZipFile(local) as z: z.extractall(tmp)  # extractall keeps every name inside tmp
+            top = [p for p in tmp.iterdir() if not p.name.startswith(".") and p.name != "__MACOSX"]
+            root = tmp if (tmp / "mod.json").is_file() else top[0] if len(top) == 1 and (top[0] / "mod.json").is_file() else None
+            if root is None: raise Failure("mod_error", f"{local.name}: no mod.json at the top of the zip or in its one folder")
+            name = local.stem if root == tmp else root.name
+        elif local.is_dir():
+            name, root = local.resolve().name, tmp
+            shutil.copytree(local, tmp, ignore=shutil.ignore_patterns(".git"))
+        elif local.exists(): raise Failure("mod_error", f"{local}: a mod is a folder, a .zip or a Git address")
+        else:
+            name, root = source.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"), tmp
+            run("git", "clone", "--depth", "1", source, tmp, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        at = mods / name
+        if at.exists(): raise Failure("mod_exists", f"{at} exists already")
+        os.replace(root, at)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    script = at / "setup.py"
+    emit("result", folder=name, path=str(at), setup_script=str(script) if script.is_file() else None)
+    if script.is_file(): say(f"This mod makes some of its files on your computer. Read {script}, then run:\n  python3 {script} --restreet {ROOT} --help")
+    return 0
+
+
+def mod_switch(folder, state):
+    """On or off in DATA/mods.list, the list the game's Mods page keeps (counts from the next start); a .off folder is renamed when turned on."""
+    import restreet_mods
+    if state not in ("on", "off"): raise Failure("usage", "on or off")
+    mods = paths.HOME / "mods"; at = mods / folder
+    if not (at / "mod.json").is_file(): raise Failure("not_found", f"{at}: no such mod")
+    if folder.casefold().endswith(".off"):
+        if state == "off": emit("result", folder=folder, enabled=False); return 0
+        if (mods / folder[:-4]).exists(): raise Failure("mod_exists", f"{mods / folder[:-4]} exists already")
+        at = at.rename(mods / folder[:-4]); folder = at.name
+    listing = paths.HOME / "mods.list"
+    restreet_mods.switches(mods, listing)  # the list of every mod, as play writes it
+    rows = [l.split("\t") for l in listing.read_text(encoding="utf-8").splitlines()]
+    listing.write_text("".join("\t".join([("1" if state == "on" else "0") if r[1] == folder else r[0], *r[1:]]) + "\n" for r in rows), encoding="utf-8")
+    emit("result", folder=folder, enabled=state == "on")
+    if not JSON: print(f"{folder}: {state}")
+    return 0
+
+
+# --- version ---
+
+def version():
+    v, commit = "dev", None
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        git = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True).stdout.strip()
+        v, commit = git("describe", "--tags", "--always", "--dirty") or "dev", git("rev-parse", "HEAD") or None
+    elif (ROOT / "VERSION").is_file():
+        v = (ROOT / "VERSION").read_text().strip() or "dev"
+    r = {"version": v, "commit": commit, "python": platform.python_version(), "platform": sys.platform, "machine": platform.machine()}
+    emit("result", **r)
+    if not JSON: print(f"ReStreet 2 {v} (Python {r['python']}, {r['platform']} {r['machine']})")
     return 0
 
 
@@ -167,6 +404,7 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__); return 0
     cmd, args = argv[0], argv[1:]
+    if cmd in JSON_COMMANDS: args = [a for a in args if a != "--json"]
     script = lambda name, *extra: subprocess.run([*PY, str(ROOT / "tools" / name), *map(str, extra), *args]).returncode
     if cmd == "doctor": return doctor()
     if cmd == "setup" and len(args) == 1: return setup(args[0])
@@ -174,14 +412,40 @@ def main(argv):
     if cmd == "tune": return tune()
     if cmd == "play": return play(args)
     if cmd == "bench": return bench(args)
-    if cmd == "mods": return script("sdk.py", "check")
+    if cmd == "mods": return mods_command() if JSON else script("sdk.py", "check")
     if cmd == "mod-add" and len(args) == 1: return mod_add(args[0])
+    if cmd == "mod-switch" and len(args) == 2: return mod_switch(*args)
+    if cmd == "check-disc" and len(args) == 1: return check_disc_command(args[0])
+    if cmd == "version": return version()
     if cmd == "sdk": return script("sdk.py")
     if cmd == "remaster": return script("restreet_remaster.py", "--disc", paths.DISC / "layer0", "--data-dir", paths.HOME)
     if cmd == "test": return subprocess.run([*PY, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), *args], cwd=ROOT).returncode
+    if JSON: raise Failure("usage", f"unknown command or arguments: {' '.join(argv)}")
     print(__doc__); return 2
 
 
+def json_main(argv):
+    """--json: exactly one done line ends every run; a failure is an error line (a stable code) before it."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # the launcher stops us: children are stopped too (run, play)
+    rc, error = 1, None
+    try: rc = main(argv)
+    except Failure as e: error = (e.code, str(e))
+    except subprocess.CalledProcessError as e: error = ("failed", f"failed: {e}")
+    except KeyboardInterrupt: error = ("cancelled", "stopped")
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+        error = ("cancelled", "stopped") if rc == 143 else (("failed", str(e.code)) if rc else None)
+    except Exception as e:
+        import traceback
+        emit("log", level="error", text=traceback.format_exc()); error = ("failed", f"{type(e).__name__}: {e}")
+    if error:
+        emit("error", code=error[0], text=error[1]); rc = rc or 1
+    emit("done", ok=rc == 0)
+    return rc
+
+
 if __name__ == "__main__":
+    if JSON: sys.exit(json_main(sys.argv[1:]))
     try: sys.exit(main(sys.argv[1:]))
+    except Failure as e: sys.exit(str(e))
     except subprocess.CalledProcessError as e: sys.exit(f"failed: {e}")

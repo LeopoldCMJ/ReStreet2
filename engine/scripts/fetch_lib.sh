@@ -3,7 +3,7 @@
 #  1. A download is tried again several times with a pause, because GitHub's release servers time out now and then
 #     (HTTP 504) for some players.
 #  2. A file that the player saved by hand into <repo>/downloads/ (under the exact name from the URL) is used instead of
-#     downloading, when its SHA-256 is the expected one.
+#     downloading, when its SHA-256 is the expected one. FETCH_DOWNLOADS names another folder for it (when the source is read-only).
 
 # SHA-256 of a file: sha256sum on Linux, Git Bash and BusyBox, shasum on macOS, Python as the last resort.
 fetch_sha256() {
@@ -19,7 +19,7 @@ fetch_sha256() {
 fetch_download() {
   fd_label=$1; fd_dir=$2; fd_out=$3; fd_url=$4; fd_sha=$5
   fd_name=${fd_url##*/}
-  fd_hand="$here/downloads/$fd_name"
+  fd_hand="${FETCH_DOWNLOADS:-$here/downloads}/$fd_name"
   if [ -f "$fd_hand" ]; then
     if [ "$(fetch_sha256 "$fd_hand")" = "$fd_sha" ] && cp "$fd_hand" "$fd_dir/$fd_out"; then
       echo "$fd_label: using the file you saved by hand: $fd_hand"
@@ -35,7 +35,7 @@ fetch_download() {
   # shellcheck disable=SC2086
   if (cd "$fd_dir" && curl -fL $fd_flags -o "$fd_out" "$fd_url"); then return 0; fi
   rm -f "$fd_dir/$fd_out"
-  fd_show="$here/downloads"
+  fd_show="${FETCH_DOWNLOADS:-$here/downloads}"
   if command -v cygpath > /dev/null; then fd_show=$(cygpath -w "$fd_show"); fi
   echo "$fd_label: download failed: $fd_url" >&2
   echo "  To get it by hand: open that link in a browser, save the file as $fd_name, put it into $fd_show, then run this again (in the app: press Try again)." >&2

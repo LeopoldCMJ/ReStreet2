@@ -1,12 +1,12 @@
 #!/bin/sh
-# Downloads the wgpu-native release for this PC into third_party/wgpu-native and checks its SHA-256 before unpacking.
+# Downloads the wgpu-native release for this PC into third_party/wgpu-native (or $WGPU_DIR) and checks its SHA-256 before unpacking.
 # Another version needs its SHA-256 as the second argument: scripts/fetch_wgpu.sh v30.0.0.1 <sha256>.
 set -e
 pinned=v29.0.1.1
 version=${1:-$pinned}
 sha256=${2:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
-target="$here/third_party/wgpu-native"
+target="${WGPU_DIR:-$here/third_party/wgpu-native}"
 os=$(uname -s | sed "s/Darwin/macos/;s/Linux/linux/;s/MINGW.*/windows/;s/MSYS.*/windows/")
 arch=$(uname -m | sed "s/arm64/aarch64/")
 [ "$os" = windows ] && arch=$arch-gnu

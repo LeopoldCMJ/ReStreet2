@@ -18,7 +18,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--disc", type=Path, required=True)
     ap.add_argument("--model", type=Path, required=True)
-    ap.add_argument("--data-dir", type=Path, default=Path("~/.local/share/restreet"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent)); import paths
+    ap.add_argument("--data-dir", type=Path, default=paths.HOME)
     ap.add_argument("--scale", type=int, choices=(2, 4), default=2)
     a = ap.parse_args()
     data = a.data_dir.expanduser().resolve()

@@ -1,0 +1,15 @@
+{
+  "name": "restreet-launcher",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ReStreet launcher for macOS (Tauri 2). Drives the restreet command; no game logic.",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "sh scripts/make_dmg.sh",
+    "check-ui": "node --check ui/app.js"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.1.0"
+  }
+}

@@ -1,0 +1,526 @@
+//! The commands the page calls (`window.__TAURI__.core.invoke(name, args)`).
+//!
+//! Every one of them drives the `restreet` command through `protocol.rs` or asks `platform` for something;
+//! none of them knows anything about the game. Long commands take a `Channel` (`onEvent` in JS) and stream
+//! the `restreet` events to it in the command's own shape (`{"event": "stage", ...}`).
+
+use crate::platform::{Host, HostInfo, Restreet};
+use crate::protocol::{self, Current, Event, LogRing, Outcome, Runner};
+use crate::settings::Settings;
+use crate::update::{self, UpdateInfo};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::DialogExt;
+
+pub struct AppState {
+    pub host: Arc<dyn Host>,
+    pub ring: Mutex<LogRing>,
+    pub current: Mutex<Option<Current>>,
+    pub last_log: Mutex<Option<PathBuf>>,
+    /// One `restreet` run at a time; others wait their turn.
+    pub job: tokio::sync::Mutex<()>,
+    pub settings: Mutex<Settings>,
+    /// The `version --json` result, read once.
+    pub version: Mutex<Option<Value>>,
+    /// The last `mods --json` list (diagnostics use it without running anything).
+    pub mods: Mutex<Option<Value>>,
+    pub stop_waiting: AtomicBool,
+}
+
+impl AppState {
+    pub fn new(host: Arc<dyn Host>) -> Self {
+        let settings = Settings::load(&host.data_dir());
+        AppState {
+            host,
+            ring: Mutex::new(LogRing::new(2000)),
+            current: Mutex::new(None),
+            last_log: Mutex::new(None),
+            job: tokio::sync::Mutex::new(()),
+            settings: Mutex::new(settings),
+            version: Mutex::new(None),
+            mods: Mutex::new(None),
+            stop_waiting: AtomicBool::new(false),
+        }
+    }
+
+    fn runner(&self) -> Runner<'_> {
+        Runner { host: self.host.as_ref(), ring: &self.ring, current: &self.current, last_log: &self.last_log }
+    }
+
+    fn restreet(&self) -> Result<Restreet, String> {
+        self.host.restreet()
+    }
+
+    /// Runs `restreet <args>` (waiting for any other run to end first).
+    async fn run(&self, args: &[&str], channel: Option<&Channel<Event>>) -> Result<Outcome, String> {
+        let restreet = self.restreet()?;
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let _turn = self.job.lock().await;
+        let sink = |e: Event| {
+            if let Some(c) = channel {
+                let _ = c.send(e);
+            }
+        };
+        self.runner().run(&restreet, &args, &sink).await
+    }
+
+    fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let mut s = self.settings.lock().unwrap();
+        f(&mut s);
+        s.save(&self.host.data_dir())
+    }
+
+    /// The `restreet` release this app carries: the `.restreet-tag` file `scripts/stage_restreet.sh` writes
+    /// into the bundle, else `version --json` (`version`, or `tag`) while developing from a checkout.
+    async fn bundled_tag(&self) -> Option<String> {
+        if let Ok(r) = self.restreet() {
+            let file = std::fs::read_to_string(r.source.join(".restreet-tag")).ok().map(|t| t.trim().to_string());
+            if let Some(tag) = file.filter(|t| !t.is_empty()) {
+                return Some(tag);
+            }
+        }
+        let v = self.version_info().await?;
+        ["version", "tag"].iter().find_map(|k| v.get(*k).and_then(Value::as_str)).map(str::to_string)
+    }
+
+    async fn version_info(&self) -> Option<Value> {
+        let cached = self.version.lock().unwrap().clone();
+        if cached.is_some() {
+            return cached;
+        }
+        let out = self.run(&["version", "--json"], None).await.ok()?;
+        let v = out.result.filter(|_| out.ok)?;
+        *self.version.lock().unwrap() = Some(v.clone());
+        Some(v)
+    }
+
+    /// When the launcher quits: stop setup, build and the rest (setup resumes later), but leave a game
+    /// that is being played running.
+    pub fn kill_running(&self) {
+        self.stop_waiting.store(true, Ordering::SeqCst);
+        let playing = self.current.lock().unwrap().as_ref().is_some_and(|c| c.cmd == "play");
+        if !playing {
+            protocol::cancel(self.host.as_ref(), &self.current);
+        }
+    }
+}
+
+type Res<T> = Result<T, String>;
+
+fn home_relative(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path.starts_with(&home) => format!("~{}", &path[home.len()..]),
+        _ => path.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// App and system check (goals 2, 3)
+
+#[derive(Serialize)]
+pub struct AppInfo {
+    launcher_version: String,
+    data_dir: String,
+    host: HostInfo,
+    bundled: bool,
+    source: Option<String>,
+    restreet_problem: Option<String>,
+    settings: Settings,
+}
+
+#[tauri::command]
+pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
+    let restreet = state.restreet();
+    AppInfo {
+        launcher_version: app.package_info().version.to_string(),
+        data_dir: state.host.data_dir().display().to_string(),
+        host: state.host.info(),
+        bundled: restreet.as_ref().map(|r| r.bundled).unwrap_or(false),
+        source: restreet.as_ref().ok().map(|r| r.source.display().to_string()),
+        restreet_problem: restreet.err(),
+        settings: state.settings.lock().unwrap().clone(),
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct CheckItem {
+    id: String,
+    ok: bool,
+    label: String,
+    /// What the Fix button does: "xcode-select" (install the compiler), or null (no automatic fix).
+    fix: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct CheckReport {
+    ok: bool,
+    items: Vec<CheckItem>,
+    /// Lines of the doctor's own words (speed hints and such), for the details box.
+    notes: Vec<String>,
+}
+
+fn item(id: &str, ok: bool, label: &str, fix: Option<&str>) -> CheckItem {
+    CheckItem { id: id.into(), ok, label: label.into(), fix: fix.map(str::to_string) }
+}
+
+/// `restreet doctor --json`, plus what only the launcher can know (Apple Silicon, the app's own files).
+#[tauri::command]
+pub async fn system_check(state: State<'_, AppState>) -> Res<CheckReport> {
+    let mut items = Vec::new();
+    let info = state.host.info();
+    items.push(item("apple_silicon", info.supported, "A Mac with Apple Silicon (M1 or newer)", None));
+    if let Err(problem) = state.restreet() {
+        items.push(item("restreet", false, &problem, None));
+        return Ok(CheckReport { ok: false, items, notes: vec![] });
+    }
+    let out = state.run(&["doctor", "--json"], None).await?;
+    let mut notes = out.tail.clone();
+    let listed = out.result.as_ref().and_then(|r| r.get("items")).and_then(Value::as_array).cloned();
+    match listed {
+        Some(list) => {
+            for v in list {
+                let get = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+                let Some(id) = get("id") else { continue };
+                let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                items.push(CheckItem { label: get("label").unwrap_or_else(|| id.clone()), id, ok, fix: get("fix") });
+            }
+        }
+        None => {
+            // An older `restreet` without `doctor --json`: one line from its exit code and words.
+            items.push(item("doctor", out.ok, "Everything the build needs", None));
+            if let Some(e) = &out.error {
+                notes.push(e.text.clone());
+            }
+        }
+    }
+    // The compiler check the launcher can always do itself, even if the doctor did not list it.
+    if !items.iter().any(|i| i.fix.as_deref() == Some("xcode-select")) && !state.host.compiler_ready() {
+        items.push(item("compiler", false, "Apple's Command Line Tools (the compiler)", Some("xcode-select")));
+    }
+    let ok = items.iter().all(|i| i.ok);
+    Ok(CheckReport { ok, items, notes })
+}
+
+/// Opens Apple's installer for the Command Line Tools, then waits (up to an hour) until they are there.
+/// Sends `log` events while waiting. Returns whether the compiler is ready.
+#[tauri::command]
+pub async fn install_compiler(state: State<'_, AppState>, on_event: Channel<Event>) -> Res<bool> {
+    if state.host.compiler_ready() {
+        return Ok(true);
+    }
+    state.stop_waiting.store(false, Ordering::SeqCst);
+    state.host.start_compiler_install()?;
+    let _ = on_event.send(Event::Log {
+        level: "info".into(),
+        text: "Apple's installer is open: click Install there and accept. This window waits for it.".into(),
+    });
+    for tick in 0..720u32 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if state.stop_waiting.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if state.host.compiler_ready() {
+            return Ok(true);
+        }
+        if tick % 12 == 11 {
+            let _ = on_event.send(Event::Log { level: "info".into(), text: format!("Still installing ({} min)...", (tick + 1) / 12) });
+        }
+    }
+    Ok(state.host.compiler_ready())
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Disc and setup (goals 4, 5)
+
+/// The native file picker, for `.iso` files. None when the player cancels.
+#[tauri::command]
+pub async fn choose_disc(app: AppHandle) -> Res<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose your FIFA Street 2 disc image (SLES-53797)")
+        .add_filter("Disc image", &["iso"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    Ok(picked.and_then(|p| p.into_path().ok()).map(|p| p.display().to_string()))
+}
+
+/// `restreet check-disc ISO --json`. Remembers the disc when it is the right one.
+#[tauri::command]
+pub async fn check_disc(state: State<'_, AppState>, path: String, on_event: Channel<Event>) -> Res<Outcome> {
+    let out = state.run(&["check-disc", path.as_str(), "--json"], Some(&on_event)).await?;
+    if out.ok {
+        state.update_settings(|s| s.disc = Some(path.clone()))?;
+    }
+    Ok(out)
+}
+
+/// `restreet setup ISO --json`: stages and progress; resumable, so Quit (cancel) then Resume starts it again.
+#[tauri::command]
+pub async fn run_setup(state: State<'_, AppState>, path: Option<String>, on_event: Channel<Event>) -> Res<Outcome> {
+    let disc = path.or_else(|| state.settings.lock().unwrap().disc.clone()).ok_or("Choose your disc image first.")?;
+    state.update_settings(|s| s.disc = Some(disc.clone()))?;
+    let out = state.run(&["setup", disc.as_str(), "--json"], Some(&on_event)).await?;
+    if out.ok {
+        let tag = state.bundled_tag().await;
+        state.update_settings(|s| {
+            s.setup_done = true;
+            s.restreet_tag = tag;
+        })?;
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+pub struct RebuildInfo {
+    needed: bool,
+    built_with: Option<String>,
+    bundled: Option<String>,
+}
+
+/// After an update of the app: the game was built with another `restreet` release than the one inside.
+#[tauri::command]
+pub async fn rebuild_needed(state: State<'_, AppState>) -> Res<RebuildInfo> {
+    let (done, built_with) = {
+        let s = state.settings.lock().unwrap();
+        (s.setup_done, s.restreet_tag.clone())
+    };
+    let bundled = state.bundled_tag().await;
+    let needed = done && bundled.is_some() && built_with != bundled;
+    Ok(RebuildInfo { needed, built_with, bundled })
+}
+
+/// `restreet build --json` (after an update), with stages and progress like setup.
+#[tauri::command]
+pub async fn run_build(state: State<'_, AppState>, on_event: Channel<Event>) -> Res<Outcome> {
+    let out = state.run(&["build", "--json"], Some(&on_event)).await?;
+    if out.ok {
+        let tag = state.bundled_tag().await;
+        state.update_settings(|s| s.restreet_tag = tag)?;
+    }
+    Ok(out)
+}
+
+/// Stops whatever is running (setup, build, play, a wait for the installer). Setup resumes where it was.
+#[tauri::command]
+pub fn cancel(state: State<'_, AppState>) -> bool {
+    state.stop_waiting.store(true, Ordering::SeqCst);
+    protocol::cancel(state.host.as_ref(), &state.current)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Play (goal 6)
+
+/// `restreet play --json`, until the game ends. A non-zero exit (`game_failed`) is a crash: the page shows
+/// `tail` and offers the game's log (`result.game_log`, else `result.log`, else the launcher's own log).
+#[tauri::command]
+pub async fn play(state: State<'_, AppState>, on_event: Channel<Event>) -> Res<Outcome> {
+    let mut out = state.run(&["play", "--json"], Some(&on_event)).await?;
+    if out.mentioned_log.is_none() {
+        out.mentioned_log = out.log_path.clone();
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Mods (goal 7)
+
+/// `restreet mods --json`: `result.mods` is `[{folder, name, path, enabled, errors, warnings}]`.
+#[tauri::command]
+pub async fn list_mods(state: State<'_, AppState>) -> Res<Outcome> {
+    let out = state.run(&["mods", "--json"], None).await?;
+    if let Some(mods) = out.result.as_ref().and_then(|r| r.get("mods")) {
+        *state.mods.lock().unwrap() = Some(mods.clone());
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+pub struct KnownMod {
+    name: String,
+    source: String,
+}
+
+/// The names `mod-add` knows (`game/mods.json` of the bundled `restreet`).
+#[tauri::command]
+pub fn known_mods(state: State<'_, AppState>) -> Res<Vec<KnownMod>> {
+    read_known_mods(&state)
+}
+
+fn read_known_mods(state: &AppState) -> Res<Vec<KnownMod>> {
+    let source = state.restreet()?.source;
+    let text = std::fs::read_to_string(source.join("game/mods.json")).map_err(|e| e.to_string())?;
+    let map: serde_json::Map<String, Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(map
+        .into_iter()
+        .filter_map(|(name, v)| v.as_str().map(|s| KnownMod { name, source: s.to_string() }))
+        .collect())
+}
+
+async fn pick(app: &AppHandle, folder: bool) -> Res<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let dialog = app.dialog().file();
+    if folder {
+        dialog.set_title("Choose the mod's folder").pick_folder(move |p| {
+            let _ = tx.send(p);
+        });
+    } else {
+        dialog.set_title("Choose the mod's .zip file").add_filter("Mod archive", &["zip"]).pick_file(move |p| {
+            let _ = tx.send(p);
+        });
+    }
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    Ok(picked.and_then(|p| p.into_path().ok()).map(|p| p.display().to_string()))
+}
+
+/// `restreet mod-add SOURCE --json`. `kind` is "folder" or "zip" (a picker opens) or "known" (`name` from
+/// `known_mods`). None when the player cancels the picker.
+#[tauri::command]
+pub async fn add_mod(app: AppHandle, state: State<'_, AppState>, kind: String, name: Option<String>, on_event: Channel<Event>) -> Res<Option<Outcome>> {
+    let source = match kind.as_str() {
+        "folder" => pick(&app, true).await?,
+        "zip" => pick(&app, false).await?,
+        "known" => {
+            let name = name.ok_or("No mod name given.")?;
+            let known = read_known_mods(&state)?;
+            if !known.iter().any(|k| k.name == name) {
+                return Err(format!("{name} is not a known mod."));
+            }
+            Some(name)
+        }
+        other => return Err(format!("unknown kind {other}")),
+    };
+    let Some(source) = source else { return Ok(None) };
+    Ok(Some(state.run(&["mod-add", source.as_str(), "--json"], Some(&on_event)).await?))
+}
+
+/// `restreet mod-switch FOLDER on|off --json` (as the game's own Mods page does; counts from the next start).
+/// `folder` is the mod's folder name in `<data>/mods` (`mods --json`: `folder`, else the last part of `path`).
+#[tauri::command]
+pub async fn toggle_mod(state: State<'_, AppState>, folder: String, enabled: bool) -> Res<Outcome> {
+    if folder.is_empty() || folder.contains('/') || folder.starts_with('.') {
+        return Err(format!("{folder} is not a mod folder name"));
+    }
+    state.run(&["mod-switch", folder.as_str(), if enabled { "on" } else { "off" }, "--json"], None).await
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Diagnostics and logs (goal 9)
+
+/// macOS version, chip, launcher version, `restreet` tag, mods and the last 200 log lines, to the clipboard.
+/// Paths under the home folder are shown as `~/...`. Returns the text too.
+#[tauri::command]
+pub async fn copy_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Res<String> {
+    let info = state.host.info();
+    let version = state.version.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap().clone();
+    let restreet = state.restreet();
+    let mut t = String::from("ReStreet launcher diagnostics\n");
+    t += &format!("Launcher: {}\n", app.package_info().version);
+    t += &format!("{} {} ({}), chip: {}\n", info.os, info.os_version, info.machine, info.chip);
+    match &version {
+        Some(v) => t += &format!("restreet: {}\n", serde_json::to_string(v).unwrap_or_default()),
+        None => t += "restreet: version unknown\n",
+    }
+    match &restreet {
+        Ok(r) => t += &format!("restreet files: {} (bundled: {})\n", home_relative(&r.source.display().to_string()), r.bundled),
+        Err(e) => t += &format!("restreet files: {e}\n"),
+    }
+    t += &format!("Data folder: {}\n", home_relative(&state.host.data_dir().display().to_string()));
+    t += &format!("Setup done: {}, built with: {}\n", settings.setup_done, settings.restreet_tag.as_deref().unwrap_or("-"));
+    t += &format!("Compiler: {}\n", if state.host.compiler_ready() { "ready" } else { "missing" });
+    t += "Mods:\n";
+    match state.mods.lock().unwrap().as_ref().and_then(Value::as_array) {
+        Some(list) if !list.is_empty() => {
+            for m in list {
+                let name = ["folder", "name"].iter().find_map(|k| m.get(*k).and_then(Value::as_str)).unwrap_or("?");
+                let on = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let errors = m.get("errors").and_then(Value::as_array).map(|e| e.len()).unwrap_or(0);
+                t += &format!("  - {name} ({}{})\n", if on { "on" } else { "off" }, if errors > 0 { format!(", {errors} error(s)") } else { String::new() });
+            }
+        }
+        Some(_) => t += "  (none)\n",
+        None => t += "  (not listed yet)\n",
+    }
+    t += "Last log lines:\n";
+    for line in state.ring.lock().unwrap().tail(200) {
+        t += &home_relative(&line);
+        t.push('\n');
+    }
+    app.clipboard().write_text(t.clone()).map_err(|e| e.to_string())?;
+    Ok(t)
+}
+
+/// Shows a log in Finder (default) or opens it in Console. Without `path`, the launcher's latest log.
+#[tauri::command]
+pub fn show_log(state: State<'_, AppState>, path: Option<String>, console: Option<bool>) -> Res<()> {
+    let path = match path {
+        Some(p) => PathBuf::from(p),
+        None => state.last_log.lock().unwrap().clone().unwrap_or_else(|| state.host.data_dir().join("logs")),
+    };
+    if console.unwrap_or(false) && path.is_file() {
+        state.host.open_log_viewer(&path)
+    } else {
+        state.host.reveal(&path)
+    }
+}
+
+/// Shows the data folder (disc, card, mods) in Finder.
+#[tauri::command]
+pub fn show_data_folder(state: State<'_, AppState>, sub: Option<String>) -> Res<()> {
+    let mut dir = state.host.data_dir();
+    if let Some(sub) = sub.filter(|s| !s.contains("..")) {
+        dir = dir.join(sub);
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    state.host.reveal(&dir)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Updates (goal 8)
+
+#[tauri::command]
+pub async fn check_update(app: AppHandle, state: State<'_, AppState>) -> Res<Value> {
+    let current = app.package_info().version.to_string();
+    let info: UpdateInfo = update::check(&current).await?;
+    let skipped = state.settings.lock().unwrap().skipped_update.clone();
+    let mut v = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+    v["skipped"] = json!(info.latest.is_some() && info.latest == skipped);
+    Ok(v)
+}
+
+#[tauri::command]
+pub fn skip_update(state: State<'_, AppState>, tag: String) -> Res<()> {
+    state.update_settings(|s| s.skipped_update = Some(tag))
+}
+
+/// Opens a release page or download link (GitHub only) in the browser.
+#[tauri::command]
+pub fn open_download(state: State<'_, AppState>, url: String) -> Res<()> {
+    if !url.starts_with("https://github.com/") {
+        return Err("Only GitHub links are opened.".into());
+    }
+    state.host.open_url(&url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_is_hidden() {
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(home_relative(&format!("{home}/Library/x")), "~/Library/x");
+        }
+        assert_eq!(home_relative("/opt/x"), "/opt/x");
+    }
+}
