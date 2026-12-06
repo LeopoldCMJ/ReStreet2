@@ -2,7 +2,7 @@
 # Builds the Windows installer players download (run from Git Bash, which comes with Git for Windows).
 #   1. resources: standalone Python with numpy, Pillow, cmake, ninja (fetch_python.sh), the pinned restreet release (stage_restreet.sh)
 #   2. tauri build: an NSIS setup .exe that installs for the current user only (no administrator), with the resources beside
-#      ReStreet.exe. The compiler, SDL2 and wgpu-native are downloaded by the launcher's setup (tools/win_toolchain.py).
+#      ReStreet.exe. The compiler, SDL2 and wgpu-native are downloaded by the launcher's setup (tools/toolchain.py).
 # Result: launcher/dist/ReStreet_<version>_x64-setup.exe
 #
 #   sh scripts/make_windows.sh                    # everything; resources already present are kept (REFRESH=1 fetches again)

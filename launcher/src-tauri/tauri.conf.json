@@ -46,12 +46,7 @@
     },
     "linux": {
       "deb": {
-        "depends": [
-          "clang",
-          "libsdl2-dev",
-          "curl",
-          "unzip"
-        ],
+        "depends": [],
         "section": "games"
       }
     },

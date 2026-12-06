@@ -1,13 +1,13 @@
-//! Linux (x86_64 and arm64): XDG data folder, the distribution's compiler and SDL2, xdg-open.
+//! Linux (x86_64 and arm64): XDG data folder, xdg-open; `restreet setup` downloads the compiler (Zig) and SDL2.
 //!
 //! Package layout (filled by `launcher/scripts/make_linux.sh`, Tauri's `resources` in `tauri.linux.conf.json`):
 //!   <resources>/restreet/   the pinned `restreet` release (git archive)
 //!   <resources>/python/     python-build-standalone with numpy, Pillow, cmake, ninja
 //! `<resources>` is `/usr/lib/ReStreet` for the .deb and its copy inside the AppImage.
 //!
-//! The compiler (clang++) and SDL2's development files come from the distribution: `restreet doctor` lists what is
-//! missing and [`HostInfo::install_hint`] says the package command. While developing, the repository checkout this
-//! launcher sits in (or RESTREET_SOURCE) and a system Python (or RESTREET_PYTHON) are used instead.
+//! Nothing comes from the distribution's packages: RESTREET_TOOLCHAIN=own makes `restreet setup` download Zig's clang++,
+//! SDL2 and wgpu-native into the data folder (tools/toolchain.py), as on Windows. While developing, the repository
+//! checkout this launcher sits in (or RESTREET_SOURCE) and a system Python (or RESTREET_PYTHON) are used instead.
 
 use super::unix::{output, spawn_detached};
 use super::{Host, HostInfo, Restreet};
@@ -40,11 +40,9 @@ const APPIMAGE_VARS: &[&str] = &[
     "XDG_DATA_DIRS",
 ];
 
-pub const INSTALL_HINT: &str = "Install what is missing with your package manager, then press Check again:\n\
-  Ubuntu, Debian, Mint: sudo apt install clang cmake ninja-build libsdl2-dev curl unzip python3-numpy python3-pil\n\
-  Fedora: sudo dnf install clang cmake ninja-build SDL2-devel curl unzip python3-numpy python3-pillow\n\
-  Arch, SteamOS, Manjaro: sudo pacman -S clang cmake ninja sdl2 curl unzip python-numpy python-pillow\n\
-  openSUSE: sudo zypper install clang cmake ninja SDL2-devel curl unzip python3-numpy python3-Pillow";
+/// Only while developing without the bundled Python: what that Python lacks (the packaged launcher brings everything).
+pub const INSTALL_HINT: &str = "The launcher downloads the compiler and libraries itself. Running it from a checkout, the Python it uses \
+needs numpy, Pillow, cmake and ninja: python3 -m pip install numpy pillow cmake ninja";
 
 pub struct Linux {
     resources: Option<PathBuf>,
@@ -136,6 +134,8 @@ impl Host for Linux {
             ("PATH".to_string(), path),
             ("PYTHONUNBUFFERED".to_string(), "1".to_string()),
             ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+            // the compiler, SDL2 and wgpu-native downloaded by setup, whatever the distribution has (tools/toolchain.py)
+            ("RESTREET_TOOLCHAIN".to_string(), "own".to_string()),
         ];
         if bundled {
             // the package stays as installed: no .pyc next to the bundled sources, no packages of the player's own Python
@@ -166,16 +166,17 @@ impl Host for Linux {
             device: "PC".into(),
             requirement: "A 64-bit PC (x86-64 or ARM64)".into(),
             compiler_fix: None,
-            install_hint: Some(INSTALL_HINT.into()),
+            install_hint: self.bundled().is_none().then(|| INSTALL_HINT.into()),
         }
     }
 
     fn compiler_ready(&self) -> bool {
-        super::which(&["clang++"]).is_some()
+        // downloaded by `restreet setup` (tools/toolchain.py) into the data folder
+        self.data_dir().join("third_party/zig-cc/bin/clang++").is_file()
     }
 
     fn start_compiler_install(&self) -> Result<(), String> {
-        Err(INSTALL_HINT.into())
+        Err("The compiler is downloaded by the setup: choose your disc and start it.".into())
     }
 
     fn reveal(&self, path: &Path) -> Result<(), String> {
@@ -250,6 +251,6 @@ mod tests {
     fn info_names_a_pc() {
         let i = Linux::new(None).info();
         assert_eq!(i.device, "PC");
-        assert!(i.install_hint.unwrap().contains("apt install"));
+        assert!(i.install_hint.unwrap().contains("pip install"));
     }
 }

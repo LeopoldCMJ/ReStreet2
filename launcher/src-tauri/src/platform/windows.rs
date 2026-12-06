@@ -5,7 +5,7 @@
 //!   <exe folder>\python\     python-build-standalone (python.exe) with numpy, Pillow, cmake, ninja
 //!
 //! The compiler is not installed by the player: `restreet setup` downloads llvm-mingw, SDL2 and wgpu-native into the
-//! data folder (tools/win_toolchain.py). While developing, the repository checkout this launcher sits in (or
+//! data folder (tools/toolchain.py). While developing, the repository checkout this launcher sits in (or
 //! RESTREET_SOURCE) and a Python from PATH or the `py` launcher (or RESTREET_PYTHON) are used instead.
 
 use super::{Host, HostInfo, Restreet};
@@ -167,7 +167,7 @@ impl Host for Windows {
     }
 
     fn compiler_ready(&self) -> bool {
-        // downloaded by `restreet setup` (tools/win_toolchain.py) into the data folder
+        // downloaded by `restreet setup` (tools/toolchain.py) into the data folder
         self.data_dir().join(r"third_party\llvm-mingw\bin\clang++.exe").is_file()
     }
 

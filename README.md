@@ -36,7 +36,7 @@ so it may be slower than its CPU suggests. Reports from a Mac are welcome. The C
 **Windows (tried on one PC: Windows 11, Intel, x86_64).** Install Python 3.11+ and Git for Windows, then in PowerShell:
 `py -m pip install --user cmake ninja numpy pillow`, then `python restreet setup YOUR_GAME.iso` and `python restreet play`. Setup downloads the compiler
 ([llvm-mingw](https://github.com/mstorsjo/llvm-mingw)), SDL2 and wgpu-native into `engine/third_party` and checks each against a pinned SHA-256
-(`tools/win_toolchain.py`). Your files live in `%USERPROFILE%\.local\share\restreet`. Online play and `./restreet tune` are untried on Windows.
+(`tools/toolchain.py`). Your files live in `%LOCALAPPDATA%\ReStreetData`. Online play and `./restreet tune` are untried on Windows.
 
 `./restreet bench` measures a match with both renderers (classic and GPU; **Options > Graphics > Renderer** picks one). On Intel laptops
 with the xe driver, a GPU power profile of `power_saving` keeps the graphics clock low; `./restreet doctor` says so and gives the command.

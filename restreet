@@ -47,7 +47,7 @@ EXE = ".exe" if sys.platform == "win32" else ""
 
 
 def windows_path():
-    """Windows: llvm-mingw's clang++ (tools/win_toolchain.py puts it in paths.THIRD) and pip's cmake and ninja (pip install --user puts
+    """Windows: llvm-mingw's clang++ (tools/toolchain.py puts it in paths.THIRD) and pip's cmake and ninja (pip install --user puts
     them in a folder that is often not on PATH) are found without changing the player's PATH."""
     import sysconfig
     for d in (paths.THIRD / "llvm-mingw/bin", Path(sysconfig.get_path("scripts", "nt_user")), Path(sysconfig.get_path("scripts"))):
@@ -111,9 +111,10 @@ def disc_kind():
 
 def requirements():
     """Each thing the build needs: id, ok, label, fix (xcode-select: the Command Line Tools; bundled: the launcher ships it; download:
-    setup downloads it, Windows only, tools/win_toolchain.py)."""
-    mac, win = sys.platform == "darwin", sys.platform == "win32"
-    if win: return windows_requirements()
+    setup downloads it, tools/toolchain.py)."""
+    import toolchain
+    mac = sys.platform == "darwin"
+    if toolchain.wanted(): return downloaded_requirements()
     has = lambda *cmd: subprocess.run(cmd, capture_output=True).returncode == 0
     items = [("python", sys.version_info >= (3, 11), "Python 3.11 or newer", "bundled" if mac else None),
              ("compiler", bool(shutil.which("clang++")) and (not mac or has("xcode-select", "-p")), "clang++: compiler (also used while playing)",
@@ -131,18 +132,20 @@ def requirements():
     return [{"id": i, "ok": ok, "label": label, "fix": fix} for i, ok, label, fix in items]
 
 
-def windows_requirements():
-    """Windows: clang++ (llvm-mingw), SDL2 and wgpu-native are downloaded by setup, so they never block it; cmake, ninja, numpy and Pillow
-    come with the launcher's Python or from pip."""
-    import win_toolchain
+def downloaded_requirements():
+    """Windows, and Linux with RESTREET_TOOLCHAIN=own or without clang++/SDL2: the compiler (llvm-mingw, Zig), SDL2 and wgpu-native are
+    downloaded by setup (tools/toolchain.py), so they never block it; cmake, ninja, numpy and Pillow come with the launcher's Python or pip."""
+    import toolchain
+    compiler = ("llvm-mingw", "clang++ (llvm-mingw): compiler, also used while playing") if sys.platform == "win32" else \
+        ("zig", "clang++ (Zig): compiler, also used while playing")
     items = [("python", sys.version_info >= (3, 11), "Python 3.11 or newer", "bundled")]
     for tool in ("cmake", "ninja"): items.append((tool, bool(shutil.which(tool)), f"{tool}: build", "bundled"))
     for module, name in (("numpy", "numpy"), ("PIL", "Pillow")):
         try: __import__(module); ok = True
         except ImportError: ok = False
         items.append((name.lower(), ok, f"Python package {name}", "bundled"))
-    for name, item, label in (("llvm-mingw", "compiler", "clang++ (llvm-mingw): compiler, also used while playing"), ("sdl2", "sdl2", "SDL2"), ("wgpu-native", "wgpu", "wgpu-native")):
-        there = win_toolchain.present(name)
+    for name, item, label in ((compiler[0], "compiler", compiler[1]), ("sdl2", "sdl2", "SDL2"), ("wgpu-native", "wgpu", "wgpu-native")):
+        there = toolchain.present(name)
         items.append((item, True, label + ("" if there else " (setup downloads it)"), None if there else "download"))
     return [{"id": i, "ok": ok, "label": label, "fix": fix} for i, ok, label, fix in items]
 
@@ -191,6 +194,7 @@ def check_disc_command(iso):
 # --- setup, build ---
 
 SETUP_STAGES = ("check_disc", "extract", "fetch_wgpu", "translate", "compile")
+SETUP_STAGES_DOWNLOADED = ("check_disc", "extract", "fetch_tools", "translate", "compile")  # tools/toolchain.py fetches compiler, SDL2, wgpu
 BUILD_STAGES = ("translate", "compile")
 
 
@@ -210,12 +214,14 @@ def setup(iso):
         run(*PY, "-c", "from ps2_disc_toolkit.cli import main; import sys; sys.exit(main(sys.argv[1:]))", "extract", iso.resolve(), tmp, env={**os.environ, "PYTHONPATH": str(ROOT / "engine" / "tools")})
         shutil.rmtree(paths.DISC, ignore_errors=True)  # a folder without manifest is not a finished one
         os.replace(tmp, paths.DISC)
-    if sys.platform == "win32":  # no sh: llvm-mingw, SDL2 and wgpu-native in Python (tools/win_toolchain.py)
-        import win_toolchain
-        fetched = all(win_toolchain.present(n) for n in win_toolchain.PINS)
-        stage("fetch_wgpu", SETUP_STAGES, fetched)
-        if not fetched: win_toolchain.fetch_all(); windows_path()
-        build(SETUP_STAGES)
+    import toolchain
+    if toolchain.wanted():  # Python only: the compiler, SDL2 and wgpu-native (tools/toolchain.py)
+        fetched = all(toolchain.present(n) for n in toolchain.PINS)
+        stage("fetch_tools", SETUP_STAGES_DOWNLOADED, fetched)
+        if not fetched:
+            toolchain.fetch_all()
+            if sys.platform == "win32": windows_path()
+        build(SETUP_STAGES_DOWNLOADED)
         say("Ready." if JSON else "Ready. Play with:  ./restreet play")
         return 0
     fetched = (paths.WGPU / "lib/libwgpu_native.a").is_file()
@@ -238,8 +244,9 @@ def elf():
 
 
 def cmake_configure(out, *extra):
-    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=clang++", f"-DPS2_WGPU_DIR={paths.WGPU}",
-        *([f"-DCMAKE_PREFIX_PATH={paths.THIRD / 'sdl2'}"] if sys.platform == "win32" else []), *extra, quiet=True)
+    import toolchain  # the compiler and SDL2 it downloaded, else clang++ from PATH
+    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", f"-DPS2_WGPU_DIR={paths.WGPU}",
+        *toolchain.cmake_args(), *extra, quiet=True)
 
 
 def build(stages=BUILD_STAGES):

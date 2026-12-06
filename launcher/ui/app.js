@@ -201,6 +201,7 @@ const STAGE_LABELS = {
   "check-disc": "Checking your disc",
   check_disc: "Checking your disc",
   fetch_wgpu: "Fetching the graphics library",
+  fetch_tools: "Downloading the compiler and libraries",
   extract: "Taking the game's files from your disc",
   files: "Taking the game's files from your disc",
   wgpu: "Fetching the graphics library",

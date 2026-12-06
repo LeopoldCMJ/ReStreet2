@@ -47,7 +47,7 @@ DISC = HOME / "disc"
 LOGS = HOME / "logs"
 GENERATED = BUILD / "generated"
 EXE = Path(os.environ.get("RESTREET_EXE", BUILD / "game" / ("ps2run.exe" if sys.platform == "win32" else "ps2run")))
-# Downloaded libraries (wgpu-native; on Windows also llvm-mingw and SDL2, tools/win_toolchain.py): inside the source unless RESTREET_DATA says
+# Downloaded libraries (wgpu-native; on Windows also llvm-mingw and SDL2, tools/toolchain.py): inside the source unless RESTREET_DATA says
 # the source is not to be written. DOWNLOADS: where a file saved by hand is looked for (engine/scripts/fetch_lib.sh).
 THIRD = HOME / "third_party" if os.environ.get("RESTREET_DATA") else ROOT / "engine/third_party"
 DOWNLOADS = HOME / "downloads" if os.environ.get("RESTREET_DATA") else ROOT / "downloads"
