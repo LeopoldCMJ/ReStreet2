@@ -155,6 +155,7 @@ def main(argv=None) -> int:
     ap.add_argument("--scale", type=int, default=3, help="inner resolution (1 to 4, default 3: about 1080 lines)")
     ap.add_argument("--renderers", default="classic,gpu")
     ap.add_argument("--measure", type=int, default=3000, help="frames measured (default 3000: 50 seconds)")
+    ap.add_argument("--env", action="append", default=[], metavar="K=V", help="extra runtime settings for both renderers (PS2_NO_LIMIT=1: no speed limit, to measure throughput)")
     a = ap.parse_args(argv)
     data = Path(a.data_dir).expanduser()
     results = {}
@@ -163,7 +164,7 @@ def main(argv=None) -> int:
             log = Path(tmp) / "frames.log"
             args = ["--exe", a.exe, "--elf", a.elf, "--disc", a.disc, "--cwd", a.cwd, "--data-dir", str(data), "--no-mods",
                     "--renderer", renderer, "--card", str(Path(tmp) / "card.ps2"), "--frames", str(MATCH + a.measure),
-                    "--env", f"PS2_SCALE={a.scale}", "--env", f"PS2_FRAME_LOG={log}", "--env", f"PS2_FAST_BOOT={MATCH - 200}"]
+                    "--env", f"PS2_SCALE={a.scale}", "--env", f"PS2_FRAME_LOG={log}", "--env", f"PS2_FAST_BOOT={MATCH - 200}"] + [x for kv in a.env for x in ("--env", kv)]
             for f, button, length in PRESSES:
                 args += ["--press", f"{f}:{button}:{length}"]
             print(f"[bench] {renderer} at {a.scale}x: booting to a match, then {a.measure} frames...", flush=True)
