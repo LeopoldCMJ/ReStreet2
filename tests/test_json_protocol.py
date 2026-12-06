@@ -154,6 +154,18 @@ class DataFolder(unittest.TestCase):
         self.assertEqual(self.paths.data_home({}, "darwin", self.home), new)
         self.assertTrue(old.is_dir()); self.assertEqual((new / "card.ps2").read_bytes(), b"card")
 
+    def test_macos_move_when_the_launcher_names_the_folder(self):
+        old, new = self.home / ".local/share/restreet", self.home / "Library/Application Support/ReStreet"
+        (old / "logs").mkdir(parents=True); (old / "logs/a.log").write_text("a"); (old / "card.ps2").write_bytes(b"card")
+        (new / "logs").mkdir(parents=True); (new / "logs/b.log").write_text("b"); (new / "launcher.json").write_text("{}")
+        self.assertEqual(self.paths.data_home({"RESTREET_DATA": str(new)}, "darwin", self.home), new)
+        self.assertFalse(old.exists())
+        self.assertEqual((new / "card.ps2").read_bytes(), b"card")
+        self.assertEqual(sorted(p.name for p in (new / "logs").iterdir()), ["a.log", "b.log"])
+        old.mkdir(parents=True); (old / "card.ps2").write_bytes(b"other")  # once only
+        self.assertEqual(self.paths.data_home({"RESTREET_DATA": str(new)}, "darwin", self.home), new)
+        self.assertEqual((new / "card.ps2").read_bytes(), b"card")
+
     def test_other_choices(self):
         old = self.home / ".local/share/restreet"; old.mkdir(parents=True)
         self.assertEqual(self.paths.data_home({}, "linux", self.home), old)

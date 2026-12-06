@@ -10,16 +10,28 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+LAUNCHER_FILES = {"logs", "launcher.json", "launcher.json.new"}
+
+
 def data_home(env=os.environ, platform=sys.platform, home=None):
-    if env.get("RESTREET_DATA"): return Path(env["RESTREET_DATA"]).expanduser()
-    if env.get("RESTREET_HOME"): return Path(env["RESTREET_HOME"]).expanduser()
     home = Path(home or Path.home())
-    old = home / ".local/share/restreet"
+    old, new = home / ".local/share/restreet", home / "Library/Application Support/ReStreet"
+    chosen = env.get("RESTREET_DATA") or env.get("RESTREET_HOME")
+    if chosen:
+        chosen = Path(chosen).expanduser()
+        # the launcher names the default macOS folder itself: the earlier folder is still moved there once
+        if platform != "darwin" or chosen != new: return chosen
     if platform != "darwin": return old
-    new = home / "Library/Application Support/ReStreet"
-    if old.is_dir() and not old.is_symlink() and not new.exists():
-        new.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(old), str(new))
+    # once: while the new folder holds nothing, or only what the launcher writes before its first run of this command
+    if old.is_dir() and not old.is_symlink() and (not new.exists() or {p.name for p in new.iterdir()} <= LAUNCHER_FILES):
+        new.mkdir(parents=True, exist_ok=True)
+        for p in old.iterdir():
+            at = new / p.name
+            if not at.exists(): shutil.move(str(p), str(at))
+            elif p.is_dir() and at.is_dir():  # logs/ on both sides
+                for q in p.iterdir():
+                    if not (at / q.name).exists(): shutil.move(str(q), str(at / q.name))
+        shutil.rmtree(old, ignore_errors=True)
         # the override layers name their files by absolute path (the extracted disc's manifest is relative)
         for m in new.glob("layers/*/disc_manifest.tsv"):
             m.write_text(m.read_text().replace(str(old), str(new)))
