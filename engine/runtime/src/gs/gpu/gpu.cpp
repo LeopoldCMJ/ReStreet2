@@ -5514,6 +5514,10 @@ static bool compile_pipelines() {
 // True only when no sample can be inside: every one is clearly outside an edge. Two-dimensional pieces (one depth) are never dropped here:
 // the shader has rules of its own for them.
 bool g_cull_empty = os::env("PS2_GPU_CULL") != "0";
+// The test costs the drawing thread more than it saves for shapes the card draws (GPU renderer): the card's rasterizer skips them as cheaply
+// and draws the same pictures, while the test runs for every triangle on the drawing thread. So only the
+// painter's shapes are tested; PS2_GPU_CULL_CARD=1 tests the card's too, as before.
+bool g_cull_card = os::env("PS2_GPU_CULL_CARD") == "1";
 
 bool covers_no_sample(const std::uint32_t *rec, float samples) {
     if (rec[25] == 0 && rec[26] == 0) return false;
@@ -5590,7 +5594,7 @@ void draw(const State &st, const Vertex *v, int count) {
         miny = box[1];
         maxx = box[2];
         maxy = box[3];
-        if (g_cull_empty && covers_no_sample(rec, samples)) return;
+        if (g_cull_empty && (g_cull_card || cache.route != 1) && covers_no_sample(rec, samples)) return;
         break;
     }
     case 6: {
