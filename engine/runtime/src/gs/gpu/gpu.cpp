@@ -1440,6 +1440,10 @@ bool g_tex_size_in_index[11][11] = {};
 std::vector<std::uint64_t> g_tracked_tex_keys;
 std::uint64_t g_dbp_tex_key[16384] = {};
 std::vector<std::uint8_t> g_state_vram_1x;
+// Writes into g_state_vram_1x: a count per 8 KB page bumped by each upload copied in, and one epoch for everything else that writes it (a state
+// load, the unpack sprites); a palette read from unchanged pages is the same as before (load_clut's memo).
+std::uint32_t g_mirror_page_gen[512] = {};
+std::uint32_t g_mirror_epoch = 1;
 std::uint32_t g_override_used = 0;
 bool g_tex_overrides_enabled = false;
 bool g_tex_override_all = false;
@@ -2426,6 +2430,7 @@ bool unpack_sprite(const std::uint32_t *w, std::uint32_t prim, const Vertex *v, 
     static const bool off = os::env("PS2_TEX_UNPACK") == "0";
     const std::uint32_t flags = w[0];
     if (off || g_live || !g_dec_on || prim != 6 || g_swizzle.empty() || g_state_vram_1x.size() < kMemorySize || g_dump_clut.size() < kClutSlots) return false;
+    ++g_mirror_epoch;  // it may write pages of the copy below
     if ((flags & (2u | 16u | 4096u | 8192u | 16384u | 64u | 128u | 32u)) != (2u | 16u | 8192u | 32u) || (flags & 4u)) return false;  // texture, UV, TCC, no depth write; no filter, tests, FBA, fog
     if (w[3] != PSMCT32 || ((w[7] >> 20) & 3u) != 1u || ((flags & 512u) && ((w[7] >> 17) & 3u) != 1u)) return false;
     const bool add = flags & 8u;
@@ -3528,7 +3533,10 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
         const bool single_whole = (im.done == 0 && pixels >= im.total && im.dsax == 0 && im.dsay == 0 && im.dpsm != PSMCT32 && im.dpsm != PSMZ32);
         if (single_whole && upload_key != 0 && g_tex_index.find(upload_key) != g_tex_index.end())
             note_tex_upload_key(im.dbp, upload_key);
-        if (upload_changed) copy_upload_to_vram_1x(im, bytes, n, pixels, lead_bits);
+        if (upload_changed) {
+            copy_upload_to_vram_1x(im, bytes, n, pixels, lead_bits);
+            for (std::uint64_t at = op.range.lo & ~8191ull; at < op.range.hi; at += 8192) ++g_mirror_page_gen[(at >> 13) & 511u];
+        }
     }
     if (g_live) hw::pal_upload(im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, pixels, static_cast<std::uint32_t>(lead_bits), im.bpp, bytes, size, pal_range_of_upload.lo, pal_range_of_upload.hi);
     if (hwcache::g_on)  // after queue_pre: a batch that reads this memory was flushed by it and saw the old numbers
@@ -5963,14 +5971,53 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
         // old way; PS2_CLUT_TABLE=check: both, and a line on stderr for any entry that differs.
         static const std::string table_mode = os::env("PS2_CLUT_TABLE");
         if (!csm && table_mode != "0") {
-            const ClutTable &tb = clut_table(cpsm, eight);
-            const std::uint8_t *vram = g_state_vram_1x.data();
+            // the palette read last time from the same place, kept while the pages it lies in were not written (PS2_CLUT_MEMO=0 off, =check compare)
+            struct Memo {
+                std::uint64_t key = ~0ull;
+                std::uint32_t epoch = 0, pages = 0, page[2] = {}, gen[2] = {};
+                std::uint32_t e[256];
+            };
+            static Memo memos[256];
+            static const std::string memo_mode = os::env("PS2_CLUT_MEMO");
+            static std::uint64_t hits = 0, misses = 0, bad = 0;
+            static const bool memo_stat = os::env("PS2_CLUT_MEMO_STAT") == "1";
+            const std::uint64_t mkey = (static_cast<std::uint64_t>(cbp) << 8) | (static_cast<std::uint64_t>(cpsm) << 1) | (eight ? 1u : 0u);
+            Memo &m = memos[(cbp ^ (cbp >> 8) ^ cpsm * 7u ^ (eight ? 128u : 0u)) & 255u];
+            const std::uint32_t first = static_cast<std::uint32_t>(op.range.lo >> 13), last = static_cast<std::uint32_t>((op.range.hi - 1) >> 13);
+            const std::uint32_t npages = last - first + 1;
             auto &dst = g_dump_clut[next];
-            for (std::uint32_t k = 0; k < count; ++k) {
-                std::uint32_t word = 0;
-                std::memcpy(&word, vram + ((f[0] + tb.at[k]) & 0x3FFFFCu), 4);
-                dst[(start + k) & 511u] = (word >> tb.shift[k]) & f[4];
+            bool hit = memo_mode != "0" && m.key == mkey && m.epoch == g_mirror_epoch && npages <= 2 && m.pages == npages;
+            for (std::uint32_t i = 0; hit && i < npages; ++i) hit = m.page[i] == ((first + i) & 511u) && m.gen[i] == g_mirror_page_gen[(first + i) & 511u];
+            if (hit) ++hits;
+            if (hit && memo_mode != "check") {
+                if ((start & 511u) + count <= 512u) std::memcpy(&dst[start & 511u], m.e, count * 4);
+                else for (std::uint32_t k = 0; k < count; ++k) dst[(start + k) & 511u] = m.e[k];
+            } else {
+                if (!hit) ++misses;
+                const ClutTable &tb = clut_table(cpsm, eight);
+                const std::uint8_t *vram = g_state_vram_1x.data();
+                for (std::uint32_t k = 0; k < count; ++k) {
+                    std::uint32_t word = 0;
+                    std::memcpy(&word, vram + ((f[0] + tb.at[k]) & 0x3FFFFCu), 4);
+                    const std::uint32_t v = (word >> tb.shift[k]) & f[4];
+                    if (hit && v != m.e[k] && ++bad <= 20) std::fprintf(stderr, "[clut-memo] differs: psm %u cbp %u entry %u memo %08x now %08x\n", cpsm, cbp, k, m.e[k], v);
+                    dst[(start + k) & 511u] = v;
+                    m.e[k] = v;
+                }
+                if (npages <= 2) {
+                    m.key = mkey;
+                    m.epoch = g_mirror_epoch;
+                    m.pages = npages;
+                    for (std::uint32_t i = 0; i < npages; ++i) {
+                        m.page[i] = (first + i) & 511u;
+                        m.gen[i] = g_mirror_page_gen[(first + i) & 511u];
+                    }
+                } else {
+                    m.key = ~0ull;
+                }
             }
+            if (memo_stat && (hits + misses) % 20000 == 0)
+                std::fprintf(stderr, "[clut-memo] %llu hits, %llu misses, %llu differences\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(misses), static_cast<unsigned long long>(bad));
             if (table_mode != "check") goto clut_done;
         }
         for (std::uint32_t k = 0; k < count; ++k) {
@@ -6225,6 +6272,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
         std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
         g_ident_tex_key.clear();
         g_state_vram_1x.resize(kMemorySize);
+        ++g_mirror_epoch;
         for (std::size_t w = 0; w < words; ++w) {
             const std::uint32_t word = vram[w * from];
             std::memcpy(&g_state_vram_1x[w * 4], &word, 4);
