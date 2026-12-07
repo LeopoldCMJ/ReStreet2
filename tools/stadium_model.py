@@ -25,6 +25,7 @@ from mod_model import faces
 
 INCHES = 39.3701
 MAX_VERTICES, MAX_STRIPS = 72, 13
+MAX_SIDE = 1024  # the GS's largest texture side; every venue of the game has a 1024x512 ground
 MATRIX, FADE = "gpModelViewProjectionMatrix", "__COORD4:::FIFASTBehindCameraAlphaFix"
 # program, state, where the batch's fields start (the see-through program has one more parameter before them)
 SOLID = ("MVPClipTextureBlend0__EAGLMicroCode", "__EAGL::GeoPrimState:::FIFASTBehindCameraState", 0)
@@ -307,13 +308,16 @@ def rebuild(ord_: bytes, orl: bytes, scene) -> tuple[bytes, bytes, dict]:
 
 
 def textures(names, images, size=64) -> bytes:
-    """pitch.ssh: the scene's pictures under their shape names and tiny ones for the rest."""
+    """pitch.ssh: the scene's pictures under their shape names and tiny ones for the rest.
+
+    Sides become powers of two from 16 to 1024, as in the game's own venues (each has a 1024x512 ground, a few 512 strips,
+    and mostly 64 to 256 pictures); 8-bit pictures of at most 32 are enlarged to `size` without blur."""
     from PIL import Image
     grey = Image.new("RGBA", (16, 16), (128, 128, 128, 255))
     out = {}
     for n in sorted(names):
         im = images.get(n, grey)
-        side = [max(16, min(256, 2 ** round(np.log2(max(1, s))))) for s in im.size]
+        side = [max(16, min(MAX_SIDE, 2 ** round(np.log2(max(1, s))))) for s in im.size]
         if im.size[0] <= 32 and n in images:  # pixel art: enlarged without blur
             side = [max(s, size) for s in side]
         out[n] = im if im.size == tuple(side) else im.resize(side, Image.NEAREST if im.size[0] <= 32 else Image.LANCZOS)

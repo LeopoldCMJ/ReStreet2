@@ -54,7 +54,7 @@ When two mods change the same thing, the higher `priority` wins (then the later 
 - A team has exactly five players; the fourth keeps goal. They may be new players or the game's own.
 - Positions: goalkeeper, defender, midfielder, forward. Stats go from 0 to 99, height is in inches.
 - `"stadiums": {"blocks": {"like": "westway", "name": "OVERWORLD", "country": "MINECRAFT", "model": "models/stadium.glb"}}` adds a stadium to
-  the game's (`"replaces"` instead of `"like"` takes that venue's place); up to 32. The model is a GLB in metres, y up, with UVs and one texture per material (cut-out where the texture is see-through), vertex
+  the game's (`"replaces"` instead of `"like"` takes that venue's place); up to 32. The model is a GLB in metres, y up, with UVs and one texture per material (cut-out where the texture is see-through; sides up to 1024, 256 colours), vertex
   colours as light; the pitch is x -16.83 to 16.83 and z -9.35 to 9.35, goals 5.16 wide and 1.37 high at both x ends. About 10,000 quads work.
   Walls the ball bounces off, light and cameras stay the venue's; `"files": {"lit.dat": "light.txt"}` replaces its text files.
 - `tables` changes existing rows of any game table. `./restreet sdk show xdbrulesets` prints a table;

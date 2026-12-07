@@ -56,7 +56,8 @@ s.quad("floor", (-20, 0, 12), (20, 0, 12), (20, 0, -12), (-20, 0, -12), repeat=(
 s.save("stadium.glb")
 ```
 
-Limits: a body is at most 14 bones and 30 weightings, limbs do not bend; a stadium about 10,000 quads, one texture per material, pictures become 64x64.
+Limits: a body is at most 14 bones and 30 weightings, limbs do not bend; a stadium about 10,000 quads, one texture per material; picture sides become powers of two up to 1024
+(the game's venues use one 1024x512 ground and mostly 64 to 256 pictures), in 256 colours, and pixel art of 32 or less is enlarged to 64 without blur.
 The ball's walls, light and cameras of a stadium are those of the venue it is `like`; `"files": {"wall.dat": "...", "lit.dat": "..."}` replaces them.
 A complete example is the Minecraft mod (a repository of its own), which makes everything from Mojang's jar on the player's computer.
 
