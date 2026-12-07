@@ -275,7 +275,9 @@ def build(stages=BUILD_STAGES):
     elif JSON: say("the game's program is translated already")
     stage("compile", stages)
     flags, profile = cpu_flags(), paths.BUILD / "game.profdata"
-    if profile.is_file(): flags += f" -fprofile-use={profile} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+    if profile.is_file():  # the profile's hash in the flags: a new profile (./restreet tune again) compiles everything again with it
+        stamp = hashlib.sha256(profile.read_bytes()).hexdigest()[:12]
+        flags += f" -fprofile-use={profile} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -DPS2_PGO_STAMP=0x{stamp}"
     compile_game(paths.EXE.parent, flags, jobs)
     emit("result", exe=str(paths.EXE))
     return 0
@@ -294,7 +296,9 @@ def tune():
     jobs, work, raw = os.environ.get("JOBS", str(os.cpu_count() or 4)), paths.BUILD / "tune", paths.BUILD / "tune-data"
     compile_game(work, f"{cpu_flags()} -fprofile-generate={raw} -fprofile-update=atomic -DPS2_PROFILE_GENERATE", jobs)
     shutil.rmtree(raw, ignore_errors=True)
-    run(*PY, ROOT / "tools/sdk.py", "shot", "--out", paths.BUILD / "tune-pictures", "--frames", "1500", "--every", "500", env={**os.environ, "RESTREET_EXE": str(work / "ps2run")})
+    for renderer in ("classic", "gpu"):  # both renderers: trained on one only, the other's drawing thread is laid out as cold code
+        run(*PY, ROOT / "tools/sdk.py", "shot", "--out", paths.BUILD / "tune-pictures" / renderer, "--frames", "1500", "--every", "500", "--renderer", renderer,
+            env={**os.environ, "RESTREET_EXE": str(work / "ps2run")})
     found = list(raw.glob("*.profraw"))
     if not found: sys.exit("the measuring run left no profile")
     run(*(["xcrun", "llvm-profdata"] if profdata == "xcrun-llvm-profdata" else ["llvm-profdata"]), "merge", "-o", paths.BUILD / "game.profdata", *found)

@@ -262,8 +262,8 @@ def pack(mod):
 
 # --- shot ---
 
-def shot(mods, out, team, stadium, frames, every, keep):
-    """Merge the mods, start the game without a window, press through to a match, write PNG pictures."""
+def shot(mods, out, team, stadium, frames, every, keep, renderer="classic"):
+    """Merge the mods, start the game without a window, press through to a match, write PNG pictures (renderer gpu: the card path)."""
     import restreet_mods, restreet_play
     from PIL import Image
     base, out = play_layer(), Path(out).resolve()
@@ -296,6 +296,7 @@ def shot(mods, out, team, stadium, frames, every, keep):
         for d in ("ee-live", "vu-live"): (paths.HOME / "live" / d).mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PS2_", "FS2_"))}
         env.update(restreet_play.RUNTIME_ENV, PS2_SCALE="2", PS2_SCENE="3", PS2_EE_LIVE=str(paths.HOME / "live/ee-live"), PS2_VU_LIVE=str(paths.HOME / "live/vu-live"))
+        if renderer == "gpu": env.update(restreet_play.GPU_RENDERER_ENV)
         if report.get("texture_overrides"): env["PS2_TEX_OVERRIDE_DIR"] = str(layer / "textures")
         with (out / "game.log").open("w") as log: code = subprocess.run(cmd, env=env, cwd=paths.EXE.parent, stdout=log, stderr=log, timeout=900).returncode
         made = []
@@ -339,6 +340,7 @@ def main(argv=None):
     p = sub.add_parser("check"); p.add_argument("mod", nargs="?")
     p = sub.add_parser("shot"); p.add_argument("mods", nargs="*"); p.add_argument("--out", required=True); p.add_argument("--team"); p.add_argument("--stadium")
     p.add_argument("--frames", type=int, default=600); p.add_argument("--every", type=int, default=100); p.add_argument("--keep-layer", action="store_true")
+    p.add_argument("--renderer", choices=("classic", "gpu"), default="classic")
     p = sub.add_parser("list"); p.add_argument("what", choices=("players", "teams", "stadiums", "tables", "files", "textures")); p.add_argument("word", nargs="?")
     p = sub.add_parser("show"); p.add_argument("table"); p.add_argument("id", nargs="?")
     p = sub.add_parser("find"); p.add_argument("text")
@@ -349,7 +351,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "new": return new(a.kind, a.name, a.into)
     if a.cmd == "check": return check(a.mod)
-    if a.cmd == "shot": return shot(a.mods, a.out, a.team, a.stadium, a.frames, a.every, a.keep_layer)
+    if a.cmd == "shot": return shot(a.mods, a.out, a.team, a.stadium, a.frames, a.every, a.keep_layer, a.renderer)
     if a.cmd == "list": return list_(a.what, a.word)
     if a.cmd == "show": return show(a.table, a.id)
     if a.cmd == "find": return find(a.text)
