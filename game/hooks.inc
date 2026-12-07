@@ -24,3 +24,32 @@ static inline std::uint32_t venue_row(std::uint32_t id) {
     return id;
 }
 static inline void front_screen(std::uint32_t screen) { st32(0x8F200u, screen); }
+// cMoviePlayer::PlayMovie (0x2bb510), its name argument: true skips the film as if it could not be opened (the game goes on to the next
+// screen). PS2_SKIP_INTRO=1 (restreet play sets it unless --intro) skips the EA BIG logo and the intro film the first time each is asked
+// for, so the game starts at its title; later plays (the title's idle loop) are kept. PS2_MOVIE_LOG: each film asked for, on stderr.
+static inline bool movie_skip(std::uint32_t name) {
+    static const bool on = [] { const char *v = ::getenv("PS2_SKIP_INTRO"); return v && v[0] == '1'; }();
+    static const bool log = ::getenv("PS2_MOVIE_LOG") != nullptr;
+    static unsigned skipped = 0;  // 1: the logo, 2: the intro film
+    char s[64];
+    unsigned n = 0;
+    for (; name && n < 63; ++n) {
+        const char ch = static_cast<char>(ld8(name + n));
+        if (!ch) break;
+        s[n] = (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 32) : ch;
+    }
+    s[n] = 0;
+    const auto has = [&](const char *w) {
+        for (unsigned i = 0; s[i]; ++i) {
+            unsigned k = 0;
+            while (w[k] && s[i + k] == w[k]) ++k;
+            if (!w[k]) return true;
+        }
+        return false;
+    };
+    const unsigned kind = has("EABIG") ? 1u : has("INTRO") ? 2u : 0u;
+    const bool skip = on && kind && !(skipped & kind);
+    if (skip) skipped |= kind;
+    if (log) venue_log("[movie] %s%s\n", s, skip ? " (skipped)" : "");
+    return skip;
+}

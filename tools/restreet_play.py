@@ -107,6 +107,13 @@ def pipeline_list(data: Path) -> Path:
     return path
 
 
+def intro_env(intro: bool, scripted: bool, online: bool) -> dict:
+    """The boot films (EA BIG logo, intro) are skipped, so a start goes straight to the title (movie_skip in game/hooks.inc), unless
+    --intro asks for them. Scripted runs (--press) keep them: their frame numbers count from the films. Online games keep them too:
+    every computer must take the same way through the boot, and another computer may have a build without the skip."""
+    return {} if intro or scripted or online else {"PS2_SKIP_INTRO": "1"}
+
+
 def player_env(multitap: bool, keyboard_player: bool) -> dict:
     """Up to four players: controller 1 in port 1, controllers 2 to 4 in a multitap in port 2 (docs/experiments/local-player-slot-audit.md)."""
     env = {}
@@ -194,6 +201,7 @@ def main(argv=None) -> int:
                     "(experimental). Default: the in-game Graphics page's choice")
     ap.add_argument("--no-multitap", action="store_true", help="two players only: no multitap in controller port 2")
     ap.add_argument("--keyboard-player", action="store_true", help="the keyboard is player 1 alone; controllers start at player 2")
+    ap.add_argument("--intro", action="store_true", help="play the EA BIG logo and the intro film at boot (skipped by default)")
     ap.add_argument("--no-mods", action="store_true", help="ignore DATA_DIR/mods")
     ap.add_argument("--dump-textures", action="store_true", help="record this session's textures for restreet_remaster.py")
     ap.add_argument("--no-warm-up", action="store_true", help="do not prepare on-the-fly code before playing")
@@ -269,6 +277,7 @@ def main(argv=None) -> int:
     env["PS2_WINDOW_TITLE"] = WINDOW_TITLE
     env.update(player_env(not a.no_multitap, a.keyboard_player))
     env.update(screen_env(a.widescreen, a.no_widescreen))
+    env.update(intro_env(a.intro, bool(a.press), False))
     env.update(PS2_EE_LIVE=str(data / "live" / "ee-live"), PS2_VU_LIVE=str(data / "live" / "vu-live"))
     for item in a.env:
         key, _, value = item.partition("=")
@@ -315,6 +324,7 @@ def main(argv=None) -> int:
                 c.write_bytes(online["card"])
             else:
                 c.unlink(missing_ok=True)
+            e.pop("PS2_SKIP_INTRO", None)  # intro_env: online games keep the films
             e.update(online["env"])
             e["PS2_FAST_BOOT"] = str(FAST_BOOT_FRAMES)  # every computer boots together: as fast as the slowest can
             e.update({k: v for k, v in os.environ.items() if k.startswith("PS2_NET_TEST_")})
@@ -339,7 +349,7 @@ def main(argv=None) -> int:
 
     if a.dry_run:
         cmd, _ = make(None, None)
-        log(step="play", command=cmd, scale_default=env.get("PS2_SCALE"))
+        log(step="play", command=cmd, scale_default=env.get("PS2_SCALE"), skip_intro=env.get("PS2_SKIP_INTRO") == "1")
         return 0
     # The game runs as a child of this launcher, which keeps the online lobby (the game's Online page, or --host / --join) and starts
     # the game again for each online game and after it (tools/restreet_games.py).

@@ -38,3 +38,11 @@ def test_screen_env():
     assert restreet_play.screen_env(False, False) == {}  # the Graphics page decides: by default the game's own Widescreen option
     assert restreet_play.screen_env(True, False) == {"PS2_SCREEN": "16:9"}
     assert restreet_play.screen_env(False, True) == {"PS2_SCREEN": "4:3"}
+
+
+def test_intro_env():
+    # a normal start skips the boot films; --intro, scripted routes and online games keep them
+    assert restreet_play.intro_env(False, False, False) == {"PS2_SKIP_INTRO": "1"}
+    assert restreet_play.intro_env(True, False, False) == {}
+    assert restreet_play.intro_env(False, True, False) == {}
+    assert restreet_play.intro_env(False, False, True) == {}

@@ -162,5 +162,17 @@
     "if (c.r[14].d[0] == 0ull) { breakpoint(c, 0x003195CCu);  goto L_00319758; }"
    ]
   ]
+ },
+ {
+  "unit": "unit_006E.cpp",
+  "why": "cMoviePlayer::PlayMovie (0x2bb510): with PS2_SKIP_INTRO=1 the boot films (EA BIG logo, intro) are not opened; the function takes its own 'cannot open' way out (stop, return -1) and the game shows its title (movie_skip in game/hooks.inc)",
+  "after": "L_002BB510:",
+  "before": "L_002BB548:",
+  "edits": [
+   [
+    "{ c.r[31].sd[0] = static_cast<std::int32_t>(0x002BB548u); set32(c.r[4], c.r[4].w[0] + 23160u);",
+    "if (movie_skip(c.r[19].w[0])) goto L_002BB5B0; { c.r[31].sd[0] = static_cast<std::int32_t>(0x002BB548u); set32(c.r[4], c.r[4].w[0] + 23160u);"
+   ]
+  ]
  }
 ]
