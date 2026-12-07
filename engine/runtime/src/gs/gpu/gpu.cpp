@@ -5888,6 +5888,38 @@ void local_copy(const State &s) {
     dispatch_linear(kCopyWrite, w * h * g_scale * g_scale, write);
 }
 
+// The byte offset (from the palette's base, the low two bits cleared) and bit shift of each entry of a CSM1 palette of one format, at
+// base 0: fmt_words puts the base (a multiple of 256 bytes) only in the first word, and loc_at_1x adds it, so the offsets hold for any base.
+struct ClutTable {
+    std::uint32_t at[256];
+    std::uint8_t shift[256];
+    bool ready = false;
+};
+const ClutTable &clut_table(std::uint32_t cpsm, bool eight) {
+    static ClutTable tables[64][2];
+    ClutTable &tb = tables[cpsm & 63u][eight ? 1 : 0];
+    if (!tb.ready) {
+        std::uint32_t f[5];
+        fmt_words(cpsm, 0, 1, f);
+        for (std::uint32_t k = 0; k < (eight ? 256u : 16u); ++k) {
+            std::uint32_t x = 0, y = 0;
+            if (eight) {
+                const std::uint32_t j = (k & ~0x18u) | ((k & 0x08u) << 1u) | ((k & 0x10u) >> 1u);
+                x = j & 15u;
+                y = j >> 4u;
+            } else {
+                x = k & 7u;
+                y = k >> 3u;
+            }
+            std::uint32_t shift = 0, mask = 0;
+            tb.at[k] = loc_at_1x(f, x, y, shift, mask) * 4u;
+            tb.shift[k] = static_cast<std::uint8_t>(shift);
+        }
+        tb.ready = true;
+    }
+    return tb;
+}
+
 void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
     flush_image();
     if (g_clut_loads + 2 >= kClutSlots) {
@@ -5921,6 +5953,22 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
         const bool eight = rec[6] != 0;
         const std::uint32_t csa = rec[5], start = csm ? (csa * 16u) & 511u : eight ? 0u : (csa & 15u) * 16u;
         const std::uint32_t count = eight ? 256u : 16u;
+        // The usual layout (CSM1): where each entry lies relative to the palette's base depends only on the format, so it is worked out
+        // once per format (clut_table) instead of through the swizzle for each of the 256 entries of every load. With texture mods
+        // (PS2_TEX_OVERRIDE_DIR) this runs for every palette load, on the drawing thread. PS2_CLUT_TABLE=0: the
+        // old way; PS2_CLUT_TABLE=check: both, and a line on stderr for any entry that differs.
+        static const std::string table_mode = os::env("PS2_CLUT_TABLE");
+        if (!csm && table_mode != "0") {
+            const ClutTable &tb = clut_table(cpsm, eight);
+            const std::uint8_t *vram = g_state_vram_1x.data();
+            auto &dst = g_dump_clut[next];
+            for (std::uint32_t k = 0; k < count; ++k) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, vram + ((f[0] + tb.at[k]) & 0x3FFFFCu), 4);
+                dst[(start + k) & 511u] = (word >> tb.shift[k]) & f[4];
+            }
+            if (table_mode != "check") goto clut_done;
+        }
         for (std::uint32_t k = 0; k < count; ++k) {
             std::uint32_t x = 0, y = 0;
             if (csm) {
@@ -5934,9 +5982,13 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
                 x = k & 7u;
                 y = k >> 3u;
             }
-            g_dump_clut[next][(start + k) & 511u] = read_pixel_1x(f, x, y);
+            const std::uint32_t v = read_pixel_1x(f, x, y);
+            if (!csm && table_mode == "check" && g_dump_clut[next][(start + k) & 511u] != v)
+                std::fprintf(stderr, "[clut-table] differs: psm %u cbp %u entry %u table %08x swizzle %08x\n", cpsm, cbp, k, g_dump_clut[next][(start + k) & 511u], v);
+            g_dump_clut[next][(start + k) & 511u] = v;
         }
     }
+clut_done:
     if (g_dec_on) id_clut(op.rec);
     if (g_live) hw::pal_clut(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, psm == PSMT8 || psm == PSMT8H);  // after queue_pre (a pending batch that overwrites the palette was flushed by it)
     if (hwcache::g_on) hwcache::clut_load(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, (psm == PSMT8 || psm == PSMT8H) ? 1u : 0u, cbw, cou, cov);

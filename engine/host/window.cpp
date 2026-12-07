@@ -2338,7 +2338,8 @@ WaitLog g_waits;
 
 // PS2_FRAME_LOG=<file>: one line per emulated frame, to find what happens when a scene suddenly gets slow (docs/speed.md, the arena).
 // Columns: frame number, milliseconds since the previous frame, CPU milliseconds all the threads used meanwhile, milliseconds the emulation
-// thread waited for the window thread and for the sound, shapes drawn, vector programs run by the slow interpreter, sound queued (ms).
+// thread waited for the window thread and for the sound, shapes drawn, vector programs run by the slow interpreter, sound queued (ms),
+// the time at the end of the frame (CLOCK_MONOTONIC seconds, the clock of perf record -k CLOCK_MONOTONIC, to find a slow frame in a profile).
 struct FrameLog {
     std::FILE *file = nullptr;
     std::uint64_t last_counter = 0, last_prims = 0, last_interpreted = 0;
@@ -2347,7 +2348,7 @@ struct FrameLog {
         const std::string path = ps2::os::env("PS2_FRAME_LOG");
         if (!path.empty()) {
             file = ps2::os::open(path, "w");
-            if (file) std::fprintf(file, "frame wall_ms cpu_ms wait_window_ms wait_sound_ms shapes interpreted audio_ms\n");
+            if (file) std::fprintf(file, "frame wall_ms cpu_ms wait_window_ms wait_sound_ms shapes interpreted audio_ms mono_s\n");
         }
     }
     void frame(double wait_window_ms, double wait_sound_ms, double queued_ms) {
@@ -2355,9 +2356,10 @@ struct FrameLog {
         const double cpu = process_cpu_seconds();
         const std::uint64_t prims = ps2::primitives_drawn(), interpreted = ps2::vu1_interpreted_calls();
         if (last_counter)
-            std::fprintf(file, "%llu %.2f %.2f %.2f %.2f %llu %llu %.0f\n", static_cast<unsigned long long>(ps2::frames_run()),
+            std::fprintf(file, "%llu %.2f %.2f %.2f %.2f %llu %llu %.0f %.4f\n", static_cast<unsigned long long>(ps2::frames_run()),
                          static_cast<double>(now - last_counter) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency()), (cpu - last_cpu) * 1000.0,
-                         wait_window_ms, wait_sound_ms, static_cast<unsigned long long>(prims - last_prims), static_cast<unsigned long long>(interpreted - last_interpreted), queued_ms);
+                         wait_window_ms, wait_sound_ms, static_cast<unsigned long long>(prims - last_prims), static_cast<unsigned long long>(interpreted - last_interpreted), queued_ms,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
         last_counter = now;
         last_cpu = cpu;
         last_prims = prims;
