@@ -185,13 +185,19 @@ def zone_of(piece, header: int) -> str:
 def compact(piece, found: dict[int, int]) -> set[int]:
     """Drop the lists' words and the geometry only they draw; what is left moves down, with every pointer.
     Returns the headers' new addresses."""
-    drop = []
+    words = [(begin, head // 16 * 16) for head, begin in found.items()]
+    in_words = lambda at: any(a <= at < b for a, b in words)
+    # Geometry something else points into stays (Rio's morph zones animate their vertices through a skeleton);
+    # its list is still emptied, so it is never drawn.
+    pointed = sorted(piece.word(at) for at, info in piece.relocs.items() if info == piece.local and not in_words(at) and at not in found)
+    drop = list(words)
     for head, begin in found.items():
-        drop.append((begin, head // 16 * 16))
         for at in range(begin, head, 4):
             if piece.word(at) >> 16 == 0x3000 and piece.relocs.get(at + 4) == piece.local:
                 data = piece.word(at + 4)
-                drop.append((data, data + (piece.word(at) & 0xFFFF) * 16))
+                end = data + (piece.word(at) & 0xFFFF) * 16
+                if not any(data <= p < end for p in pointed):
+                    drop.append((data, end))
     joined = []
     for a, b in sorted((a, b) for a, b in drop if b > a):
         if joined and a <= joined[-1][1]:
