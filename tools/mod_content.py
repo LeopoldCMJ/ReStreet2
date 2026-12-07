@@ -24,7 +24,7 @@ STATS = {"pace": "rating_7", "shooting": "rating_8", "skill": "rating_9", "defen
 POSITIONS = {"goalkeeper": 0, "defender": 1, "midfielder": 2, "forward": 3}
 PLAYER_KEYS = {"like", "last_name", "first_name", "number", "position", "stats", "height", "stat_columns", "look_columns", "model", "shirt"}
 TEAM_KEYS = {"like", "name", "rating", "players", "columns", "flag"}
-STADIUM_KEYS = {"like", "replaces", "name", "country", "model", "files", "columns"}
+STADIUM_KEYS = {"like", "replaces", "name", "country", "model", "files", "columns", "movers"}
 PLAYER_IDS = range(616, 800)  # free on the disc, below the game's own placeholder ids
 TEAM_IDS = range(320, 500)  # from 500 the game means teams created by the player; up to 310 there are pictures by team id
 VENUE_IDS = range(101, 133)  # from 999: pitches the player creates
@@ -339,7 +339,7 @@ class Content:
         path = self.pack_file(f"{where} model", t.get("model"))
         import stadium_model
         try:
-            scene = stadium_model.package(refpack.decode(big[at:at + size]), path, extra)
+            scene = stadium_model.package(refpack.decode(big[at:at + size]), path, extra, *([t["movers"]] if "movers" in t else []))
         except (ValueError, KeyError, IndexError, TypeError, OSError) as e:
             raise ValueError(f"{where}: {t.get('model')}: {e}") from e
         number = len(self.stadiums) + 1

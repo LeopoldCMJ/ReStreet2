@@ -50,3 +50,41 @@ def test_rio_frame_keeps_morph_geometry(tmp_path):
     piece = eagl_model.Piece(files["pitch.ord"], files["pitch.orl"])
     drawn = [h for h in stadium_model.lists(piece)]
     assert drawn and ssh_decode.images(files["pitch.ssh"])
+
+
+def test_set_path_keeps_the_rest_byte_for_byte():
+    text = "2\r\nZone_a,1\r\nPATH0\r\nNum_Locators,2\r\nLoopType,0\r\nLocator0\r\nVelocity,-1,0,0\r\nPos,0,0,0\r\nWait,1\r\nLocator1\r\nVelocity,1,0,0\r\nPos,5,0,0\r\nWait,2\r\n4\r\nPLANE0\r\nSize,1,1\r\n"
+    out = stadium_model.set_path(text, "Zone_a", [(0, 0, 0), (0, 0, 100), (50, 0, 100)], 10.0, [1, 2, 3])
+    assert out.startswith("2\r\nZone_a,1\r\nPATH0\r\nNum_Locators,3\r\nLoopType,0\r\nLocator0\r\n")
+    assert out.endswith("Wait,3\r\n4\r\nPLANE0\r\nSize,1,1\r\n")
+    assert "Velocity,0,0,10\r\nPos,0,0,100" in out                    # velocity points along the stretch that arrives there
+    assert stadium_model.set_path(text, "Zone_a", [(0, 0, 0), (5, 0, 0)], 1.0, [1, 2]) == text
+
+
+def test_movers_go_in_the_frames_moving_zones(tmp_path):
+    """A GLB node mover:NAME is drawn in a moving zone of the frame, with its path written to moving_geo.dat."""
+    import pytest
+    import disc_layer, glb, eagl_model
+    s = glb.Scene().material("floor", Image.new("RGBA", (64, 64), (90, 90, 90, 255))).material("box", Image.new("RGBA", (16, 16), (200, 0, 0, 255)))
+    s.quad("floor", (-20, 0, 9), (20, 0, 9), (20, 0, -9), (-20, 0, -9), repeat=(4, 2))
+    s.mover("van").box("box", (20, 0, -1), (22, 2, 1))
+    s.save(tmp_path / "s.glb")
+    frame = _frame("WESTWAY")
+    with pytest.raises(ValueError, match="without a path"):
+        stadium_model.package(frame, tmp_path / "s.glb", {})
+    with pytest.raises(ValueError, match="does not have"):
+        stadium_model.package(frame, tmp_path / "s.glb", {}, {"van": {"path": [[21, 0, 0], [21, 0, 5]], "speed": 1}, "bus": {"path": [[0, 0, 0], [1, 0, 0]], "speed": 1}})
+    out = stadium_model.package(frame, tmp_path / "s.glb", {}, {"van": {"path": [[21, 0, 0], [21, 0, 5]], "speed": 1, "wait": [2, 3]}})
+    files = {n: out[o:o + k] for n, o, k in disc_layer.big_index(out)}
+    geo = files["moving_geo.dat"].decode()
+    zone = stadium_model.mover_zones(geo)[0]
+    assert f"{zone},1\r\nPATH0\r\nNum_Locators,2" in geo and "Pos,-826.7721,0,196.8505\r\nWait,3" in geo
+    piece = eagl_model.Piece(files["pitch.ord"], files["pitch.orl"])
+    drawn = {stadium_model.zone_of(piece, h) for h in stadium_model.lists(piece)}
+    assert zone + "_compile" in drawn
+
+
+def test_show_always_turns_on_every_camera_for_drawn_zones():
+    text = "2\r\nZone_b_compile,1\r\nvgrp_b,0,1,1\r\nZone_x_compile,2\r\nvgrp_x1,0,0,1\r\nvgrp_x2,1,0,1\r\n"
+    assert stadium_model.show_always(text, ["Zone_x_compile"]) == "2\r\nZone_b_compile,1\r\nvgrp_b,0,1,1\r\nZone_x_compile,2\r\nvgrp_x1,1,1,1\r\nvgrp_x2,1,1,1\r\n"
+    assert stadium_model.show_always(text, []) == text

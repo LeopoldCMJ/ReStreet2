@@ -61,6 +61,22 @@ Limits: a body is at most 14 bones and 30 weightings, limbs do not bend; a stadi
 The ball's walls, light and cameras of a stadium are those of the venue it is `like`; `"files": {"wall.dat": "...", "lit.dat": "..."}` replaces them.
 A complete example is the Minecraft mod (a repository of its own), which makes everything from Mojang's jar on the player's computer.
 
+### Moving parts
+
+A stadium can have parts that travel along a path, the way the game's venues have cars and scooters. They use the moving zones of the
+venue the stadium is `like`: Westway 3, New York 5, Roma 3, Barra 2, Cameroon 2, Mexico 2, Rio 1, Berlin and Marseille none.
+Model each one where it is at the first point of its path, as a GLB node named `mover:NAME` (`glb.Scene().mover("van")` returns a part
+to draw into), and give its path:
+
+```json
+"stadiums": {"paris": {"like": "westway", "model": "models/stadium.glb",
+  "movers": {"van": {"path": [[-29.5, 0, 3.4], [-24.6, 0, 3.4]], "speed": 0.9, "wait": [6, 9]}}}}
+```
+
+Points are metres in the GLB's axes, `speed` metres per second, `wait` seconds at each point (one number or one per point). Parts slide
+without turning. Seen in game on Westway: a part is drawn moved along its path, a three-point path works, see-through pictures work on a
+moving part. Keep paths behind the walls: players and the ball do not collide with moving parts.
+
 ## Pictures
 
 `sdk list textures WORD` names the pictures of the disc (key, size, where from). `sdk picture MOD KEY` puts one into the mod at twice the size. Repaint it and

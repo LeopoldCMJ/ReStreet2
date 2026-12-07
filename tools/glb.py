@@ -85,9 +85,18 @@ class Character:
 
 
 class Scene:
-    def __init__(self): self.images, self.parts = {}, {}
+    def __init__(self): self.images, self.parts, self.movers = {}, {}, {}
 
     def material(self, name, image): self.images[name] = image; self.parts.setdefault(name, []); return self
+
+    def mover(self, name):
+        """A part that travels along a path (content.json movers[name]); model it where it is at the path's first point.
+        It shares this scene's materials."""
+        if name not in self.movers:
+            m = Scene(); m.images, m.parts = self.images, {k: [] for k in self.parts}; self.movers[name] = m
+        m = self.movers[name]
+        for k in self.parts: m.parts.setdefault(k, [])
+        return m
 
     def quad(self, material, a, b, c, d, repeat=(1, 1), light=1.0):
         """Corners counter-clockwise seen from the front; the picture's top left is at d, bottom left at a."""
@@ -104,17 +113,25 @@ class Scene:
         return self
 
     def save(self, path):
-        buf, prims, names = _Buffer(), [], [n for n, p in self.parts.items() if p]
-        for m, name in enumerate(names):
-            pos, tex, col, tri = [], [], [], []
-            for corners, (ru, rv), light in self.parts[name]:
-                base, k = len(pos), max(0, min(255, round(light * 255)))
-                for p, q in zip(corners, ((0, rv), (ru, rv), (ru, 0), (0, 0))): pos.append(tuple(map(float, p))); tex.append(q); col.append((k, k, k, 255))
-                tri += [base, base + 1, base + 2, base, base + 2, base + 3]
-            prims.append({"material": m, "attributes": {"POSITION": buf.array(pos, "f", 5126, "VEC3", True), "TEXCOORD_0": buf.array(tex, "f", 5126, "VEC2"),
-                          "COLOR_0": buf.array(col, "B", 5121, "VEC4")}, "indices": buf.array([(i,) for i in tri], "I", 5125, "SCALAR")})
-            buf.accessors[prims[-1]["attributes"]["COLOR_0"]]["normalized"] = True
-        _write(path, {"scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"name": "scene", "mesh": 0}], "meshes": [{"primitives": prims}],
+        buf, groups = _Buffer(), [("scene", self)] + [(f"mover:{k}", m) for k, m in self.movers.items()]
+        names = [n for n in self.images if any(g.parts.get(n) for _, g in groups)]
+        meshes = []
+        for _, g in groups:
+            prims = []
+            for m, name in enumerate(names):
+                if not g.parts.get(name): continue
+                pos, tex, col, tri = [], [], [], []
+                for corners, (ru, rv), light in g.parts[name]:
+                    base, k = len(pos), max(0, min(255, round(light * 255)))
+                    for p, q in zip(corners, ((0, rv), (ru, rv), (ru, 0), (0, 0))): pos.append(tuple(map(float, p))); tex.append(q); col.append((k, k, k, 255))
+                    tri += [base, base + 1, base + 2, base, base + 2, base + 3]
+                prims.append({"material": m, "attributes": {"POSITION": buf.array(pos, "f", 5126, "VEC3", True), "TEXCOORD_0": buf.array(tex, "f", 5126, "VEC2"),
+                              "COLOR_0": buf.array(col, "B", 5121, "VEC4")}, "indices": buf.array([(i,) for i in tri], "I", 5125, "SCALAR")})
+                buf.accessors[prims[-1]["attributes"]["COLOR_0"]]["normalized"] = True
+            meshes.append({"primitives": prims})
+        keep = [i for i, m in enumerate(meshes) if m["primitives"]]
+        _write(path, {"scene": 0, "scenes": [{"nodes": list(range(len(keep)))}],
+                      "nodes": [{"name": groups[i][0], "mesh": j} for j, i in enumerate(keep)], "meshes": [meshes[i] for i in keep],
                       "materials": [{"name": n, "pbrMetallicRoughness": {"baseColorTexture": {"index": i}}} for i, n in enumerate(names)],
                       "textures": [{"source": i} for i in range(len(names))],
                       "images": [{"bufferView": buf.view(png(self.images[n])), "mimeType": "image/png"} for n in names]}, buf)

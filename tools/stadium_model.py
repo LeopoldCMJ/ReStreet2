@@ -33,7 +33,13 @@ CUT_OUT = ("FifastClipTextureTranslucent1Bit0__EAGLMicroCode", "__EAGL::GeoPrimS
 
 
 def read_scene(path: Path):
-    """[(texture PIL image, [(positions, uvs, colours, triangles)])] in game units."""
+    """[(texture PIL image, [(positions, uvs, colours, triangles)])] in game units: everything but the movers."""
+    return [(image, parts) for image, parts in read_groups(path).get(None, {}).values()]
+
+
+def read_groups(path: Path) -> dict:
+    """{mover name or None: {texture key: (image, parts)}} in game units. A node named `mover:NAME` and everything below it
+    belong to mover NAME; the rest is the still scene."""
     from PIL import Image
     raw = path.read_bytes()
     if raw[:4] != b"glTF":
@@ -66,10 +72,12 @@ def read_scene(path: Path):
         return ("colour", colour), Image.new("RGBA", (16, 16), colour)
 
     out = {}
-    nodes = [(i, np.eye(4)) for i in g["scenes"][g.get("scene", 0)]["nodes"]]
+    nodes = [(i, np.eye(4), None) for i in g["scenes"][g.get("scene", 0)]["nodes"]]
     while nodes:
-        i, parent = nodes.pop()
+        i, parent, mover = nodes.pop()
         node = g["nodes"][i]
+        if str(node.get("name", "")).startswith("mover:"):
+            mover = node["name"].removeprefix("mover:")
         local = np.eye(4)
         if "matrix" in node:
             local = np.array(node["matrix"], float).reshape(4, 4).T
@@ -80,7 +88,7 @@ def read_scene(path: Path):
                                       [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]) * node.get("scale", (1, 1, 1))
             local[:3, 3] = node.get("translation", (0, 0, 0))
         world = parent @ local
-        nodes += [(c, world) for c in node.get("children", [])]
+        nodes += [(c, world, mover) for c in node.get("children", [])]
         for p in g["meshes"][node["mesh"]]["primitives"] if "mesh" in node else []:
             at = p["attributes"]
             if p.get("mode", 4) != 4 or not {"POSITION", "TEXCOORD_0"} <= set(at) or "indices" not in p:
@@ -92,8 +100,9 @@ def read_scene(path: Path):
                 c = array(at["COLOR_0"]).astype(float) / {"u1": 255, "u2": 65535}.get(array(at["COLOR_0"]).dtype.str[1:], 1)
                 colours[:, :c.shape[1]] = c * 128
             key, image = texture(p["material"])
-            out.setdefault(key, (image, []))[1].append((pos, array(at["TEXCOORD_0"]).astype(float), colours, array(p["indices"]).reshape(-1, 3)))
-    return [(image, parts) for image, parts in out.values()]
+            out.setdefault(mover, {}).setdefault(key, (image, []))[1].append(
+                (pos, array(at["TEXCOORD_0"]).astype(float), colours, array(p["indices"]).reshape(-1, 3)))
+    return out
 
 
 def cut_out(image) -> bool:
@@ -277,40 +286,124 @@ def set_bounds(piece, box: int, head: int, end: int, low, high) -> None:
     struct.pack_into("<6f", piece.data, box, *low, *high)
 
 
-def rebuild(ord_: bytes, orl: bytes, scene) -> tuple[bytes, bytes, dict]:
-    """(pitch.ord, pitch.orl, {shape name: image}) with the scene in place of everything the frame draws."""
+def main_zone(piece, found=None) -> str:
+    """The zone the scene is drawn in: the frame's b, a or ground zone."""
+    found = lists(piece) if found is None else found
+    zone = next((z for end in ("_b_compile", "_a_compile", "_ground_compile") for z in map(lambda h: zone_of(piece, h), sorted(found))
+                 if z.endswith(end)), None)
+    if zone is None:
+        raise ValueError("the frame stadium has no main zone")
+    return zone
+
+
+def show_always(text: str, zones) -> str:
+    """visibility.dat with every group of these zones shown by all cameras. Per zone "Zone_x_compile,N" then N groups
+    "name,side camera,end camera,cutscenes" (1 = drawn); Westway's moving zones are cutscene-only (0,0,1) and its b zone
+    is hidden from the side camera."""
+    lines, out, i = text.split("\n"), [], 0
+    want = set(zones)
+    while i < len(lines):
+        line = lines[i]; out.append(line); i += 1
+        head = line.rstrip("\r").split(",")
+        if len(head) == 2 and head[0] in want and head[1].isdigit():
+            for _ in range(int(head[1])):
+                g = lines[i]; end = "\r" if g.endswith("\r") else ""
+                name = g.rstrip("\r").split(",")[0]
+                out.append(f"{name},1,1,1{end}"); i += 1
+    return "\n".join(out)
+
+
+def rebuild(ord_: bytes, orl: bytes, scene, movers=None) -> tuple[bytes, bytes, dict]:
+    """(pitch.ord, pitch.orl, {shape name: image}) with the scene in place of everything the frame draws.
+
+    movers: {frame zone (without _compile): (scene, [offset of each path point from the first, inches])}; each is drawn in that
+    zone, whose geometry the game moves along its path. Its bounds cover the whole way."""
+    movers = movers or {}
     piece = eagl_model.Piece(ord_, orl)
     found = {h: b for h, b in lists(piece).items() if "_collision_" not in zone_of(piece, h)}
-    target_zone = next((z for end in ("_b_compile", "_a_compile", "_ground_compile") for z in map(lambda h: zone_of(piece, h), sorted(found))
-                        if z.endswith(end)), None)
-    if target_zone is None:
-        raise ValueError("the frame stadium has no main zone")
+    target_zone = main_zone(piece, found)
+    zones = {zone_of(piece, h) for h in found}
+    for zone in movers:
+        if zone + "_compile" not in zones:
+            raise ValueError(f"the frame stadium draws nothing in {zone}")
     heads = sorted(compact(piece, found))
     shapes = shape_symbols(piece)
-    if len(scene) > len(shapes):
-        raise ValueError(f"the scene has {len(scene)} textures; {len(shapes)} are possible")
+    pictures = [image for image, _ in scene]
+    for mover_scene, _ in movers.values():
+        pictures += [image for image, _ in mover_scene if not any(image is q for q in pictures)]
+    if len(pictures) > len(shapes):
+        raise ValueError(f"the scene has {len(pictures)} textures; {len(shapes)} are possible")
     if not scene:
         raise ValueError("the scene is empty")
-    items, images, low, high = [], {}, np.full(3, np.inf), np.full(3, -np.inf)
-    for (image, parts), (shape, sym) in zip(scene, sorted(shapes.items())):
+    sym_of, images = {}, {}
+    for image, (shape, sym) in zip(pictures, sorted(shapes.items())):
         images[shape] = image
-        for b in batches(parts):
-            items.append((CUT_OUT if cut_out(image) else SOLID, sym, b))
-        for pos, *_ in parts:
-            low, high = np.minimum(low, pos.min(0)), np.maximum(high, pos.max(0))
+        sym_of[id(image)] = sym
+
+    def items_of(groups):
+        items, low, high = [], np.full(3, np.inf), np.full(3, -np.inf)
+        for image, parts in groups:
+            for b in batches(parts):
+                items.append((CUT_OUT if cut_out(image) else SOLID, sym_of[id(image)], b))
+            for pos, *_ in parts:
+                low, high = np.minimum(low, pos.min(0)), np.maximum(high, pos.max(0))
+        items.sort(key=lambda i: i[0][2])  # see-through last
+        return items, low, high
+
     end_of_frame = len(piece.data)
     nothing = ((np.zeros(3), np.zeros(2), np.zeros(4)),) * 3
-    items.sort(key=lambda i: i[0][2])  # see-through last
+    items, low, high = items_of(scene)
     empty = drawing(piece, [(SOLID, items[0][1], [nothing])])
-    full = drawing(piece, items)
-    target = next(h for h in heads if zone_of(piece, h) == target_zone)
-    for head in heads:
-        piece.pointer(head, full if head == target else empty)
+    lists_of = {target_zone: (drawing(piece, items), low, high)}
+    for zone, (mover_scene, offsets) in movers.items():
+        m_items, m_low, m_high = items_of(mover_scene)
+        if not m_items:
+            raise ValueError(f"mover in {zone} has no geometry")
+        lows = [m_low + np.asarray(o, float) for o in offsets] + [m_low]
+        highs = [m_high + np.asarray(o, float) for o in offsets] + [m_high]
+        lists_of[zone + "_compile"] = (drawing(piece, m_items), np.min(lows, 0), np.max(highs, 0))
     boxes = sorted(s[1] for s in piece.symbols if s[0].startswith("__BBOX:::"))
-    box = max(b for b in boxes if b <= target)
-    after = min([b for b in boxes if b > target] + [end_of_frame])
-    set_bounds(piece, box, target, after, low.tolist(), high.tolist())
+    done = set()
+    for head in heads:
+        zone = zone_of(piece, head)
+        if zone in lists_of and zone not in done:
+            done.add(zone)
+            start, z_low, z_high = lists_of[zone]
+            piece.pointer(head, start)
+            box = max(b for b in boxes if b <= head)
+            after = min([b for b in boxes if b > head] + [end_of_frame])
+            set_bounds(piece, box, head, after, z_low.tolist(), z_high.tolist())
+        else:
+            piece.pointer(head, empty)
     return (*piece.files(), images)
+
+
+# ---------------------------------------------------------------- moving_geo.dat
+# A count line, then per zone "Zone_name,1" and PATH0 (Num_Locators, LoopType, per locator Velocity, Pos, Wait), then a count of
+# PLANE blocks (pictures that travel with it). Positions in inches, game axes. The zone's vertices are where it is at locator 0; the
+# game moves them by (position - Pos of locator 0). Velocity at locator i points along the stretch that arrives there (from i - 1),
+# its length the speed in inches per second (every venue's movers: 2 locators, LoopType 0).
+
+def mover_zones(text: str) -> list[str]:
+    """Zones that have a path, in file order."""
+    return re.findall(r"^(Zone_\w+),1\r?\nPATH0", text, re.M)
+
+
+def set_path(text: str, zone: str, points, speed: float, waits) -> str:
+    """moving_geo.dat with zone's path replaced; everything else unchanged. points in inches (game axes)."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    m = re.search(rf"^{zone},1{nl}PATH0{nl}Num_Locators,(\d+){nl}LoopType,(-?\d+){nl}", text, re.M)
+    if not m:
+        raise ValueError(f"moving_geo.dat has no path for {zone}")
+    lines = text[m.end():].split(nl)
+    rest = nl.join(lines[4 * int(m[1]):])
+    pts = [np.asarray(p, float) for p in points]
+    out = [f"{zone},1", "PATH0", f"Num_Locators,{len(pts)}", f"LoopType,{m[2]}"]
+    for i, p in enumerate(pts):
+        d = p - pts[i - 1]
+        v = d / max(np.linalg.norm(d), 1e-9) * speed
+        out += [f"Locator{i}", "Velocity," + ",".join(f"{x:.7g}" for x in v), "Pos," + ",".join(f"{x:.7g}" for x in p), f"Wait,{waits[i]:g}"]
+    return text[:m.start()] + nl.join(out) + nl + rest
 
 
 def textures(names, images, size=64) -> bytes:
@@ -330,11 +423,48 @@ def textures(names, images, size=64) -> bytes:
     return ssh_pack.build(out)
 
 
-def package(archive: bytes, glb: Path, extra: dict[str, bytes]) -> bytes:
-    """A stadium archive (stadium.big, unpacked) made from the frame archive, the scene and replaced text files."""
+def package(archive: bytes, glb: Path, extra: dict[str, bytes], movers: dict | None = None) -> bytes:
+    """A stadium archive (stadium.big, unpacked) made from the frame archive, the scene and replaced text files.
+
+    movers: {name: {"path": [[x, y, z] metres, ...], "speed": m/s, "wait": seconds or [per point]}}. GLB nodes named mover:NAME
+    are modelled where the mover is at its first point; each takes one of the frame's moving zones, in the order given."""
     import disc_layer
     files = {n: archive[o:o + s] for n, o, s in disc_layer.big_index(archive)}
-    files["pitch.ord"], files["pitch.orl"], images = rebuild(files["pitch.ord"], files["pitch.orl"], read_scene(glb))
+    groups = read_groups(glb)
+    movers = movers or {}
+    named = set(groups) - {None}
+    if named - set(movers):
+        raise ValueError(f"the model has movers without a path in content.json: {', '.join(sorted(named - set(movers)))}")
+    if set(movers) - named:
+        raise ValueError(f"content.json has movers the model does not have (nodes named mover:NAME): {', '.join(sorted(set(movers) - named))}")
+    placed = {}
+    if movers:
+        text = files.get("moving_geo.dat", b"").decode("latin1")
+        piece = eagl_model.Piece(files["pitch.ord"], files["pitch.orl"])
+        drawn = {zone_of(piece, h).removesuffix("_compile") for h in lists(piece)}
+        free = [z for z in mover_zones(text) if z in drawn]
+        if len(movers) > len(free):
+            raise ValueError(f"{len(movers)} movers; this frame stadium has {len(free)} ({', '.join(free)})")
+        for (name, m), zone in zip(movers.items(), free):
+            path = m.get("path")
+            if not isinstance(path, list) or len(path) < 2 or any(not isinstance(p, list) or len(p) != 3 for p in path):
+                raise ValueError(f"mover {name}: path is a list of at least two [x, y, z] points (metres)")
+            speed = m.get("speed")
+            if not isinstance(speed, (int, float)) or speed <= 0:
+                raise ValueError(f"mover {name}: speed is metres per second, above 0")
+            wait = m.get("wait", 0)
+            waits = wait if isinstance(wait, list) else [wait] * len(path)
+            if len(waits) != len(path) or any(not isinstance(w, (int, float)) or w < 0 for w in waits):
+                raise ValueError(f"mover {name}: wait is seconds, one number or one per point")
+            pts = [np.asarray(p, float) * (-INCHES, INCHES, INCHES) for p in path]
+            text = set_path(text, zone, pts, speed * INCHES, waits)
+            placed[zone] = ([(image, parts) for image, parts in groups[name].values()], [p - pts[0] for p in pts[1:]])
+        files["moving_geo.dat"] = text.encode("latin1")
+    still = [(image, parts) for image, parts in groups.get(None, {}).values()]
+    main = main_zone(eagl_model.Piece(files["pitch.ord"], files["pitch.orl"]))
+    files["pitch.ord"], files["pitch.orl"], images = rebuild(files["pitch.ord"], files["pitch.orl"], still, placed)
+    if "visibility.dat" in files:
+        files["visibility.dat"] = show_always(files["visibility.dat"].decode("latin1"), [main] + [z + "_compile" for z in placed]).encode("latin1")
     names = set(re.findall(rb"SHAPENAME=(\w+),", files["pitch.orl"]))
     files["pitch.ssh"] = textures({n.decode() for n in names}, images)
     for n, data in extra.items():

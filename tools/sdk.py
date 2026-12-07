@@ -327,7 +327,12 @@ def schema():
             "flag": {"type": "string"}, "columns": free}}},
         "stadiums": {"type": "object", "additionalProperties": {"type": "object", "required": ["model"], "additionalProperties": False, "properties": {
             "like": {"type": "string"}, "replaces": {"type": "string"}, "name": {"type": "string", "maxLength": 24}, "country": {"type": "string", "maxLength": 24},
-            "model": {"type": "string"}, "files": {"type": "object", "additionalProperties": {"type": "string"}}, "columns": free}}},
+            "model": {"type": "string"}, "files": {"type": "object", "additionalProperties": {"type": "string"}}, "columns": free,
+            "movers": {"type": "object", "description": "scene parts that travel: GLB nodes named mover:NAME, modelled at the first point; at most the frame's moving zones (Westway 3)",
+                       "additionalProperties": {"type": "object", "required": ["path", "speed"], "additionalProperties": False, "properties": {
+                "path": {"type": "array", "minItems": 2, "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "description": "points in metres, the GLB's axes"},
+                "speed": {"type": "number", "exclusiveMinimum": 0, "description": "metres per second"},
+                "wait": {"type": ["number", "array"], "items": {"type": "number", "minimum": 0}, "description": "seconds at each point"}}}}}}},
         "tables": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": free}},
         "memory": {"type": "array", "items": {"type": "object", "required": ["address", "value"], "additionalProperties": False, "properties": {
             "address": {"type": ["string", "integer"]}, "bytes": {"enum": [1, 2, 4]}, "value": {"type": "number"}, "why": {"type": "string"}}}}}}, indent=1))
