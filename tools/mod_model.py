@@ -2,9 +2,11 @@
 """Turn a blocky humanoid GLB (Minecraft-style cubes on named joints) into a player's model and texture.
 
 The game's models stand in a T pose (records of skel0000), face +z with the right hand at +x (left-handed), y up, about 76 units high.
-Each cube follows one joint: head, chest, upper_arm.L/R or thigh.L/R. Limbs stay straight, as in Minecraft, and turn at the game's
-shoulders and hips. The model keeps its own proportions (its neck comes to NECK_Y, or its hips to the game's if its legs are longer): where its legs are shorter than the game's, the
-torso hangs below the hips and covers the rest, so that the feet still stand on the ground.
+Each cube follows one joint: head, chest, upper_arm.L/R or thigh.L/R. Arms stay straight, as in Minecraft, and turn at the game's
+shoulders. The model keeps its own proportions (its neck comes to NECK_Y, or its hips to the game's if its legs are longer), so a
+block leg's top is usually below the game's hip joint. A leg therefore does not follow the thigh (it would swing about a point above
+it and fly out of the body when the game bends the knee): its top stays on the pelvis and its sole follows the shin, so the block
+runs from the model's own hip to the game's ankle, stays straight and keeps the feet on the ground.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import ssh_pack
 PELVIS, CHEST, HEAD = 1, 4, 6
 SHOULDER = {"R": 29, "L": 17}
 HIP = {"R": 46, "L": 40}
+SHIN = {"R": 48, "L": 42}  # knee to ankle
 HIP_Y, NECK_Y = 43.25, 60.0  # joint of the legs; where the model's neck comes to
 SHOULDER_X, SHOULDER_Y = 7.61, 62.62
 
@@ -89,7 +92,6 @@ def to_mesh(parts) -> eagl_model.Mesh:
     hip = float(max(ys("thigh", np.max)))
     neck = float(max(ys("chest", np.max)))
     scale = min(NECK_Y / neck, HIP_Y / hip)  # game units per metre; nothing is stretched
-    waist = hip * scale
     mesh = eagl_model.Mesh()
     for joint, pos, nrm, uvs, tris in parts:
         side = joint[-1] if joint[-2:] in (".L", ".R") else ""
@@ -104,7 +106,9 @@ def to_mesh(parts) -> eagl_model.Mesh:
                 at, normal = (-x * scale, y * scale, z * scale), (-nx, ny, nz)
                 weights = ((PELVIS if t < 0.25 else CHEST, 1.0),)
             elif joint.startswith("thigh"):
-                at, normal, weights = (-x * scale, y * scale, z * scale), (-nx, ny, nz), ((HIP[side], 1.0),)
+                at, normal = (-x * scale, y * scale, z * scale), (-nx, ny, nz)
+                up = min(max(y / top, 0.0), 1.0) if top > 0 else 1.0
+                weights = tuple((bone, w) for bone, w in ((PELVIS, up), (SHIN[side], 1.0 - up)) if w > 0)
             elif joint.startswith("upper_arm"):
                 sign = 1.0 if side == "R" else -1.0
                 along = SHOULDER_X + (SHOULDER_Y - top * scale) + (top - y) * scale
@@ -116,19 +120,7 @@ def to_mesh(parts) -> eagl_model.Mesh:
         for f in faces(tris):
             strip = [rows[i] for i in f]
             mesh.strips.append(strip)
-            if joint.startswith("thigh") and len(strip) == 4 and waist < HIP_Y - 1e-6:
-                mesh.strips += hidden_leg(strip, waist)
     return mesh
-
-
-def hidden_leg(strip, waist):
-    """The part of a leg's side between the model's waist and the game's hip joint, in the colour of the leg's upper edge."""
-    upper = [v for v in strip if v.pos[1] > waist - 1e-3]
-    lower = [v for v in strip if v.pos[1] < 1e-3]
-    if len(upper) != 2 or len(lower) != 2:
-        return []
-    lift = lambda v: eagl_model.Vertex((v.pos[0], HIP_Y, v.pos[2]), v.normal, v.uv, v.weights)
-    return [[upper[0], upper[1], lift(upper[0]), lift(upper[1])]]
 
 
 def texture_into(ssh: bytes, name: bytes, image, resample=0) -> bytes:

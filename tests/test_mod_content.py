@@ -255,9 +255,10 @@ class Models(unittest.TestCase):
             return joint, pos, np.tile([0.0, 0, 1], (8, 1)), np.zeros((8, 2)), np.array([[0, 1, 3], [0, 3, 2]])
         mesh = M.to_mesh([box("head", (-.25, 1.5, -.25), (.25, 2, .25)), box("chest", (-.25, .75, -.1), (.25, 1.5, .1)),
                           box("thigh.R", (-.25, 0, -.1), (0, .75, .1)), box("upper_arm.R", (-.5, .75, -.1), (-.25, 1.5, .1))])
-        head, chest, leg, hidden, arm = ([v for v in s] for s in mesh.strips)
-        self.assertEqual(max(v.pos[1] for v in hidden), M.HIP_Y); self.assertTrue(all(v.weights[0][0] == 46 for v in hidden))
-        self.assertEqual({v.weights[0][0] for v in leg}, {46}); self.assertEqual(min(v.pos[1] for v in leg), 0)
+        head, chest, leg, arm = ([v for v in s] for s in mesh.strips)
+        # A leg runs from the pelvis (its top) to the right shin (its sole): straight, feet on the ground, no swing about the game's hip.
+        self.assertEqual({v.weights for v in leg if v.pos[1] > 0}, {((M.PELVIS, 1.0),)})
+        self.assertEqual({v.weights for v in leg if v.pos[1] == 0}, {((M.SHIN["R"], 1.0),)}); self.assertEqual(min(v.pos[1] for v in leg), 0)
         self.assertAlmostEqual(max(v.pos[1] for v in leg), 30); self.assertTrue(all(v.pos[0] >= 0 for v in leg))  # right is +x
         self.assertEqual({v.weights[0][0] for v in chest}, {M.PELVIS, M.CHEST})
         self.assertAlmostEqual(min(v.pos[1] for v in head), M.NECK_Y); self.assertAlmostEqual(max(v.pos[0] for v in arm) - M.SHOULDER_X, M.SHOULDER_Y - 30)
