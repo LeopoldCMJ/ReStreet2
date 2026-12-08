@@ -63,9 +63,11 @@ When two mods change the same thing, the higher `priority` wins (then the later 
 - A new team shows after Street Ballers in Select Team. `"flag": "flag.png"` gives it its own flag in menus and match; otherwise it
   has the flag of the team it is like.
 - `"shirt": "shirt.png"` (player) is a picture laid out like the one `./restreet sdk new shirt NAME` writes. Change it, do not share the original.
-- `"model": "models/steve.glb"` (player) replaces the whole body by a block model: a GLB with one texture and one skin, each block on one
-  of the bones `head`, `chest`, `upper_arm.L`/`.R`, `thigh.L`/`.R`, standing with arms down, facing +z, left arm at +x, in metres with
-  blocks of 1/16 m like Minecraft's. It keeps its proportions and stays straight-limbed; `height` scales the player (72 leaves a two-block-high character about 80 inches tall, 62 about 69). Up to 30 weightings and 14 bones.
+- `"model": "models/steve.glb"` (player) replaces the whole body by your own character: a GLB with one texture and one skin rigged to the
+  game's skeleton (`./restreet sdk rig OUT.glb` writes it, joint names in `tools/rig.py`). Model it in the skeleton's T pose, facing +z, its
+  left at +x, in metres, and weight each vertex to up to four of the game's joints; leave the joints where they are. The game animates it
+  with its own bones, so how it bends is your weighting. `height` scales the player (72 = as modelled). Up to 14 bones and 30 different
+  weightings per character.
 - Ids are given out in order of priority, so a save made with one set of mods may name other players with another.
 
 ## Pictures

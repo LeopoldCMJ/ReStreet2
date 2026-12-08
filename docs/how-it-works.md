@@ -46,11 +46,11 @@ MTAPMAN drives a multitap in port 2: device 0x21 on SIO2 ports 2 and 3, `12` ask
 
 - A player is 17 parts, each with an id from `xdbplayer` (0 leaves the part out): shirt f3, shorts f18, legs f29, head f1, hair, split hair f2,
   extras, shoes f37, gloves f41. Second and third kits: f7/f8, f10/f11. Texture ids follow (f4); f5/f6/f9/f12 tint, 17 is neutral. Height f62.
-- EAGL player pieces: format in the head of `tools/eagl_model.py`. Bones are record numbers of `skel0000.ord` (head 6, chest 4, pelvis 1,
-  shoulders 29/17, hips 46/40 for right/left), T pose, +z forward, right hand at +x. Normals, positions and scales follow the bounding box.
+- EAGL player pieces: format in the head of `tools/eagl_model.py`. Bones are record numbers of `skel0000.ord` (in DATA/INITSTAZ.BIG; names
+  and bind positions: `tools/rig.py`), T pose, +z forward, right hand at +x, inches. Normals, positions and scales follow the bounding box.
 - The split piece is never drawn without a hat, so a whole-body model goes in as a shirt (`topsNNNN`) built on that one-material frame,
   with its texture name changed to `tops` in both places; the shirt texture's `detl` picture covers everything. A head of the game stays
-  hidden inside the block head.
+  hidden inside a big enough head.
 - Flags are pictures named by team id (`teamflag_N`, `hudflag_N`, `team_N`, `team_r_N`); plain 8-bit pictures work beside the game's GST ones.
 - Archives: kind (BIGF/BIG4), marker after the index and alignment must be kept. The game unpacks a table of 129 files (hash, sector, size,
   name) from its executable to 0xc2a5b8 at boot (`tools/disc_table.json`); moved or grown archives need it edited (place 1 of `--patches`).

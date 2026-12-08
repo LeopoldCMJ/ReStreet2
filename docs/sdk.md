@@ -17,7 +17,7 @@ Everything starts from `./restreet sdk`. The loop for every change:
 |---|---|---|
 | add a team, players, numbers, stats, flag | `content.json` players, teams | `new team` |
 | add one player to a team | same | `new player` |
-| a whole new body | `"model"`, a GLB of blocks | `new model` |
+| a whole new body | `"model"`, a GLB rigged to the game's skeleton | `new model`, `sdk rig` |
 | a new shirt on a human player | `"shirt"`, a picture | `new shirt` |
 | a new stadium | `stadiums`, a GLB scene | `new stadium` |
 | repaint menus, kits, pitches, faces | `textures/` | `new texture` |
@@ -27,6 +27,10 @@ Everything starts from `./restreet sdk`. The loop for every change:
 | change menus (buttons, rows, screens) | `tools/apt/edits/` | below |
 | change what the game's code does | `game/code-edits.json` | below |
 | new engine features, graphics, input, pages | `engine/` | below |
+
+Characters: `./restreet sdk rig rig.glb` writes the game's skeleton (56 joints, T pose, metres, facing +z, the character's left at +x) with a
+stick figure to delete. Model over it in any 3D program, weight to its joints (up to four per vertex), export a GLB with one texture. The game
+moves your vertices about its own joints, so keep them where they are; what bends and what stays rigid is your weighting.
 
 Finding things: `sdk list players|teams|stadiums|tables|files|textures [WORD]`, `sdk show TABLE`, `sdk find TEXT`, `sdk schema`.
 
@@ -43,23 +47,26 @@ A team has exactly five players and the fourth keeps goal. Details of every fiel
 
 ## Models and stadiums without a 3D program
 
-`tools/glb.py` writes both. A character is boxes on six bones; a scene is quads and boxes with pictures:
+`tools/glb.py` writes both. A character is boxes, each following a bone of the game's skeleton or a pair (top, bottom) shared by height; a scene
+is quads and boxes with pictures:
 
 ```python
-import sys; sys.path.insert(0, "tools"); import glb
+import sys; sys.path.insert(0, "tools"); import glb, rig
 from PIL import Image
-c = glb.Character()
-c.box("head", (-4, 24, -4), (8, 8, 8), uv=(0, 0)).box("chest", (-4, 12, -2), (8, 12, 4), uv=(16, 16))   # pixels of 1/16 m
-c.save("body.glb", Image.open("body.png"))
+c = glb.Character()                                                                                      # pixels of 1/16 m
+c.box("head", (-4, 28, -4), (8, 8, 8), uv=(0, 0)).box(("chest", "pelvis"), (-4, 17.5, -2), (8, 10.5, 4), uv=(16, 16))
+c.box(("thigh.L", "shin.L"), (0, 0, -2), (4, 17.5, 4), uv=(16, 48))    # a leg: top on the hip, sole on the shin
+c.save("body.glb", Image.open("body.png"), rig.load())                  # rig.by_name(rig.load())["neck"].glb: where a joint is
 s = glb.Scene().material("floor", Image.open("floor.png"))
 s.quad("floor", (-20, 0, 12), (20, 0, 12), (20, 0, -12), (-20, 0, -12), repeat=(20, 12))                # metres
 s.save("stadium.glb")
 ```
 
-Limits: a body is at most 14 bones and 30 weightings, limbs do not bend; a stadium about 10,000 quads, one texture per material; picture sides become powers of two up to 1024
+Limits: a body is at most 14 bones and 30 weightings; a stadium about 10,000 quads, one texture per material; picture sides become powers of two up to 1024
 (the game's venues use one 1024x512 ground and mostly 64 to 256 pictures), in 256 colours, and pixel art of 32 or less is enlarged to 64 without blur.
 The ball's walls, light and cameras of a stadium are those of the venue it is `like`; `"files": {"wall.dat": "...", "lit.dat": "..."}` replaces them.
-A complete example is the Minecraft mod (a repository of its own), which makes everything from Mojang's jar on the player's computer.
+A complete example is the Minecraft mod (a repository of its own): it fits Minecraft's boxes onto the skeleton and makes everything from
+Mojang's jar on the player's computer. `sdk new model` is a smaller one.
 
 ### Moving parts
 

@@ -248,22 +248,25 @@ class Models(unittest.TestCase):
             w, h, pixels = ssh_decode.decode_indexed8(ssh, e)
             self.assertEqual(((w, h), tuple(pixels[:4])), (size, colour))
 
-    def test_blocks_reach_ground_and_joints(self):
-        import numpy as np, mod_model as M
-        def box(joint, low, high):
-            pos = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])], float)
-            return joint, pos, np.tile([0.0, 0, 1], (8, 1)), np.zeros((8, 2)), np.array([[0, 1, 3], [0, 3, 2]])
-        mesh = M.to_mesh([box("head", (-.25, 1.5, -.25), (.25, 2, .25)), box("chest", (-.25, .75, -.1), (.25, 1.5, .1)),
-                          box("thigh.R", (-.25, 0, -.1), (0, .75, .1)), box("upper_arm.R", (-.5, .75, -.1), (-.25, 1.5, .1))])
-        head, chest, leg, arm = ([v for v in s] for s in mesh.strips)
-        # A leg runs from the pelvis (its top) to the right shin (its sole): straight, feet on the ground, no swing about the game's hip.
-        self.assertEqual({v.weights for v in leg if v.pos[1] > 0}, {((M.PELVIS, 1.0),)})
-        self.assertEqual({v.weights for v in leg if v.pos[1] == 0}, {((M.SHIN["R"], 1.0),)}); self.assertEqual(min(v.pos[1] for v in leg), 0)
-        self.assertAlmostEqual(max(v.pos[1] for v in leg), 30); self.assertTrue(all(v.pos[0] >= 0 for v in leg))  # right is +x
-        self.assertEqual({v.weights[0][0] for v in chest}, {M.PELVIS, M.CHEST})
-        self.assertAlmostEqual(min(v.pos[1] for v in head), M.NECK_Y); self.assertAlmostEqual(max(v.pos[0] for v in arm) - M.SHOULDER_X, M.SHOULDER_Y - 30)
+    def test_rigged_model_in_game_axes(self):
+        import numpy as np, mod_model as M, rig
+        from tests import fake_skeleton
+        bones = fake_skeleton.bones()
+        glb_at = {b.name: b.glb for b in bones}
+        def part(joints, weights, pos):
+            n = len(pos)
+            return (np.array(pos, float), np.tile([1.0, 0, 0], (n, 1)), np.zeros((n, 2)), [joints] * n, np.tile(weights, (n, 1)), np.array([[0, 1, 2]]))
+        parts = [part(["shin.R", "pelvis", "head", "chest"], [.5, .3, .2, .004], [(-.1, 0, 0), (-.1, .5, 0), (-.1, .5, .1)])]
+        mesh = M.to_mesh(parts, bones)
+        v = mesh.strips[0][0]
+        self.assertAlmostEqual(v.pos[0], .1 * rig.METRE); self.assertEqual(v.normal, (-1.0, 0.0, 0.0))  # a GLB's -x is the game's right, +x
+        self.assertEqual([b for b, _ in v.weights], [48, 1, 6]); self.assertAlmostEqual(sum(w for _, w in v.weights), 1)  # tiny weights left out
+        used = M.used_joints(parts)
+        M.check_bind({n: glb_at[n] for n in used}, bones, used)
+        with self.assertRaisesRegex(ValueError, "joint pelvis is at"):
+            M.check_bind({**{n: glb_at[n] for n in used}, "pelvis": (0, 1.5, 0)}, bones, used)
         with self.assertRaisesRegex(ValueError, "tail"):
-            M.to_mesh([box("head", (0, 1.5, 0), (1, 2, 1)), box("chest", (0, .7, 0), (1, 1.5, 1)), box("thigh.R", (0, 0, 0), (1, .75, 1)), box("tail", (0, 0, 0), (1, 1, 1))])
+            M.to_mesh([part(["tail", "head", "head", "head"], [1, 0, 0, 0], [(0, 0, 0)] * 3)], bones)
 
     def test_stadium_draw_lists_are_replaced(self):
         import numpy as np, stadium_model as S, eagl_model as E

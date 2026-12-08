@@ -112,6 +112,7 @@ class Content:
 
     def __init__(self, layer):
         self.layer, self.db = layer, game_db.GameDB(layer)
+        self.bones = None  # the game's skeleton, read when a model needs it
         self.players: dict[str, int] = {}
         self.teams: dict[str, int] = {}
         self.models: dict[str, bytes] = {}
@@ -263,7 +264,10 @@ class Content:
         import mod_model
         number = self.shirt_number()
         try:
-            self.models.update(mod_model.package(path, number, self.model_member))
+            if self.bones is None:
+                import rig
+                self.bones = rig.from_layer(self.layer)
+            self.models.update(mod_model.package(path, number, self.model_member, self.bones))
         except (ValueError, KeyError, IndexError, TypeError, OSError) as e:
             raise ValueError(f"{where}: {name}: {e}") from e
         look[1:] = self.db.find("xdbplayer", PLAIN_LOOK)[1:]

@@ -12,10 +12,11 @@
   ./restreet sdk get FILE OUT           a file from your disc (do not share it)
   ./restreet sdk pack MOD               a zip to share, after a check for game files
   ./restreet sdk schema                 JSON Schema of content.json
+  ./restreet sdk rig OUT.glb            the game's skeleton as a GLB armature, to model and weight a character on
 """
 from __future__ import annotations
 
-import argparse, hashlib, json, os, random, shutil, subprocess, sys, tempfile, zipfile
+import argparse, hashlib, json, math, os, random, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -58,11 +59,20 @@ def block_player(path):
     d.rectangle((16, 16, 39, 31), fill=shirt); d.rectangle((24, 22, 26, 28), fill=(255, 255, 255))
     for x, y in ((40, 16), (32, 48)): d.rectangle((x, y, x + 15, y + 15), fill=skin); d.rectangle((x, y, x + 15, y + 8), fill=shirt)
     for x, y in ((0, 16), (16, 48)): d.rectangle((x, y, x + 15, y + 15), fill=skin); d.rectangle((x, y + 4, x + 15, y + 9), fill=short); d.rectangle((x, y + 13, x + 15, y + 15), fill=boot)
+    # Boxes put where the game's bones are (in 1/16 m), each following the bones it should: a limb from its top joint to its far end, so
+    # it points where the game's arm or leg points and the feet stay on the ground.
+    import rig
+    bones = rig.load(); at = lambda name: tuple(16 * c for c in rig.by_name(bones)[name].glb)
+    hip, shoulder, neck = at("thigh.L")[1], at("upper_arm.L")[1], at("neck")[1]
     c = glb.Character()
-    c.box("head", (-4, 24, -4), (8, 8, 8), (0, 0)).box("chest", (-4, 12, -2), (8, 12, 4), (16, 16))
-    c.box("upper_arm.L", (4, 12, -2), (4, 12, 4), (32, 48)).box("upper_arm.R", (-8, 12, -2), (4, 12, 4), (40, 16))
-    c.box("thigh.L", (-.1, 0, -2), (4, 12, 4), (16, 48)).box("thigh.R", (-3.9, 0, -2), (4, 12, 4), (0, 16))
-    c.save(path, im)
+    c.box("head", (-4, neck, -4), (8, 8, 8), (0, 0)).box(("chest", "pelvis"), (-4, hip, -2), (8, neck - hip, 4), (16, 16), unfold=(8, 12, 4))
+    for side, sign, uv in (("L", 1, (32, 48)), ("R", -1, (40, 16))):
+        # an arm modelled hanging (top at the shoulder), rolled out into the T pose
+        x = at(f"upper_arm.{side}")[0]
+        c.box((f"upper_arm.{side}", f"hand.{side}"), (x - 2, shoulder - 12, -2), (4, 12, 4), uv, roll=sign * math.pi / 2, pivot=(x, shoulder, 0),
+              move=(sign * 2, 0, 0))
+        c.box((f"thigh.{side}", f"shin.{side}"), (at(f"thigh.{side}")[0] - 2, 0, -2), (4, hip, 4), (16, 48) if side == "L" else (0, 16), unfold=(4, 12, 4))
+    c.save(path, im, bones)
 
 
 def yard(path):
@@ -353,7 +363,11 @@ def main(argv=None):
     p = sub.add_parser("picture"); p.add_argument("mod"); p.add_argument("key")
     p = sub.add_parser("pack"); p.add_argument("mod")
     sub.add_parser("schema")
+    p = sub.add_parser("rig"); p.add_argument("out", type=Path)
     a = ap.parse_args(argv)
+    if a.cmd == "rig":
+        import rig
+        rig.template(a.out, rig.load()); print(a.out); return 0
     if a.cmd == "new": return new(a.kind, a.name, a.into)
     if a.cmd == "check": return check(a.mod)
     if a.cmd == "shot": return shot(a.mods, a.out, a.team, a.stadium, a.frames, a.every, a.keep_layer, a.renderer)

@@ -1,8 +1,11 @@
 """Small GLB writer for mods: blocky characters and scenes, without a 3D program.
 
-Character: Character().box("head", origin=(-4, 24, -4), size=(8, 8, 8), uv=(0, 0)) ... .save("player.glb", image)
-  Sizes are in pixels of 1/16 metre, y up, facing +z, the character's left at +x, feet at y 0. `uv` is the top left corner of the box's unfolded
-  picture (the usual layout: top and bottom above, then right side, front, left side, back). Bones: head, chest, upper_arm.L, upper_arm.R, thigh.L, thigh.R.
+Character: Character().box("head", origin=(-4, 24, -4), size=(8, 8, 8), uv=(0, 0)) ... .save("player.glb", image, rig.load())
+  Sizes are in pixels of 1/16 metre (Character(scale) changes that), y up, facing +z, the character's left at +x, feet at y 0. `uv` is the top
+  left corner of the box's unfolded picture (the usual layout: top and bottom above, then right side, front, left side, back).
+  A box follows one bone of the game's skeleton (names: rig.NAMES), or a pair (top, bottom): its vertices are shared between the two by height,
+  so a block leg can hang from the pelvis and keep its sole on the shin. The result is a GLB rigged to the game's skeleton, in its T pose: put
+  the boxes where the game's bones are (rig.Bone.glb, in metres) or turn them there (`lean`, `roll`, `move`).
 
 Scene: s = Scene(); s.material("floor", image); s.quad("floor", p0, p1, p2, p3, repeat=(4, 4)); s.box("wall", (x0, y0, z0), (x1, y1, z1)); s.save("stadium.glb")
   In metres. Pitch: x -16.83 to 16.83, z -9.35 to 9.35; goals at both x ends, 5.16 wide, 1.37 high.
@@ -11,7 +14,6 @@ from __future__ import annotations
 
 import io, json, math, struct
 
-BONES = ["head", "chest", "upper_arm.L", "upper_arm.R", "thigh.L", "thigh.R"]
 
 
 def png(image) -> bytes:
@@ -42,17 +44,25 @@ def _write(path, doc, buf):
 
 
 class Character:
-    def __init__(self, scale=1.0): self.boxes, self.scale = [], scale
+    def __init__(self, scale=1 / 16): self.boxes, self.scale = [], scale
 
-    def box(self, bone, origin, size, uv, inflate=0.0, mirror=False, unfold=None, lean=0.0, pivot=(0, 0, 0)):
-        """`unfold`: the (width, height, depth) the picture is laid out for, when it is not the box's own size. `lean`: turned forward about
-        the x axis through `pivot`, in radians. Everything is multiplied by `self.scale` at the end."""
-        if bone not in BONES: raise ValueError(f"{bone}: bones are {', '.join(BONES)}")
-        self.boxes.append((bone, origin, size, uv, inflate, mirror, unfold or size, lean, pivot)); return self
+    def box(self, bone, origin, size, uv, inflate=0.0, mirror=False, unfold=None, lean=0.0, pivot=(0, 0, 0), roll=0.0, move=(0, 0, 0)):
+        """`bone`: a bone name, or (top, bottom) names. `unfold`: the (width, height, depth) the picture is laid out for, when it is not the
+        box's own size. `lean`: turned forward about the x axis through `pivot`, in radians; then `roll` about the z axis through `pivot`
+        (positive turns +y towards -x); then moved by `move`. All in the box's units, multiplied by `self.scale` at the end."""
+        import rig
+        for b in ((bone,) if isinstance(bone, str) else bone):
+            if b not in rig.RECORDS: raise ValueError(f"{b}: not a bone of the game (rig.NAMES)")
+        if not isinstance(bone, str) and len(bone) != 2: raise ValueError("a box follows one bone or (top, bottom)")
+        self.boxes.append((bone, origin, size, uv, inflate, mirror, unfold or size, lean, pivot, roll, move)); return self
 
-    def save(self, path, image):
+    def save(self, path, image, bones):
+        """`bones`: the game's skeleton (rig.load() or rig.from_layer(layer)), for the joints' bind positions."""
+        import rig
+        named = rig.by_name(bones)
+        used = sorted({b for box in self.boxes for b in ((box[0],) if isinstance(box[0], str) else box[0])}, key=lambda n: rig.RECORDS[n])
         tw, th = image.size; buf, meshes = _Buffer(), []
-        for n, (bone, o, s, (u, v), grow, mirror, (w, h, d), lean, pivot) in enumerate(self.boxes):
+        for n, (bone, o, s, (u, v), grow, mirror, (w, h, d), lean, pivot, roll, move) in enumerate(self.boxes):
             x0, y0, z0 = (c - grow for c in o); x1, y1, z1 = (c + k + grow for c, k in zip(o, s))
             # (corners seen from outside: top left, top right, bottom right, bottom left), normal, picture rectangle
             faces = [(((x0, y1, z1), (x1, y1, z1), (x1, y0, z1), (x0, y0, z1)), (0, 0, 1), (u + d, v + d, w, h)),
@@ -63,23 +73,37 @@ class Character:
                      (((x0, y0, z1), (x1, y0, z1), (x1, y0, z0), (x0, y0, z0)), (0, -1, 0), (u + d + w, v, w, d))]
             if mirror:  # the picture is drawn for the other side: the left and right sides change places, every side is turned over
                 faces[2], faces[3] = (*faces[2][:2], faces[3][2]), (*faces[3][:2], faces[2][2])
-            pos, nor, tex, tri = [], [], [], []
-            cos, sin = math.cos(lean), math.sin(lean)
-            turn = lambda y, z: (y * cos + z * sin, z * cos - y * sin)
+            pos, nor, tex, tri, joints, weights = [], [], [], [], [], []
+            cl, sl, cr, sr = math.cos(lean), math.sin(lean), math.cos(roll), math.sin(roll)
+
+            def place(p, offset=True):
+                x, y, z = (p[k] - pivot[k] for k in range(3)) if offset else p
+                y, z = y * cl + z * sl, z * cl - y * sl
+                x, y = x * cr - y * sr, x * sr + y * cr
+                return (x + pivot[0] + move[0], y + pivot[1] + move[1], z + pivot[2] + move[2]) if offset else (x, y, z)
             for corners, normal, (fx, fy, fw, fh) in faces:
                 a, b = (fx + fw, fx) if mirror else (fx, fx + fw)
                 base = len(pos)
                 for p, q in zip(corners, ((a, fy), (b, fy), (b, fy + fh), (a, fy + fh))):
-                    y, z = turn(p[1] - pivot[1], p[2] - pivot[2]); pos.append(tuple(c * self.scale / 16 for c in (p[0], y + pivot[1], z + pivot[2]))); nor.append((normal[0], *turn(*normal[1:]))); tex.append((q[0] / tw, q[1] / th))
+                    pos.append(tuple(c * self.scale for c in place(p))); nor.append(place(normal, False)); tex.append((q[0] / tw, q[1] / th))
+                    if isinstance(bone, str):
+                        joints.append((used.index(bone), 0, 0, 0)); weights.append((1.0, 0.0, 0.0, 0.0))
+                    else:
+                        t = (p[1] - y0) / (y1 - y0) if y1 > y0 else 1.0
+                        joints.append((used.index(bone[0]), used.index(bone[1]), 0, 0)); weights.append((t, 1.0 - t, 0.0, 0.0))
                 tri += [(base, base + 3, base + 2), (base, base + 2, base + 1)]
-            j = BONES.index(bone)
-            meshes.append({"name": f"{bone} {n}", "primitives": [{"material": 0, "attributes": {
+            name = bone if isinstance(bone, str) else "-".join(bone)
+            meshes.append({"name": f"{name} {n}", "primitives": [{"material": 0, "attributes": {
                 "POSITION": buf.array(pos, "f", 5126, "VEC3", True), "NORMAL": buf.array(nor, "f", 5126, "VEC3"), "TEXCOORD_0": buf.array(tex, "f", 5126, "VEC2"),
-                "JOINTS_0": buf.array([(j, 0, 0, 0)] * len(pos), "B", 5121, "VEC4"), "WEIGHTS_0": buf.array([(1.0, 0.0, 0.0, 0.0)] * len(pos), "f", 5126, "VEC4")},
+                "JOINTS_0": buf.array(joints, "B", 5121, "VEC4"), "WEIGHTS_0": buf.array(weights, "f", 5126, "VEC4")},
                 "indices": buf.array([(i,) for t in tri for i in t], "H", 5123, "SCALAR")}]})
-        bones = [{"name": b} for b in BONES]; first = len(bones)
-        nodes = bones + [{"name": m["name"], "mesh": i, "skin": 0} for i, m in enumerate(meshes)]
-        _write(path, {"scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}], "nodes": nodes, "meshes": meshes, "skins": [{"joints": list(range(first))}],
+        at = [named[b].glb for b in used]
+        joint_nodes = [{"name": b, "translation": list(p)} for b, p in zip(used, at)]
+        first = len(joint_nodes)
+        nodes = joint_nodes + [{"name": m["name"], "mesh": i, "skin": 0} for i, m in enumerate(meshes)]
+        inverse = [(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -p[0], -p[1], -p[2], 1) for p in at]
+        _write(path, {"scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}], "nodes": nodes, "meshes": meshes,
+                      "skins": [{"joints": list(range(first)), "inverseBindMatrices": buf.array(inverse, "f", 5126, "MAT4")}],
                       "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}], "textures": [{"source": 0}],
                       "images": [{"bufferView": buf.view(png(image)), "mimeType": "image/png"}]}, buf)
 
