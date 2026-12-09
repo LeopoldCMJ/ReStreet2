@@ -2950,6 +2950,7 @@ struct Stats {
     std::uint64_t fallbacks = 0, stencil_preps = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
+    std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the partial frame masks the painter keeps, by setup
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> kinds;  // PS2_GPU_HW_LOG=1: what the card draws (target, depth use, texture, blend), batches and shapes
 };
 
@@ -4019,6 +4020,12 @@ int live_route(const std::uint32_t *s) {
     g_route_waits = false;
     if (!l.ok) {
         ++LV.st.refused[l.why];
+        static const bool mask_log = os::env("PS2_GPU_HW_MASK_LOG") == "1";  // measuring aid: which partial frame masks the painter keeps
+        if (mask_log && std::strcmp(l.why, "partial frame mask") == 0) {
+            char key[160];
+            std::snprintf(key, sizeof key, "fbmsk %08x fpsm %02x fbp %u fbw %u flags %04x modes %08x tpsm %02x tbp %u", s[4], s[3], s[1], s[2], s[0] & 0xFFFFu, s[7], s[14], s[12]);
+            ++LV.st.mask_keys[key];
+        }
         return 0;
     }
     g_pre_last = PRE.on ? pre_set_id(pre_look_id(l), -1, AlphaRange()) : -1;
@@ -4557,13 +4564,94 @@ std::vector<WGPUBuffer> g_temp_buffers;
 // Off by default: on an Intel laptop it saved no measurable time.
 const bool g_share_pass = os::env("PS2_GPU_HW_SHARE") == "1";
 
+// PS2_GPU_HW_PASSTIME=1: a measurement aid. Every pass the card's work opens gets GPU timestamps; the times are read back (waiting for the card) at the
+// next submit's first card work and summed by kind. Every 300 displayed pictures it prints "[hw-time] per picture: sync X ms, draw Y ms, ..." with the
+// pass counts. Off by default: the wait for the card costs the overlap of frames, so only the per-pass times are meaningful, not the frame rate.
+namespace passtime {
+const bool g_on = os::env("PS2_GPU_HW_PASSTIME") == "1" && os::env("PS2_GPU_HW_SHARE") != "1";
+enum Kind : std::uint8_t { kSync, kDraw, kLoadZ, kStencil, kKinds };
+const char *const kNames[kKinds] = {"sync", "draw", "loadz", "stencil"};
+constexpr std::uint32_t kMax = 512;  // passes per submit
+WGPUQuerySet g_qs = nullptr;
+WGPUBuffer g_resolve = nullptr, g_read = nullptr;
+std::vector<std::uint8_t> g_kinds, g_pending;
+WGPUPassTimestampWrites g_writes;
+double g_sum[kKinds] = {};
+std::uint64_t g_count[kKinds] = {}, g_pictures = 0, g_last_print = 0;
+const WGPUPassTimestampWrites *next(Kind k) {
+    if (!g_on || g_kinds.size() >= kMax) return nullptr;
+    Context &c = *g_gpu.ctx;
+    if (!g_qs) {
+        WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+        qd.type = WGPUQueryType_Timestamp;
+        qd.count = kMax * 2;
+        g_qs = wgpuDeviceCreateQuerySet(c.device, &qd);
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = kMax * 16;
+        bd.usage = static_cast<WGPUBufferUsage>(WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
+        g_resolve = wgpuDeviceCreateBuffer(c.device, &bd);
+        bd.usage = static_cast<WGPUBufferUsage>(WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+        g_read = wgpuDeviceCreateBuffer(c.device, &bd);
+    }
+    g_writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    g_writes.querySet = g_qs;
+    g_writes.beginningOfPassWriteIndex = static_cast<std::uint32_t>(g_kinds.size() * 2);
+    g_writes.endOfPassWriteIndex = g_writes.beginningOfPassWriteIndex + 1;
+    g_kinds.push_back(k);
+    return &g_writes;
+}
+// before a submit's first card work: the last submit's times (it has been submitted by now)
+void harvest() {
+    if (!g_on || g_pending.empty()) return;
+    Context &c = *g_gpu.ctx;
+    const std::uint64_t bytes = g_pending.size() * 16;
+    bool done = false;
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowProcessEvents;
+    mi.callback = [](WGPUMapAsyncStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
+    mi.userdata1 = &done;
+    wgpuBufferMapAsync(g_read, WGPUMapMode_Read, 0, bytes, mi);
+    while (!done) wgpuDevicePoll(c.device, true, nullptr);
+    static const double period = wgpuQueueGetTimestampPeriod(c.queue);
+    if (const auto *t = static_cast<const std::uint64_t *>(wgpuBufferGetConstMappedRange(g_read, 0, bytes)))
+        for (std::size_t i = 0; i < g_pending.size(); ++i) {
+            g_sum[g_pending[i]] += t[i * 2 + 1] > t[i * 2] ? static_cast<double>(t[i * 2 + 1] - t[i * 2]) * period * 1e-6 : 0.0;
+            ++g_count[g_pending[i]];
+        }
+    wgpuBufferUnmap(g_read);
+    g_pending.clear();
+    if (g_pictures >= g_last_print + 300) {
+        const double n = static_cast<double>(g_pictures - g_last_print);
+        std::fprintf(stderr, "[hw-time] per picture over %.0f:", n);
+        double total = 0;
+        for (int k = 0; k < kKinds; ++k) std::fprintf(stderr, " %s %.2f ms (%.1f passes)", kNames[k], g_sum[k] / n, static_cast<double>(g_count[k]) / n), total += g_sum[k];
+        std::fprintf(stderr, ", card total %.2f ms\n", total / n);
+        for (int k = 0; k < kKinds; ++k) g_sum[k] = 0, g_count[k] = 0;
+        g_last_print = g_pictures;
+    }
+}
+// after a submit's last card work (no pass open): resolve this submit's times for the next harvest
+void resolve(WGPUCommandEncoder enc) {
+    if (!g_on || g_kinds.empty()) return;
+    const std::uint32_t n = static_cast<std::uint32_t>(g_kinds.size());
+    wgpuCommandEncoderResolveQuerySet(enc, g_qs, 0, n * 2, g_resolve, 0);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, g_resolve, 0, g_read, 0, n * 16);
+    g_pending.swap(g_kinds);
+    g_kinds.clear();
+}
+}  // namespace passtime
+
 WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, WGPUComputePassEncoder pass) {
     using namespace live;
     Tm tm(6);
     Context &c = *g_gpu.ctx;
     WGPUComputePassEncoder cp = pass;
     const auto open = [&] {
-        if (!cp) cp = memlog::begin_compute(enc, nullptr);
+        if (!cp) {
+            WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+            cd.timestampWrites = passtime::next(passtime::kSync);
+            cp = memlog::begin_compute(enc, &cd);
+        }
     };
     const auto close = [&] {
         if (cp) {
@@ -4573,6 +4661,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         }
     };
     if (!g_share_pass) close();
+    if (passtime::g_on && LV.cursor == 0) passtime::harvest();
     if (g_stage_copy) {  // the frame's data from the staging buffer, before the first of the card's passes that reads it (a copy cannot be inside a pass)
         close();
         WGPUBuffer from = g_stage[g_stage_now].buf;
@@ -4594,6 +4683,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             wgpuComputePassEncoderSetBindGroup(cp, 0, LV.group, 1, &offset);
             wgpuComputePassEncoderSetBindGroup(cp, 1, op.kind == LOp::Load ? op.g->load_group : op.kind == LOp::StoreZ ? op.g->store_z_group : op.g->store_group, 0, nullptr);
             wgpuComputePassEncoderDispatchWorkgroups(cp, op.x, op.y, 1);
+            if (op.kind == LOp::Display) ++passtime::g_pictures;
             break;
         }
         case LOp::LoadZ: {
@@ -4612,6 +4702,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             if (g_stencil) depth.stencilLoadOp = WGPULoadOp_Load, depth.stencilStoreOp = WGPUStoreOp_Store;
             WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
             rd.depthStencilAttachment = &depth;
+            rd.timestampWrites = passtime::next(passtime::kLoadZ);
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetPipeline(rp, LV.load_z);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, grp, 0, nullptr);
@@ -4642,6 +4733,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             depth.stencilStoreOp = WGPUStoreOp_Store;
             WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
             rd.depthStencilAttachment = &depth;
+            rd.timestampWrites = passtime::next(passtime::kStencil);
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, src_group_of(*op.g, *op.g), 0, nullptr);
             wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0] * c.scale, op.rect[1] * c.scale, op.rect[2] * c.scale, op.rect[3] * c.scale);
@@ -4671,6 +4763,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             rd.colorAttachmentCount = 1;
             rd.colorAttachments = &color;
             rd.depthStencilAttachment = &depth;
+            rd.timestampWrites = passtime::next(passtime::kDraw);
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetVertexBuffer(rp, 0, LV.vbuf, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, op.src ? src_group_of(g, *op.src) : render_group_of(g, nullptr), 0, nullptr);
@@ -4742,6 +4835,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         }
     }
     if (!g_share_pass) close();
+    if (upto == ~0u) passtime::resolve(enc);
     return cp;
 }
 
@@ -4877,6 +4971,7 @@ void live_stats() {
     std::fprintf(stderr, "[hw-live] palette record: %llu palette loads (%llu from the memo), %llu with every entry known; %llu shapes of refinable setups looked at, %llu proved to pass the alpha test (one pass, no check)\n", static_cast<unsigned long long>(pal::n_loads),
                  static_cast<unsigned long long>(pal::n_memo_hits), static_cast<unsigned long long>(pal::n_loads_known), static_cast<unsigned long long>(pal::n_shapes_tried), static_cast<unsigned long long>(pal::n_shapes_pass));
     for (const auto &kv : s.kinds) std::fprintf(stderr, "[hw-live] card draws %llu batches (%llu shapes): %s\n", static_cast<unsigned long long>(kv.second.first), static_cast<unsigned long long>(kv.second.second), kv.first.c_str());
+    for (const auto &kv : s.mask_keys) std::fprintf(stderr, "[hw-live] partial mask: %s (%llu routes)\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second));
     for (const auto &kv : s.refused) std::fprintf(stderr, "[hw-live] painter keeps: %s (%llu setups)\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second));
 }
 
@@ -4953,6 +5048,7 @@ bool live_init(Context &ctx) {
     LV.ctx = ctx;
     g_gpu.ctx = &LV.ctx;
     g_dual = want_dual(ctx.device);
+    g_probe = static_cast<unsigned>(std::atoi(os::env("PS2_GPU_HW_PROBE").c_str()));  // measuring aids (wrong picture), PROBE in hwdraw.wgsl
     g_stencil = os::env("PS2_GPU_HW_DATE") != "0" && wgpuDeviceHasFeature(ctx.device, WGPUFeatureName_Depth32FloatStencil8);
     pal::on = g_pal_refine = os::env("PS2_GPU_HW_PAL") != "0";
     g_direct = true;

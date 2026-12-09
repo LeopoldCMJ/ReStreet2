@@ -44,7 +44,7 @@ var<private> own_k: u32 = 0u;
 @group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
 
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
-override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only
+override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only, 3 = the depth draw does nothing, 4 = no texture, 5 = no shading
 override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
 override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colour is moved down by whole levels (rounding), 2 / 3 the colour is the product floor / ceil(Cs * C)
 override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
@@ -737,6 +737,9 @@ fn shade(in: VOut) -> Shaded {
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
+    if (PROBE == 5u) {  // measuring aid (wrong picture): no shading at all, what is left is rasterizing, depth, blending and the passes
+        return vec4<f32>(0.5, 0.5, 0.5, 0.5);
+    }
     // the output alpha: the card's blend factor when the draw blends with the shape's alpha (the chip counts 0x80 as 1.0), else the alpha itself
     let s = shade(in);
     var out_a = s.alpha;
@@ -757,6 +760,12 @@ struct DualOut {
 
 @fragment
 fn fs_dual(in: VOut) -> DualOut {
+    if (PROBE == 5u) {
+        var p: DualOut;
+        p.c = vec4<f32>(0.5);
+        p.f = vec4<f32>(0.5, 0.5, 0.5, 1.0);
+        return p;
+    }
     let s = shade(in);
     var o: DualOut;
     o.c = vec4<f32>(s.rgb, s.alpha);
