@@ -8,7 +8,7 @@ import restreet_play  # noqa: E402
 
 def test_renderer_from_ini(tmp_path):
     ini = tmp_path / "graphics.ini"
-    assert restreet_play.renderer_from_ini(ini) == "classic"  # no file: the default
+    assert restreet_play.renderer_from_ini(ini) == "gpu"  # no file: the default
     ini.write_text("# Picture effects\nscene = 3\ndistance = 0\nrenderer = 1\n")
     assert restreet_play.renderer_from_ini(ini) == "gpu"
     ini.write_text("scene = 3\nrenderer = 0\n")

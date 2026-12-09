@@ -214,6 +214,14 @@ SDL_CONFIG = """/* SDL_config.h for Linux programs built against the SDL2 of too
 #define HAVE_COS 1
 #define HAVE_NANOSLEEP 1
 #define HAVE_CLOCK_GETTIME 1
+/* The library of the wheel has both window systems; without these SDL_syswm.h hides the window handles and the game cannot draw into
+   its window with the graphics card (host/window.cpp attach_gpu): it then presents every frame through the processor, several times slower. */
+#define SDL_VIDEO_DRIVER_WAYLAND 1
+#if defined(__has_include)
+#if __has_include(<X11/Xlib.h>)
+#define SDL_VIDEO_DRIVER_X11 1
+#endif
+#endif
 #endif
 """
 
@@ -287,11 +295,18 @@ def fetch_all():
     for name in PINS: fetch(name)
 
 
+def sync_sdl_config():
+    """SDL2 fetched by an earlier version keeps an SDL_config.h without the window systems: written again, so the next build presents through the card."""
+    config = target("sdl2") / "include" / "SDL2" / "SDL_config.h"
+    if sys.platform != "win32" and config.is_file() and config.read_text() != SDL_CONFIG: config.write_text(SDL_CONFIG)
+
+
 def cmake_args():
     """For cmake_configure: the downloaded compiler and SDL2 (absolute paths, so the game finds the same compiler while playing)."""
     if sys.platform == "win32": return ["-DCMAKE_CXX_COMPILER=clang++", f"-DCMAKE_PREFIX_PATH={THIRD / 'sdl2'}"]
     if not (wanted() and present("zig")): return ["-DCMAKE_CXX_COMPILER=clang++"]
     bin_dir = THIRD / "zig-cc" / "bin"
+    sync_sdl_config()
     return [f"-DCMAKE_CXX_COMPILER={bin_dir / 'clang++'}", f"-DCMAKE_AR={bin_dir / 'llvm-ar'}", f"-DCMAKE_RANLIB={bin_dir / 'llvm-ranlib'}",
             f"-DCMAKE_PREFIX_PATH={THIRD / 'sdl2'}"]
 

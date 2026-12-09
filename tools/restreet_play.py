@@ -75,7 +75,8 @@ GPU_RENDERER_ENV = {"PS2_GPU_HW": "1", "PS2_GPU_HW_INDEP_MAX": "all", "PS2_GPU_H
 
 
 def renderer_from_ini(path: Path) -> str:
-    """The renderer the in-game Graphics page chose ("renderer = 1" in graphics.ini): "gpu" or "classic"."""
+    """The renderer the in-game Graphics page chose ("renderer = 1" in graphics.ini): "gpu" or "classic". Without a choice: "gpu", the
+    graphics card's own rasterizer; the classic renderer draws every pixel in compute shaders and is several times slower on small GPUs."""
     try:
         for line in path.read_text().splitlines():
             key, _, value = line.partition("=")
@@ -83,7 +84,7 @@ def renderer_from_ini(path: Path) -> str:
                 return "gpu" if value.strip() == "1" else "classic"
     except OSError:
         pass
-    return "classic"
+    return "gpu"
 
 
 def screen_env(force_wide: bool, force_narrow: bool) -> dict:
@@ -197,8 +198,8 @@ def main(argv=None) -> int:
     ap.add_argument("--graphics", default=None, metavar="LIST",
                     help="picture effects: any of color,glow,shadows,distance, or off, for this run instead of the choices in the game's Options > Graphics ("
                          "shadows darkens creases and shows little at play distance; distance sharpens far ground and costs the most)")
-    ap.add_argument("--renderer", choices=("classic", "gpu"), help="classic: the exact PS2 drawing; gpu: the graphics card's rasterizer, faster at 3x "
-                    "(experimental). Default: the in-game Graphics page's choice")
+    ap.add_argument("--renderer", choices=("classic", "gpu"), help="classic: the exact PS2 drawing in compute shaders; gpu: the graphics card's rasterizer, "
+                    "much faster on small GPUs. Default: the in-game Graphics page's choice, else gpu")
     ap.add_argument("--no-multitap", action="store_true", help="two players only: no multitap in controller port 2")
     ap.add_argument("--keyboard-player", action="store_true", help="the keyboard is player 1 alone; controllers start at player 2")
     ap.add_argument("--intro", action="store_true", help="play the EA BIG logo and the intro film at boot (skipped by default)")
