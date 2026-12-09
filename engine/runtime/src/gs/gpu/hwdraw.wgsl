@@ -44,13 +44,14 @@ var<private> own_k: u32 = 0u;
 @group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
 
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
-override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only, 3 = the depth draw does nothing, 4 = no texture, 5 = no shading
+override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only, 3 = the depth draw does nothing, 4 = no texture, 5 = no shading, 7 / 8 = no texture where it is / is not a picture the card holds
 override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
 override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colour is moved down by whole levels (rounding), 2 / 3 the colour is the product floor / ceil(Cs * C)
 override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
 override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
 override DEPTH_ONLY: bool = false;
+override TEX: u32 = 0u;  // the texture paths compiled in (hwdraw.cpp Look::tex): 0 all, 1 none (the pipeline's shapes are untextured), 2 a kept decoded copy only
 override SCENE: u32 = 0u;  // the scene pass of the game's full-screen tint (gs.wgsl SCENE, PS2_SCENE): 1 colour and dither, 2 glow; only in that sprite's pipeline
 override FINE: u32 = 7u;  // PS2_GPU_HW_FINE=<bits> (an A/B aid): 1 own sample, 2 bilinear between samples of drawn pictures, 4 sprite sampling; 0 as before 80d404e  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
@@ -456,7 +457,8 @@ fn shade(in: VOut) -> Shaded {
     var g = i32(in.col.y + 0.001);
     var bl = i32(in.col.z + 0.001);
     var a = i32(in.col.w + 0.001);
-    if ((flags & F_TME) != 0u && PROBE != 4u) {  // PROBE 4 (wrong picture): no texture at all, the cost of the rest
+    let probe_src = (setups[b + 41u] & 1u) != 0u;  // PROBE 7 / 8 (wrong picture): no texture where it is a picture the card holds / where it is not
+    if ((flags & F_TME) != 0u && TEX != 1u && PROBE != 4u && !(PROBE == 7u && probe_src) && !(PROBE == 8u && !probe_src)) {  // PROBE 4 (wrong picture): no texture at all, the cost of the rest
         let tw = setups[b + 15u] & 0xFFu;
         let th = setups[b + 15u] >> 8u;
         var u: f32;
@@ -517,12 +519,15 @@ fn shade(in: VOut) -> Shaded {
         let maxv = setups[b + 19u] >> 16u;
         let sw = i32(1u << tw);
         let sh = i32(1u << th);
+        let from_target = TEX != 2u && DIRECT && (setups[b + 41u] & 1u) != 0u;
+        // a kept decoded copy of an uploaded texture (gpu.cpp plan_card_decodes): one read per tap instead of the table, the word and the palette,
+        // and none of the texture's format words
+        let cached = TEX == 2u || (DIRECT && !from_target && dec != 0xFFFFFFFFu);
         var tex: Tex;
-        if (DIRECT) {
+        if (DIRECT && !cached) {
             tex = load_tex(b);
         }
-        let from_target = DIRECT && (setups[b + 41u] & 1u) != 0u;
-        let edge_mem = (setups[b + 41u] & 2u) != 0u;
+        let edge_mem = TEX != 2u && (setups[b + 41u] & 2u) != 0u;
         var t: vec4<f32>;
         // The filter by the GS's level of detail (gs.wgsl mip_pick, TEX1 in setup word 42): magnified (LOD <= 0) MMAG's, reduced MMIN's
         // (level 0 only: a setup that reads higher levels takes level 0's filter). Without it every pixel took MMAG's bilinear, and a far
@@ -551,12 +556,14 @@ fn shade(in: VOut) -> Shaded {
             let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
             if (from_target) {
                 t = target_texel(tex, x, y, edge_mem);
+            } else if (cached) {
+                t = unpack(decoded[dec + (y << tw) + x]);
             } else if (DIRECT) {
                 t = texel_axes(tex, axis_x(tex, x), axis_y(tex, y));
             } else {
                 t = unpack(decoded[dec + (y << tw) + x]);
             }
-        } else if ((FINE & 2u) != 0u && DIRECT && n_sc > 1u && (from_target || (setups[b + 41u] & 4u) != 0u) && (flags & F_BILINEAR) != 0u) {
+        } else if (TEX != 2u && (FINE & 2u) != 0u && DIRECT && n_sc > 1u && (from_target || (setups[b + 41u] & 4u) != 0u) && (flags & F_BILINEAR) != 0u) {
             // a texture the GS drew at the internal scale (on the card, or written back; gpu.cpp kUpscaledSource): bilinear between its
             // own samples (gs.wgsl sample_upscaled), not between whole texels read at one sample
             let wr = Wrap(sw, sh, mu, mv, minu, maxu, minv, maxv);
@@ -583,6 +590,11 @@ fn shade(in: VOut) -> Shaded {
                 t10 = target_texel(tex, xb, ya, edge_mem);
                 t01 = target_texel(tex, xa, yb, edge_mem);
                 t11 = target_texel(tex, xb, yb, edge_mem);
+            } else if (cached) {
+                t00 = unpack(decoded[dec + (ya << tw) + xa]);
+                t10 = unpack(decoded[dec + (ya << tw) + xb]);
+                t01 = unpack(decoded[dec + (yb << tw) + xa]);
+                t11 = unpack(decoded[dec + (yb << tw) + xb]);
             } else if (DIRECT) {
                 let axa = axis_x(tex, xa);
                 let axb = axis_x(tex, xb);

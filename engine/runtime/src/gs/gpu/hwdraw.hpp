@@ -52,6 +52,7 @@ struct Context {
     void (*read_vram)(std::vector<std::uint32_t> &out) = nullptr;  // copies graphics memory to the processor (for the judge)
     const std::vector<std::uint32_t> *painter_vram = nullptr;  // graphics memory after the painter's replay of the same frame
     void (*read_before)(std::vector<std::uint32_t> &out) = nullptr;  // graphics memory as it was before the frame (the copy the replays start from)
+    WGPUBuffer decoded = nullptr;  // the live path: gpu.cpp's decoded textures (the kept part, words below 2^23), read by the draw shader where setup word 24 says
 };
 
 // PS2_GPU_HW_DIFF=1 makes the replay of a captured frame do only what tests/hwalpha.cpp needs: the painter once, the card path once,

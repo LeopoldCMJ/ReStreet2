@@ -281,6 +281,7 @@ bool want_dual(WGPUDevice device) { return os::env("PS2_GPU_HW_DUAL") != "0" && 
 bool g_cache = false;  // PS2_GPU_HW_CACHE=1: decoded textures stay between replays while the memory they came from holds the same bytes
 std::vector<hwcache::Request> g_dec_req;  // per entry of the plan's params that is a decode: what to ask the cache
 bool g_direct = false;  // PS2_GPU_HW_DIRECT=1: the fragment shader reads the textures from graphics memory, no decode step
+bool g_tex_paths = os::env("PS2_GPU_HW_TEX_PATHS") != "0";  // pipelines per texture path (Look::tex); 0: every pipeline has them all
 bool g_linear = true;   // targets stay linear on the card, are sampled directly and written back lazily (PS2_GPU_HW_LINEAR=0: the trial's page-level write-back)
 bool g_overshoot = true;  // PS2_GPU_HW_OVERSHOOT (on unless =0): ignore the one-texel overshoot of the bilinear taps past a target's valid area (the tap reads the edge texel, not the memory beyond)
 bool g_self = true;     // PS2_GPU_HW_SELF (on unless =0): a draw that reads the target it draws on reads a copy of the box made just before the draw (the trial wrote the box back and read memory instead)
@@ -518,8 +519,9 @@ struct Look {
     bool date_mark = false;  // DATM 0 with FBA: a pixel that passes gets its top bit, so the stencil goes to 1
     bool fine = false;       // the setup reads a picture the GS drew, bilinear: the pipeline filters between its samples (hwdraw.wgsl FINE bit 1; set per batch)
     std::uint32_t scene = 0; // the game's full-screen tint with the scene pass's colour (1) and glow (2) (hwdraw.wgsl SCENE; set per batch)
+    std::uint32_t tex = 0;   // the texture path compiled into the pipeline (hwdraw.wgsl TEX; set per batch): 0 all, 1 none (untextured), 2 a kept decoded copy only
     bool operator==(const Look &o) const {
-        return fine == o.fine && scene == o.scene && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
+        return fine == o.fine && scene == o.scene && tex == o.tex && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
     }
 };
 
@@ -1968,7 +1970,7 @@ WGPUBlendFactor factor_of(std::uint32_t f) {
 // the live path routes a shape to the painter meanwhile. The keys that were needed are written to games/<name>/hw/pipelines.txt and made at the next start.
 std::uint32_t pipe_key(const Look &l, bool depth_only, bool alpha_only) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
-    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26) | ((l.scene & 3u) << 27);
+    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26) | ((l.scene & 3u) << 27) | ((l.tex & 3u) << 29);
 }
 std::mutex g_scope_mutex;
 std::set<std::uint32_t> g_pending;  // keys whose creation was started
@@ -2033,7 +2035,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
         ds.stencilReadMask = ds.stencilWriteMask = 0xFFu;
     }
     ds.depthCompare = l.ztest == 0 ? WGPUCompareFunction_Always : l.ztest == 1 ? WGPUCompareFunction_GreaterEqual : WGPUCompareFunction_Greater;
-    WGPUConstantEntry k[10];
+    WGPUConstantEntry k[11];
     for (auto &e : k) e = WGPU_CONSTANT_ENTRY_INIT;
     k[0].key = sv("DEPTH_ONLY");
     k[0].value = depth_only ? 1.0 : 0.0;
@@ -2064,10 +2066,13 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     k[8].value = static_cast<double>(l.fine ? fine : fine & ~2u);
     k[9].key = sv("SCENE");
     k[9].value = static_cast<double>(depth_only || alpha_only ? 0u : l.scene);
+    // the texture path: an uber-shader with every path compiled to 3,100-7,300 instructions on Intel Gen9, SIMD8 only (UHD 620), and most pixels need one
+    k[10].key = sv("TEX");
+    k[10].value = static_cast<double>(l.tex);
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
     fs.module = g_gpu.render_module;
     fs.entryPoint = sv(dual ? "fs_dual" : "fs");
-    fs.constantCount = 10;
+    fs.constantCount = 11;
     fs.constants = k;
     fs.targetCount = 1;
     fs.targets = &ct;
@@ -3275,7 +3280,7 @@ void load_pipeline_keys() {
         l.blend = k & 1u, l.src = (k >> 1) & 7u, l.dst = (k >> 4) & 7u, l.op = (k >> 7) & 3u, l.ztest = (k >> 9) & 3u, l.zwrite = (k >> 11) & 1u, l.mask = (k >> 12) & 15u, l.two_pass = (k >> 16) & 1u;
         const bool depth_only = (k >> 17) & 1u, alpha_only = (k >> 18) & 1u, dual = (k >> 19) & 1u;
         l.alpha_two = dual;  // the key only holds "dual" (alpha_two with dual-source blending); a key made without it has alpha_only set or alpha_two is not part of it
-        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u, l.scene = (k >> 27) & 3u;
+        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u, l.scene = (k >> 27) & 3u, l.tex = (k >> 29) & 3u;
         if (pipe_key(l, depth_only, alpha_only) != k) continue;  // made on a device without dual-source blending: not this one's key
         if (!g_gpu.pipelines.count(k)) pipeline_for(l, depth_only, alpha_only, true), ++made;
     }
@@ -3812,12 +3817,13 @@ bool batch(const LiveBatch &b) {
     for (std::uint32_t i = 0; i < nset; ++i) {
         std::uint32_t *w = LV.setups.data() + static_cast<std::size_t>(base + i) * kHwSetup;
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
-        w[24] = 0xFFFFFFFFu;
+        if (!g_gpu.ctx->decoded || w[24] >= (1u << 23)) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
         w[40] = looks[i].alpha_out ? 1u : 0u;
         w[41] = (fed[i] ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u);  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew
         w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
         if (g_gpu.ctx->scale > 1 && (w[0] & 16384u) && (w[41] & 5u)) looks[i].fine = alts[i].fine = true;  // (alts: read only when has_alt)
         if ((w[41] & 1u) && scene_setup(w) && os::env("PS2_GPU_HW_SCENE") != "0") looks[i].scene = alts[i].scene = scene_bits() & 3u;  // reads its own frame on the card
+        if (g_tex_paths) looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 5u) && !looks[i].fine && !looks[i].scene ? 2u : 0u;
         if (w[42]) ++g_filter_pick_setups;
     }
     if (g_log && b.mips)  // PS2_GPU_HW_LOG=1: how many corners of the filter-choosing shapes reduce (LOD > 0, MMIN's filter)
@@ -4503,7 +4509,7 @@ WGPUBindGroup render_group_of(Gen &g, WGPUBuffer view_buf) {
     WGPUBindGroupEntry re[7] = {};
     for (int i = 0; i < 7; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
     re[0].buffer = LV.sbuf;
-    re[1].buffer = LV.dummy_buf;
+    re[1].buffer = c.decoded ? c.decoded : LV.dummy_buf;
     re[2].buffer = view_buf ? view_buf : g.view_buf;
     re[3].buffer = c.vram;
     re[4].buffer = c.tables;
@@ -4537,7 +4543,7 @@ WGPUBindGroup src_group_of(Gen &g, Gen &src) {
     WGPUBindGroupEntry re[7] = {};
     for (int i = 0; i < 7; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
     re[0].buffer = LV.sbuf;
-    re[1].buffer = LV.dummy_buf;
+    re[1].buffer = c.decoded ? c.decoded : LV.dummy_buf;
     re[2].buffer = g.view_buf;
     re[3].buffer = c.vram;
     re[4].buffer = c.tables;
