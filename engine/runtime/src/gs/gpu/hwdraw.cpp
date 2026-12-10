@@ -527,7 +527,8 @@ struct Look {
     bool amask = false;      // a partial mask of the alpha byte (FBMSK, 32-bit frame): the shader merges the kept bits from the target's shadow copy (hwdraw.wgsl AMASK)
     bool atest = true;       // the alpha test is compiled into the pipeline (hwdraw.wgsl ATEST): off for setups whose test cannot fail, so the shader has no
                              // discard and the card can reject hidden pixels before shading them
-    std::uint32_t tex = 0;   // the texture path compiled into the pipeline (hwdraw.wgsl TEX; set per batch): 0 all, 1 none (untextured), 2 a kept decoded copy only
+    std::uint32_t tex = 0;   // the texture path compiled into the pipeline (hwdraw.wgsl TEX; set per batch): 0 all, 1 none (untextured), 2 a kept decoded copy only,
+                             // 4 graphics memory only (no picture on the card, no kept copy, no filter between samples)
     bool operator==(const Look &o) const {
         return fine == o.fine && scene == o.scene && tex == o.tex && atest == o.atest && amask == o.amask && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
     }
@@ -1985,7 +1986,7 @@ WGPUBlendFactor factor_of(std::uint32_t f) {
 // the live path routes a shape to the painter meanwhile. The keys that were needed are written to games/<name>/hw/pipelines.txt and made at the next start.
 std::uint64_t pipe_key(const Look &l, bool depth_only, bool alpha_only) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
-    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26) | ((l.scene & 3u) << 27) | ((l.tex & 3u) << 29) | ((l.atest ? 0u : 1u) << 31) | static_cast<std::uint64_t>(l.amask ? 1u : 0u) << 32;
+    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26) | ((l.scene & 3u) << 27) | ((l.tex & 3u) << 29) | ((l.atest ? 0u : 1u) << 31) | static_cast<std::uint64_t>(l.amask ? 1u : 0u) << 32 | static_cast<std::uint64_t>(l.tex >> 2) << 33;
 }
 std::mutex g_scope_mutex;
 std::set<std::uint64_t> g_pending;  // keys whose creation was started
@@ -2986,7 +2987,7 @@ struct Tgt {
 };
 
 struct LOp {
-    enum Kind { Load, Store, StoreZ, LoadZ, Draw, Display, Copy, Stencil, AtlasCopy } kind = Load;
+    enum Kind { Load, Store, StoreZ, LoadZ, Draw, Display, Copy, Stencil, AtlasCopy, Decode } kind = Load;
     std::uint32_t after = 0;  // number of compute commands of the submit that run before it
     Gen *g = nullptr;
     Gen *src = nullptr;       // Draw: the picture the shapes marked in setup word 41 sample (g itself: its shadow copy), or none
@@ -2998,7 +2999,7 @@ struct Stats {
     std::uint64_t card_batches = 0, card_shapes = 0, painter_batches = 0, painter_shapes = 0, runs = 0, draws = 0;
     std::uint64_t loads = 0, load_px = 0, stores = 0, store_px = 0, store_zs = 0, load_zs = 0, growths = 0, evictions = 0, display_card = 0, display_memory = 0, state_drops = 0;
     std::uint64_t by_reader = 0, by_writer = 0, by_overlap = 0, by_read = 0, by_load = 0, by_grow = 0, by_painter = 0, by_eager = 0, by_other = 0;
-    std::uint64_t fallbacks = 0, stencil_preps = 0;
+    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
     std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the setups the painter keeps, by reason and registers
@@ -3039,6 +3040,9 @@ std::uint32_t add_p(std::initializer_list<std::uint32_t> values) {
 }
 
 std::uint64_t g_before_draw[11] = {};  // PS2_GPU_HW_LOG=1: the op before each draw (kinds 0-5; 6-9: a draw, same/other picture, same/later point; 10: a copy)
+std::vector<std::uint32_t> g_pictures_skipped;  // kept copies of pictures the card did not decode (it samples them): gpu.cpp drops them (hw::pictures_skipped)
+std::vector<std::uint32_t> g_pictures_done;     // the pictures decoded for the batch being taken
+
 LOp &push_op(LOp::Kind kind, Gen *g) {
     LV.ops.emplace_back();
     LOp &o = LV.ops.back();
@@ -3326,7 +3330,7 @@ void load_pipeline_keys() {
         l.blend = k & 1u, l.src = (k >> 1) & 7u, l.dst = (k >> 4) & 7u, l.op = (k >> 7) & 3u, l.ztest = (k >> 9) & 3u, l.zwrite = (k >> 11) & 1u, l.mask = (k >> 12) & 15u, l.two_pass = (k >> 16) & 1u;
         const bool depth_only = (k >> 17) & 1u, alpha_only = (k >> 18) & 1u, dual = (k >> 19) & 1u;
         l.alpha_two = dual;  // the key only holds "dual" (alpha_two with dual-source blending); a key made without it has alpha_only set or alpha_two is not part of it
-        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u, l.scene = (k >> 27) & 3u, l.tex = (k >> 29) & 3u, l.atest = !((k >> 31) & 1u), l.amask = (k >> 32) & 1u;
+        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u, l.scene = (k >> 27) & 3u, l.tex = ((k >> 29) & 3u) | static_cast<std::uint32_t>((k >> 33) & 1u) << 2, l.atest = !((k >> 31) & 1u), l.amask = (k >> 32) & 1u;
         if (pipe_key(l, depth_only, alpha_only) != k) continue;  // made on a device without dual-source blending: not this one's key
         if (!g_gpu.pipelines.count(k)) pipeline_for(l, depth_only, alpha_only, true), ++made;
     }
@@ -3911,9 +3915,31 @@ bool batch(const LiveBatch &b) {
         }
     const std::uint32_t base = static_cast<std::uint32_t>(LV.setups.size() / kHwSetup);
     LV.setups.resize(LV.setups.size() + static_cast<std::size_t>(nset) * kHwSetup, 0);
+    g_pictures_done.clear();
     for (std::uint32_t i = 0; i < nset; ++i) {
         std::uint32_t *w = LV.setups.data() + static_cast<std::size_t>(base + i) * kHwSetup;
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
+        if (w[24] != 0xFFFFFFFFu && (w[24] & 0x80000000u)) {
+            // a picture the game drew (gpu.cpp plan_card_decodes, kPictureDecode): decoded here from memory, after the write-backs above, unless the batch samples
+            // it on the card (then its kept copy is dropped: it was never decoded)
+            const std::uint32_t off = w[24] & 0x7FFFFFFFu, tw = w[15] & 0xFFu, th = w[15] >> 8;
+            if (fed[i]) {
+                g_pictures_skipped.push_back(off);
+                w[24] = 0xFFFFFFFFu;
+            } else {
+                if (std::find(g_pictures_done.begin(), g_pictures_done.end(), off) == g_pictures_done.end()) {
+                    const std::uint32_t words = 1u << (tw + th), groups = (words + 63) / 64;
+                    LOp &d = push_op(LOp::Decode, nullptr);
+                    d.param = add_p({(base + i) * kHwSetup, off, words});
+                    d.x = std::min(groups, 1024u);
+                    d.y = (groups + 1023) / 1024;
+                    atlas_fill(off, tw, th);
+                    g_pictures_done.push_back(off);
+                    ++LV.st.picture_decodes;
+                }
+                w[24] = off;
+            }
+        }
         if (!g_gpu.ctx->decoded || w[24] >= (1u << 23)) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
         w[43] = atlas_loc(w[24]);  // its place in the texture array (live::Atlas), or none
         w[40] = looks[i].alpha_out ? 1u : 0u;
@@ -3922,7 +3948,8 @@ bool batch(const LiveBatch &b) {
         w[44] = w[3] == 0 && (w[4] >> 24) != 0xFFu ? w[4] >> 24 : 0u;  // the alpha bits a partial mask keeps (Look::amask), read by the shader  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
         if (g_gpu.ctx->scale > 1 && (w[0] & 16384u) && (w[41] & 5u)) looks[i].fine = alts[i].fine = true;  // (alts: read only when has_alt)
         if ((w[41] & 1u) && scene_setup(w) && os::env("PS2_GPU_HW_SCENE") != "0") looks[i].scene = alts[i].scene = scene_bits() & 3u;  // reads its own frame on the card
-        if (g_tex_paths) looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 5u) && !looks[i].fine && !looks[i].scene ? 2u : 0u;
+        if (g_tex_paths) looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 1u) && !looks[i].fine && !looks[i].scene ? 2u
+                                    : w[24] == 0xFFFFFFFFu && !(w[41] & 1u) && !looks[i].fine && !looks[i].scene ? 4u : 0u;
         if (static const bool tex_stat = os::env("PS2_GPU_HW_TEX_STAT") == "1"; tex_stat) {  // pixels of the shapes by texture path (0 split by why), printed at the end
             double px = 0;
             for (std::uint32_t k = 0; k < b.prim_count; ++k) {
@@ -4146,6 +4173,12 @@ void atlas_fill(std::uint32_t offset, std::uint32_t tw, std::uint32_t th) {
     op.x = loc;
     op.y = tw | th << 8;
     LV.ops.push_back(op);
+}
+
+std::vector<std::uint32_t> pictures_skipped() {
+    std::vector<std::uint32_t> out;
+    out.swap(live::g_pictures_skipped);
+    return out;
 }
 
 void atlas_drop(std::uint32_t offset) {
@@ -4611,7 +4644,7 @@ void live_prepare() {
     if (changed) {
         if (LV.group) memlog::del_group(LV.group);
         WGPUBindGroupEntry e[8] = {};
-        WGPUBuffer buffers[8] = {c.vram, c.tables, LV.pbuf, LV.sbuf, c.clut, c.scratch, c.cache, LV.dummy_buf};
+        WGPUBuffer buffers[8] = {c.vram, c.tables, LV.pbuf, LV.sbuf, c.clut, c.scratch, c.cache, c.decoded ? c.decoded : LV.dummy_buf};  // 7: the decode of pictures (LOp::Decode)
         for (int i = 0; i < 8; ++i) {
             e[i] = WGPU_BIND_GROUP_ENTRY_INIT;
             e[i].binding = static_cast<std::uint32_t>(i);
@@ -4868,6 +4901,14 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
             wgpuRenderPassEncoderEnd(rp);
             wgpuRenderPassEncoderRelease(rp);
+            break;
+        }
+        case LOp::Decode: {  // a picture the game drew, from memory into its kept copy (gs.wgsl decode, in the card's group: setups at binding 3, decoded at 7)
+            open();
+            const std::uint32_t offset = op.param * 256u;
+            wgpuComputePassEncoderSetPipeline(cp, c.pipelines[c.id_decode]);
+            wgpuComputePassEncoderSetBindGroup(cp, 0, LV.group, 1, &offset);
+            wgpuComputePassEncoderDispatchWorkgroups(cp, op.x, op.y, 1);
             break;
         }
         case LOp::AtlasCopy: {  // a kept decoded texture into its place of the texture array (live::Atlas)
@@ -5409,6 +5450,7 @@ bool live_on() { return false; }
 void live_position(std::uint32_t) {}
 void atlas_fill(std::uint32_t, std::uint32_t, std::uint32_t) {}
 void atlas_drop(std::uint32_t) {}
+std::vector<std::uint32_t> pictures_skipped() { return {}; }
 int live_route(const std::uint32_t *) { return 0; }
 int live_look() { return -1; }
 bool live_waits() { return false; }

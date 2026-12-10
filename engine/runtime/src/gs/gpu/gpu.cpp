@@ -1321,6 +1321,16 @@ bool texture_id(const std::uint32_t *w, std::uint64_t &ident) {
     return !drawn;
 }
 
+// The identity of a texture over any memory, pictures included (no memo): the folded numbers of every block its texels lie in. A draw gives the pages
+// it writes new numbers, so a picture drawn again has another identity (the card's kept copies of pictures, plan_card_decodes).
+std::uint64_t picture_ident(const std::uint32_t *w) {
+    std::uint64_t h = mix64(mix64(mix64(mix64(w[12], w[13]), w[14]), w[15]), 0x9C7u);
+    bool drawn = false;
+    const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+    for_cells(w + 25, 0, 0, (1u << tw) - 1, (1u << th) - 1, [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { h = mix64(h, block_id(b, drawn)); });
+    return h;
+}
+
 // The decoded textures kept, and the free space of the kept part (a buddy allocator: a free block of 2^k words at an offset that is a multiple of it).
 struct Kept {
     std::uint32_t key[8];
@@ -2972,11 +2982,13 @@ void plan_decodes(std::uint32_t prims) {
 // and its clamp or repeat region lies inside it; w[24] then says where, and the card's setup keeps it (hwdraw.cpp). The rules are the painter's
 // (plan_decodes, kept part only); the card's draws are writers of the identities (flush_batch).
 bool g_card_decode = true;
+std::vector<std::uint32_t> g_picture_marked;  // set-ups of the batch whose picture the card is to decode (setup word 24 bit 31)
 double g_miss_px[7] = {};  // PS2_GPU_MISS_STAT: 0 kept copy, 1 larger than 1024, 2 region outside, 3 drawn at the scale, 4 a picture (drawn pages), 5 not worth a decode, 6 no room
 std::uint64_t g_miss_n[7] = {};
 
 void plan_card_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
+    g_picture_marked.clear();
     g_decodes.clear();
     g_assigned.clear();
     g_setup_taps.clear();
@@ -3009,15 +3021,32 @@ void plan_card_decodes(std::uint32_t prims) {
             bool same = (o[0] & 32768u) == (w[0] & 32768u);
             for (int k : kKey) same = same && o[k] == w[k];
             if (same) {
-                w[24] = d.offset;
+                w[24] = d.offset | (o[24] & 0x80000000u);
                 shared = true;
                 break;
             }
         }
         if (shared) { note(i, 0); continue; }
-        if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) { note(i, 3); continue; }
-        std::uint64_t ident;
-        if (!texture_id(w, ident)) { note(i, 4); continue; }
+        // A picture the game drew (kPictureDecode, PS2_GPU_HW_PICTURE_DECODE=0 off) gets a kept copy too, by the identity of its pages (a draw gives them new ones):
+        // the card decodes it from memory after it wrote the picture back for this batch (hwdraw.cpp LOp::Decode), and samples it as any kept copy. Not with the
+        // filter between samples (upscaled detail): that reads the picture at the scale, a kept copy is its first sample per texel.
+        // On by default at 1x only: a kept copy holds the first sample of each texel, so at 2x and up a picture read through it loses the internal scale's
+        // detail (FIFA Street 2 composes its final frame from such pictures: the whole match looked 1x). PS2_GPU_HW_PICTURE_DECODE=1 forces it, 0 turns it off.
+        static const bool picture_decode = os::env("PS2_GPU_HW_PICTURE_DECODE") == "1" || (os::env("PS2_GPU_HW_PICTURE_DECODE").empty() && g_scale == 1);
+        static const bool fine_on = os::env("PS2_GPU_HW_FINE").empty() || (std::atoi(os::env("PS2_GPU_HW_FINE").c_str()) & 2);
+        const bool may_picture = picture_decode && !(g_scale > 1 && fine_on && (w[0] & 16384u));
+        bool picture = false;
+        if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) {
+            if (!may_picture) { note(i, 3); continue; }
+            picture = true;
+        }
+        std::uint64_t ident = 0;
+        if (!texture_id(w, ident)) {  // (which leaves `ident` unset for a picture)
+            if (!may_picture) { note(i, 4); continue; }
+            picture = true;
+        }
+        if (picture) ident = picture_ident(w);
+        const std::size_t decodes_before = g_decodes.size();
         const std::uint32_t words = 1u << (tw + th);
         const Kept_ got = kept_assign(w, i, ident, [&] {
             if (g_setup_taps.empty()) {
@@ -3032,6 +3061,11 @@ void plan_card_decodes(std::uint32_t prims) {
             return taps * 8.0 >= static_cast<double>(words);
         });
         note(i, got == Kept_::assigned ? 0 : got == Kept_::skipped ? 5 : 6);
+        if (picture && g_decodes.size() > decodes_before) {  // decoded by the card (after its write-back), not here
+            g_decodes.pop_back();
+            w[24] |= 0x80000000u;
+            g_picture_marked.push_back(i);
+        }
     }
     if (!g_decodes.empty()) {
         const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
@@ -3041,7 +3075,7 @@ void plan_card_decodes(std::uint32_t prims) {
     hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
     for (const Decode &d : g_assigned) {
         const std::uint32_t *w = b.setups.data() + d.setup * kSetupWords;
-        hw::atlas_fill(d.offset, w[15] & 0xFFu, w[15] >> 8);
+        if (!(w[24] & 0x80000000u)) hw::atlas_fill(d.offset, w[15] & 0xFFu, w[15] >> 8);  // (a picture's after its decode, by the card)
     }
 }
 
@@ -3246,6 +3280,7 @@ void flush_batch() {
     const std::uint32_t prims = static_cast<std::uint32_t>(b.prims.size() / kPrimWords);
     if (g_live) {  // the card takes the batch, or the painter does and the card's pictures are told what it reads and writes
         static_assert(sizeof(Range) == 16, "the card path reads the texture ranges as pairs of 64-bit numbers");
+        g_picture_marked.clear();
         if (b.route == 1) plan_card_decodes(prims);  // its decodes go before the card's work for the batch
         hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
         const hw::LiveBatch lb{b.prims.data(), prims, b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords), b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, b.zte, b.zwrite,
@@ -3253,7 +3288,24 @@ void flush_batch() {
                                b.any_mip && b.mips.size() / kMipWords == b.setups.size() / kSetupWords ? b.mips.data() : nullptr};
         hw::pal_write(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);  // the palette record sees what this batch overwrites
         if (b.zwrite) hw::pal_write(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
-        if (b.route == 1 && hw::live_batch(lb)) {
+        const bool card_took = b.route == 1 && hw::live_batch(lb);
+        // kept copies of pictures that were not decoded (the card samples them, or the painter draws the batch) are dropped, so no later batch finds them
+        std::vector<std::uint32_t> undecoded = hw::pictures_skipped();
+        if (!card_took)
+            for (const std::uint32_t i : g_picture_marked) {  // (only this batch's: cleared above)
+                std::uint32_t *w = b.setups.data() + i * kSetupWords;
+                if (w[24] != 0xFFFFFFFFu && (w[24] & 0x80000000u)) undecoded.push_back(w[24] & 0x7FFFFFFFu), w[24] = 0xFFFFFFFFu;
+            }
+        if (!card_took)  // setups that shared a marked copy
+            for (std::uint32_t i = 0; i < b.setups.size() / kSetupWords; ++i)
+                if (std::uint32_t *w = b.setups.data() + i * kSetupWords; w[24] != 0xFFFFFFFFu && (w[24] & 0x80000000u)) w[24] = 0xFFFFFFFFu;
+        for (const std::uint32_t off : undecoded)
+            for (std::uint32_t k = 0; k < g_kept.size(); ++k)
+                if (g_kept[k].live && g_kept[k].offset == off) {
+                    kept_drop(k);
+                    break;
+                }
+        if (card_took) {
             if (g_dec_on) {  // the decode cache: the card's draws are writers (as the painter's below)
                 stamp_pages(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), true);
                 if (b.zwrite) stamp_pages(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), true);
@@ -5470,7 +5522,8 @@ bool init(Mode m) {
     if (!compile_pipelines()) return false;
     ensure_capacity();
     if (hw::enabled() && !g_bench.configured && os::env("PS2_GPU_HW_LIVE") != "0") {  // PS2_GPU_HW=1 without the bench draws the running game's plain shapes on the card
-        hw::Context hc{g_device, g_queue, g_vram, g_tables, g_clut, g_scratch, g_cache, g_layout, {}, kUpload, kLoadClut, kRaster, kDecode, kSnapshot, g_scale, nullptr, bytes_of_vram(), kGsShader};
+        hw::Context hc{g_device, g_queue, g_vram, g_tables, g_clut, g_scratch, g_cache, g_layout, std::vector<WGPUComputePipeline>(g_pipelines, g_pipelines + kPipelines),  // (the decode: hwdraw.cpp LOp::Decode)
+                       kUpload, kLoadClut, kRaster, kDecode, kSnapshot, g_scale, nullptr, bytes_of_vram(), kGsShader};
         g_card_decode = os::env("PS2_GPU_HW_DECODE") != "0";
         if (g_card_decode) hc.decoded = g_decoded;
         g_live = hw::live_init(hc);
@@ -6339,6 +6392,11 @@ void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     if (g_scale == 1) {
         submit();
         read_back(g_vram, bytes, memory + offset, offset);
+        if (static const bool dl = os::env("PS2_DOWNLOAD_LOG") == "1"; dl) {
+            std::uint64_t h = 1469598103934665603ull;
+            for (std::uint32_t i = 0; i < bytes; ++i) h = (h ^ memory[offset + i]) * 1099511628211ull;
+            std::fprintf(stderr, "[download] frame %llu offset %u bytes %u hash %016llx\n", static_cast<unsigned long long>(frame_count()), offset, bytes, static_cast<unsigned long long>(h));
+        }
         return;
     }
     dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));

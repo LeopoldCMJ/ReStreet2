@@ -61,7 +61,8 @@ override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GP
 override DEPTH_ONLY: bool = false;
 override AMASK: bool = false;  // a partial mask of the alpha byte (hwdraw.cpp Look::amask): the kept bits (setup word 44) come from the target's shadow copy, bound as src_tex
 override ATEST: bool = true;  // the alpha test is compiled in (hwdraw.cpp Look::atest); off: no discard, hidden pixels can be rejected before shading
-override TEX: u32 = 0u;  // the texture paths compiled in (hwdraw.cpp Look::tex): 0 all, 1 none (the pipeline's shapes are untextured), 2 a kept decoded copy only
+override TEX: u32 = 0u;  // the texture paths compiled in (hwdraw.cpp Look::tex): 0 all, 1 none (the pipeline's shapes are untextured), 2 a kept decoded copy only,
+                         // 4 graphics memory only
 override SCENE: u32 = 0u;  // the scene pass of the game's full-screen tint (gs.wgsl SCENE, PS2_SCENE): 1 colour and dither, 2 glow; only in that sprite's pipeline
 override FINE: u32 = 7u;  // PS2_GPU_HW_FINE=<bits> (an A/B aid): 1 own sample, 2 bilinear between samples of drawn pictures, 4 sprite sampling; 0 as before 80d404e  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
@@ -534,10 +535,10 @@ fn shade(in: VOut) -> Shaded {
         let maxv = in.w1.w >> 16u;
         let sw = i32(1u << tw);
         let sh = i32(1u << th);
-        let from_target = TEX != 2u && DIRECT && (in.w2.z & 1u) != 0u;
+        let from_target = TEX != 2u && TEX != 4u && DIRECT && (in.w2.z & 1u) != 0u;
         // a kept decoded copy of an uploaded texture (gpu.cpp plan_card_decodes): one read per tap instead of the table, the word and the palette,
         // and none of the texture's format words
-        let cached = TEX == 2u || (DIRECT && !from_target && dec != 0xFFFFFFFFu);
+        let cached = TEX == 2u || (TEX != 4u && DIRECT && !from_target && dec != 0xFFFFFFFFu);
         // its place in the card's texture array (TEX 2 only): the card's filter where the four taps lie inside it
         let aloc = in.w3.z;
         let in_atlas = TEX == 2u && aloc != 0xFFFFFFFFu;
@@ -547,7 +548,7 @@ fn shade(in: VOut) -> Shaded {
         if (DIRECT && !cached) {
             tex = load_tex(b);
         }
-        let edge_mem = TEX != 2u && (in.w2.z & 2u) != 0u;
+        let edge_mem = TEX != 2u && TEX != 4u && (in.w2.z & 2u) != 0u;
         var t: vec4<f32>;
         // The filter by the GS's level of detail (gs.wgsl mip_pick, TEX1 in setup word 42): magnified (LOD <= 0) MMAG's, reduced MMIN's
         // (level 0 only: a setup that reads higher levels takes level 0's filter). Without it every pixel took MMAG's bilinear, and a far

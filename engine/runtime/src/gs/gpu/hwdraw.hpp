@@ -95,6 +95,7 @@ void live_position(std::uint32_t commands);   // compute commands queued so far 
 // by a card batch at this point of the stream (decoded by now; its texels are copied in once), and when the kept copy is dropped.
 void atlas_fill(std::uint32_t offset, std::uint32_t tw, std::uint32_t th);
 void atlas_drop(std::uint32_t offset);
+std::vector<std::uint32_t> pictures_skipped();  // kept copies of pictures (marked in setup word 24, bit 31) that the card did not decode: drop them
 int live_route(const std::uint32_t *setup);    // 0 painter, 1 card, 2 either (the chip draws nothing for it)
 bool live_waits();                             // the last live_route answered 0 only because a pipeline is still being made
 bool live_ready_changed(std::uint64_t &seen);  // a pipeline finished since `seen` (updated)
