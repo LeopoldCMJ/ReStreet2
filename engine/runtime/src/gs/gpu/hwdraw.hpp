@@ -115,6 +115,12 @@ void live_prepare();                           // submit: the data of the card's
 // write-backs) goes into it instead of a pass of its own. Returns the compute pass that is open afterwards (the same, another one, or null after a render pass);
 // the caller goes on with it or begins a new one.
 WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, WGPUComputePassEncoder pass);
+// PS2_GPU_HW_PASSTIME=1 (hwdraw.cpp passtime): timestamps for every pass of a submit; kind 4 a painter compute pass, 5 the present. Harvest at the start of a
+// submit (waits for the last one), resolve after its last pass.
+bool pass_time_on();
+const WGPUPassTimestampWrites *pass_time(int kind);
+void pass_time_harvest();
+void pass_time_resolve(WGPUCommandEncoder enc);
 void live_submitted(bool handed = false);       // submit: the work is handed over (handed: to the submit thread, which submits it later; the staging buffer is
                                                 // mapped again at the next live_prepare, after submit() drained that hand-over)
 bool live_async_ok();                           // the card path's work may go to the submit thread (staging on, no diagnostics that need the submit at once)

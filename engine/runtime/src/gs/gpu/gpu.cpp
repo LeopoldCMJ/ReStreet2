@@ -4102,6 +4102,8 @@ void submit(WGPUTextureView present_view = nullptr) {
     ensure_capacity();
     const bool card_work = g_live && hw::live_pending();
     if (card_work) hw::live_prepare();
+    const bool pass_time = g_live && hw::pass_time_on();
+    if (pass_time) hw::pass_time_harvest();
     if (ps2::hitch::on()) {
         for (const Command &c : g_commands) {
             ++g_hitch_now.commands[c.pipeline];
@@ -4112,7 +4114,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     }
     // the submit thread takes the writes, finish, submit and present (post above); a present only with its surface texture (present())
     // (the card path's work too: its frame data goes through staging buffers copied inside this encoder, PS2_GPU_HW_ASYNC=0 keeps it here)
-    const bool async = post::enabled() && (!g_live || hw::live_async_ok()) && !hwcache::g_on && !ps2::hitch::on() && !g_bench.configured && !hw::g_memlog
+    const bool async = post::enabled() && (!g_live || hw::live_async_ok()) && !pass_time && !hwcache::g_on && !ps2::hitch::on() && !g_bench.configured && !hw::g_memlog
         && (!present_view || post::g_present_texture);
     post::g_presented_async = false;
     const bool post_writes = async && post::mode() == 1;
@@ -4144,7 +4146,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         g_query_ready = g_query_pending = false;
     }
     const bool measure = g_timestamps && !g_query_pending
-        && !card_work
+        && !card_work && !pass_time
         ;
     if (wt::g_on) ++wt::g_submits;
     WGPUCommandEncoder enc;
@@ -4158,6 +4160,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     writes.endOfPassWriteIndex = 1;
     WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
     if (measure) cd.timestampWrites = &writes;
+    if (pass_time) cd.timestampWrites = hw::pass_time(4);
     WGPUComputePassEncoder pass;
     {
         wt::Scope s(wt::kBeginPass);
@@ -4178,6 +4181,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     for (const Command &c : g_commands) {
         if (card_work && hw::live_before(command_index)) {  // the card's work that goes before this command (the order of the command stream)
             pass = hw::live_encode(enc, command_index, pass);  // may go on in this compute pass or end it
+            if (pass_time) cd.timestampWrites = hw::pass_time(4);
             if (!pass) pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
             current = kPipelines;
         }
@@ -4212,8 +4216,9 @@ void submit(WGPUTextureView present_view = nullptr) {
     }
     if (present_view) {
         wt::Scope s(wt::kRenderPass);
-        encode_present(enc, present_view, nullptr);
+        encode_present(enc, present_view, pass_time ? hw::pass_time(5) : nullptr);
     }
+    if (pass_time) hw::pass_time_resolve(enc);
     if (async) {
         post::Job &j = post::slot();
         j.enc = enc;

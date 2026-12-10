@@ -4570,13 +4570,13 @@ std::vector<WGPUBuffer> g_temp_buffers;
 // Off by default: on an Intel laptop it saved no measurable time.
 const bool g_share_pass = os::env("PS2_GPU_HW_SHARE") == "1";
 
-// PS2_GPU_HW_PASSTIME=1: a measurement aid. Every pass the card's work opens gets GPU timestamps; the times are read back (waiting for the card) at the
+// PS2_GPU_HW_PASSTIME=1: a measurement aid. Every pass of a submit (the card's, the painter's compute passes, the present) gets GPU timestamps; the times are read back (waiting for the card) at the
 // next submit's first card work and summed by kind. Every 300 displayed pictures it prints "[hw-time] per picture: sync X ms, draw Y ms, ..." with the
 // pass counts. Off by default: the wait for the card costs the overlap of frames, so only the per-pass times are meaningful, not the frame rate.
 namespace passtime {
 const bool g_on = os::env("PS2_GPU_HW_PASSTIME") == "1" && os::env("PS2_GPU_HW_SHARE") != "1";
-enum Kind : std::uint8_t { kSync, kDraw, kLoadZ, kStencil, kKinds };
-const char *const kNames[kKinds] = {"sync", "draw", "loadz", "stencil"};
+enum Kind : std::uint8_t { kSync, kDraw, kLoadZ, kStencil, kPainter, kPresent, kKinds };
+const char *const kNames[kKinds] = {"sync", "draw", "loadz", "stencil", "painter", "present"};
 constexpr std::uint32_t kMax = 512;  // passes per submit
 WGPUQuerySet g_qs = nullptr;
 WGPUBuffer g_resolve = nullptr, g_read = nullptr;
@@ -4631,7 +4631,7 @@ void harvest() {
         std::fprintf(stderr, "[hw-time] per picture over %.0f:", n);
         double total = 0;
         for (int k = 0; k < kKinds; ++k) std::fprintf(stderr, " %s %.2f ms (%.1f passes)", kNames[k], g_sum[k] / n, static_cast<double>(g_count[k]) / n), total += g_sum[k];
-        std::fprintf(stderr, ", card total %.2f ms\n", total / n);
+        std::fprintf(stderr, ", total %.2f ms\n", total / n);
         for (int k = 0; k < kKinds; ++k) g_sum[k] = 0, g_count[k] = 0;
         g_last_print = g_pictures;
     }
@@ -4646,6 +4646,11 @@ void resolve(WGPUCommandEncoder enc) {
     g_kinds.clear();
 }
 }  // namespace passtime
+
+bool pass_time_on() { return passtime::g_on && g_gpu.ctx; }
+const WGPUPassTimestampWrites *pass_time(int kind) { return passtime::next(static_cast<passtime::Kind>(kind)); }
+void pass_time_harvest() { passtime::harvest(); }
+void pass_time_resolve(WGPUCommandEncoder enc) { passtime::resolve(enc); }
 
 WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, WGPUComputePassEncoder pass) {
     using namespace live;
@@ -4667,7 +4672,6 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         }
     };
     if (!g_share_pass) close();
-    if (passtime::g_on && LV.cursor == 0) passtime::harvest();
     if (g_stage_copy) {  // the frame's data from the staging buffer, before the first of the card's passes that reads it (a copy cannot be inside a pass)
         close();
         WGPUBuffer from = g_stage[g_stage_now].buf;
@@ -4841,7 +4845,6 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         }
     }
     if (!g_share_pass) close();
-    if (upto == ~0u) passtime::resolve(enc);
     return cp;
 }
 
