@@ -791,9 +791,6 @@ fn amask_merge(in: VOut, a: f32) -> f32 {
     }
     let old = u32(textureLoad(src_tex, vec2<i32>(in.pos.xy), 0).a * 255.0 + 0.5);
     let now = u32(clamp(a, 0.0, 1.0) * 255.0 + 0.5);
-    if (PROBE == 9u) {  // measuring aid: the old alpha kept whole
-        return f32(old) / 255.0;
-    }
     return f32((old & keep) | (now & ~keep & 255u)) / 255.0;
 }
 

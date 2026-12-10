@@ -282,9 +282,9 @@ bool g_cache = false;  // PS2_GPU_HW_CACHE=1: decoded textures stay between repl
 std::vector<hwcache::Request> g_dec_req;  // per entry of the plan's params that is a decode: what to ask the cache
 bool g_direct = false;  // PS2_GPU_HW_DIRECT=1: the fragment shader reads the textures from graphics memory, no decode step
 bool g_tex_paths = os::env("PS2_GPU_HW_TEX_PATHS") != "0";
-// Partial masks of the alpha byte on the card (Look::amask), PS2_GPU_HW_AMASK=1; off by default: FIFA Street 2's kit and flag unpack sprites came out wrong
-// on the card (3-5 % of a match frame's pixels, horizontal stripes in flags and kit numbers) even with the old alpha kept whole, so the fault is not the merge.
-bool g_amask = os::env("PS2_GPU_HW_AMASK") == "1";  // pipelines per texture path (Look::tex); 0: every pipeline has them all
+// Partial masks of the alpha byte on the card (Look::amask); PS2_GPU_HW_AMASK=0: the painter draws them. gpu.cpp cuts batches between such shapes and others (a shape of another
+// set-up could write the kept bits after the shadow copy was made: FIFA Street 2 fills its kit buffers with a tile, then adds the kit sprite).
+bool g_amask = os::env("PS2_GPU_HW_AMASK") != "0";  // pipelines per texture path (Look::tex); 0: every pipeline has them all
 bool g_linear = true;   // targets stay linear on the card, are sampled directly and written back lazily (PS2_GPU_HW_LINEAR=0: the trial's page-level write-back)
 bool g_overshoot = true;  // PS2_GPU_HW_OVERSHOOT (on unless =0): ignore the one-texel overshoot of the bilinear taps past a target's valid area (the tap reads the edge texel, not the memory beyond)
 bool g_self = true;     // PS2_GPU_HW_SELF (on unless =0): a draw that reads the target it draws on reads a copy of the box made just before the draw (the trial wrote the box back and read memory instead)

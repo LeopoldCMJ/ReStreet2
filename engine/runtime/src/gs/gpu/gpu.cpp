@@ -1118,6 +1118,7 @@ bool rendered(const Range &r) {
 constexpr std::uint32_t kCachedOrder = 23;  // 8 Mi words (32 MB), handed out in powers of two (a decoded texture is 2^(tw + th) words)
 constexpr std::uint32_t kCachedWords = 1u << kCachedOrder;
 bool g_dec_on = true, g_dec_small = true, g_dec_stat = false;
+bool g_batch_amask = false, g_batch_other = false;  // the open batch has shapes with a partial alpha-byte mask / without (see draw(), the card's Look::amask)
 // Palettes made on the processor (card path; PS2_GPU_CPU_CLUT=1 on): a palette load whose source blocks hold only bytes the game uploaded (the processor's copy of
 // them is exact: g_block_cpu) and whose slot before it is known (g_clut_cpu_ok) is worked out here (g_dump_clut, from g_state_vram_1x) and its slot written with the
 // submit's data, instead of a palette-load command: about 67 one-workgroup commands a frame in a match, each a wait for the card. PS2_GPU_CPU_CLUT=1; off by
@@ -3169,6 +3170,7 @@ void drop_stream() {
 }
 
 void reset_batch() {
+    g_batch_amask = g_batch_other = false;
     drop_stream();
     Batch &b = g_batch;
     exact_reset();
@@ -5813,6 +5815,18 @@ void draw(const State &st, const Vertex *v, int count) {
         if (!b.prims.empty() && sroute != b.route) {
             g_why = kWhyRoute;
             emit_all();
+        }
+        // A partial mask of the alpha byte on the card (hwdraw.cpp Look::amask) merges the kept bits from a copy of the target made before its batch: a shape of
+        // another set-up in the same batch could write them first (FIFA Street 2 fills its kit buffers with a tile, then adds the kit sprite), so such shapes are cut apart.
+        static const bool amask_on = os::env("PS2_GPU_HW_AMASK") != "0";
+        if (amask_on && sroute == 1) {
+            const std::uint32_t am = setup[4] >> 24;
+            const bool amask_shape = setup[3] == 0 && am != 0 && am != 0xFFu;
+            if (!b.prims.empty() && (amask_shape ? g_batch_other : g_batch_amask)) {
+                g_why = kWhyRoute;
+                emit_all();
+            }
+            (amask_shape ? g_batch_amask : g_batch_other) = true;
         }
     }
     const Range &tex = cache.tex;
