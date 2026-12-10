@@ -667,6 +667,9 @@ int g_renderer_now = 0, g_renderer_next = 0;
 // The screen shape the picture is shown at: 2 follows the game's own Widescreen option (follow_game_widescreen), 1 16:9, 0 4:3.
 // "widescreen = N" in graphics.ini; PS2_SCREEN=16:9 or 4:3 (the launcher's --widescreen / --no-widescreen) and --widescreen win.
 int g_screen_mode = 2;
+// The filter between the samples of pictures the game drew and reads again at 2x and above (GPU renderer, PS2_GPU_HW_FINE bit 2): "detail = N" in
+// graphics.ini. The pipelines are made with it, so a change is used at the next start.
+int g_detail_now = 1, g_detail_next = 1;
 void read_effects() {
     g_renderer_now = g_renderer_next = ps2::os::env("PS2_GPU_HW") == "1" ? 1 : 0;
     g_effects = std::clamp(std::atoi(ps2::os::env("PS2_SCENE").c_str()), 0, 7);
@@ -682,12 +685,15 @@ void read_effects() {
             if (std::sscanf(line, "renderer = %d", &v) == 1) g_renderer_next = v ? 1 : 0;
             if (std::sscanf(line, "stats = %d", &v) == 1 && !std::getenv("PS2_SHOW_STATS")) g_stats_on = v != 0;
             if (std::sscanf(line, "widescreen = %d", &v) == 1) g_screen_mode = std::clamp(v, 0, 2);
+            if (std::sscanf(line, "detail = %d", &v) == 1) g_detail_now = g_detail_next = v ? 1 : 0;
         }
         std::fclose(f);
     }
     if (const std::string shape = ps2::os::env("PS2_SCREEN"); shape == "16:9" || shape == "4:3") g_screen_mode = shape == "16:9" ? 1 : 0;
     if (ps2::g_options.widescreen) g_screen_mode = 1;  // --widescreen on the command line
     if (g_screen_mode != 2) ps2::g_options.widescreen = g_screen_mode == 1;
+    if (ps2::os::env("PS2_GPU_HW_FINE").empty()) ps2::os::set_env("PS2_GPU_HW_FINE", g_detail_now ? "7" : "5");
+    else g_detail_now = g_detail_next = (std::atoi(ps2::os::env("PS2_GPU_HW_FINE").c_str()) & 2) != 0;
     ps2::os::set_env("PS2_SCENE", std::to_string(g_effects));
     ps2::os::set_env("PS2_TAPS", g_distance ? "4" : "1");
     send_options();
@@ -732,7 +738,7 @@ void write_effects() {
     const std::string path = ps2::os::env("PS2_GRAPHICS_FILE");
     if (path.empty()) return;
     if (std::FILE *f = ps2::os::open(path, "wb")) {
-        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\nstats = %d\nwidescreen = %d\n", g_effects, g_distance, g_renderer_next, g_stats_on ? 1 : 0, g_screen_mode);
+        std::fprintf(f, "# Picture effects, made by the Graphics page. Delete this file for the defaults.\nscene = %d\ndistance = %d\nrenderer = %d\nstats = %d\nwidescreen = %d\ndetail = %d\n", g_effects, g_distance, g_renderer_next, g_stats_on ? 1 : 0, g_screen_mode, g_detail_next);
         std::fclose(f);
     }
 }
@@ -1173,11 +1179,11 @@ void menu_paint(bool show_again) {
                 for (const Mod &m : g_mods) v.choices.push_back({m.title, on(m.on), g_mods_changed ? "Used when the game starts the next time." : m.folder});
             } else v.choices = {
                 {"Resolution", std::to_string(g_scale_now) + "x", "How finely the 3D picture is drawn. 2x suits integrated graphics."},
-                {"Picture", keymap::look_name(g_look), "How the picture is enlarged to the window."},
+                {"Picture", keymap::look_name(g_look), "How the picture is enlarged to the window. Crisp costs least on small graphics chips."},
                 {"Text and menus", kSharp[std::clamp(g_sharp_next, 0, 2)], g_sharp_next != g_sharp_now ? "Used when the game starts the next time." : "The filter of flat artwork."},
                 {"Full screen", on(v.fullscreen), ""},
-                {"Color and contrast", on(g_effects & 1), "Richer color, smooth gradients. Costs almost nothing."},
-                {"Glow", on(g_effects & 2), "A soft glow around bright lights. Costs almost nothing."},
+                {"Color and contrast", on(g_effects & 1), "Richer color, smooth gradients. Cheap, except on small graphics chips."},
+                {"Glow", on(g_effects & 2), "A soft glow around bright lights. Cheap, except on small graphics chips."},
                 {"Contact shadows", on(g_effects & 4), "Darker creases and corners in close-ups. A small cost."},
                 {"Distant detail", on(g_distance), "Cleaner ground and walls far away. A high cost."},
                 {"Renderer", g_renderer_next ? "GPU" : "Classic",
@@ -1186,6 +1192,9 @@ void menu_paint(bool show_again) {
                 {"Frame rate", on(g_stats_on), "Frames a second in a corner, and online the round trip and delay. F10 too."},
                 {"Screen", g_screen_mode == 2 ? std::string("Auto (") + (ps2::g_options.widescreen ? "16:9)" : "4:3)") : g_screen_mode ? "16:9" : "4:3",
                  "Auto follows the game's Options > Audio/Video > Widescreen."},
+                {"Upscaled detail", on(g_detail_next),
+                 g_detail_next != g_detail_now ? "Used when the game starts the next time."
+                 : "GPU renderer, 2x and above: full detail in effects the game draws and reuses. Off is faster on small graphics chips."},
             };
         }
         if (g_menu.on_controllers_page()) controllers_values(v);
@@ -1435,7 +1444,7 @@ bool capture_event(const SDL_Event &e) {
     return true;
 }
 
-constexpr int kGraphicsRows = 11;
+constexpr int kGraphicsRows = 12;
 void toggle_stats();
 
 void open_choices(bool mods) {
@@ -1471,6 +1480,11 @@ void graphics_row(int row, int step) {
         if (g_screen_mode != 2) ps2::g_options.widescreen = g_screen_mode == 1;
         write_effects();
         std::fprintf(stderr, "[menu] screen %s\n", g_screen_mode == 2 ? "auto" : g_screen_mode ? "16:9" : "4:3");
+        break;
+    case 11:  // the filter between samples of drawn pictures (GPU renderer), at the next start
+        g_detail_next = !g_detail_next;
+        write_effects();
+        std::fprintf(stderr, "[menu] upscaled detail %s for the next start\n", g_detail_next ? "on" : "off");
         break;
     case 9:  // the stats line (F10 does the same), kept in graphics.ini
         toggle_stats();
