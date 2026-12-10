@@ -282,6 +282,7 @@ bool g_cache = false;  // PS2_GPU_HW_CACHE=1: decoded textures stay between repl
 std::vector<hwcache::Request> g_dec_req;  // per entry of the plan's params that is a decode: what to ask the cache
 bool g_direct = false;  // PS2_GPU_HW_DIRECT=1: the fragment shader reads the textures from graphics memory, no decode step
 bool g_tex_paths = os::env("PS2_GPU_HW_TEX_PATHS") != "0";
+double g_tex_px[8] = {};  // PS2_GPU_HW_TEX_STAT: 0 unused, 1 untextured, 2 kept copy, 3 card picture inside, 4 card picture with edge (general), 5 drawn at the scale from memory, 6 kept copy but fine/scene, 7 memory
 // Partial masks of the alpha byte on the card (Look::amask); PS2_GPU_HW_AMASK=0: the painter draws them. gpu.cpp cuts batches between such shapes and others (a shape of another
 // set-up could write the kept bits after the shadow copy was made: FIFA Street 2 fills its kit buffers with a tile, then adds the kit sprite).
 bool g_amask = os::env("PS2_GPU_HW_AMASK") != "0";  // pipelines per texture path (Look::tex); 0: every pipeline has them all
@@ -3922,6 +3923,16 @@ bool batch(const LiveBatch &b) {
         if (g_gpu.ctx->scale > 1 && (w[0] & 16384u) && (w[41] & 5u)) looks[i].fine = alts[i].fine = true;  // (alts: read only when has_alt)
         if ((w[41] & 1u) && scene_setup(w) && os::env("PS2_GPU_HW_SCENE") != "0") looks[i].scene = alts[i].scene = scene_bits() & 3u;  // reads its own frame on the card
         if (g_tex_paths) looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 5u) && !looks[i].fine && !looks[i].scene ? 2u : 0u;
+        if (static const bool tex_stat = os::env("PS2_GPU_HW_TEX_STAT") == "1"; tex_stat) {  // pixels of the shapes by texture path (0 split by why), printed at the end
+            double px = 0;
+            for (std::uint32_t k = 0; k < b.prim_count; ++k) {
+                const std::uint32_t *rk = b.prims + static_cast<std::size_t>(k) * kPrimWords;
+                if (rk[0] == i) px += static_cast<double>((rk[3] & 0xFFFFu) - (rk[2] & 0xFFFFu) + 1) * static_cast<double>((rk[3] >> 16) - (rk[2] >> 16) + 1);
+            }
+            const std::uint32_t t = looks[i].tex;
+            const int slot = t != 0 ? static_cast<int>(t) : (w[41] & 1u) ? 4 : (w[41] & 4u) ? 5 : w[24] != 0xFFFFFFFFu ? 6 : 7;
+            g_tex_px[slot] += px;
+        }
         if (w[42]) ++g_filter_pick_setups;
     }
     if (g_log && b.mips)  // PS2_GPU_HW_LOG=1: how many corners of the filter-choosing shapes reduce (LOD > 0, MMIN's filter)
@@ -5100,6 +5111,12 @@ void live_submitted(bool handed) {
 }
 
 void live_stats() {
+    if (os::env("PS2_GPU_HW_TEX_STAT") == "1") {
+        static const char *const kN[8] = {"-", "untextured", "kept copy (TEX 2)", "card picture inside (TEX 3)", "card picture + edge (TEX 0)", "drawn at scale, memory (TEX 0)", "kept, fine/scene (TEX 0)", "memory (TEX 0)"};
+        double all = 0;
+        for (double v : g_tex_px) all += v;
+        for (int k = 1; k < 8; ++k) std::fprintf(stderr, "[hw-live] pixels %-32s %6.2f %%\n", kN[k], all > 0 ? 100.0 * g_tex_px[k] / all : 0.0);
+    }
     using namespace live;
     if (!LV.on) return;
     if (g_log) {

@@ -2972,6 +2972,8 @@ void plan_decodes(std::uint32_t prims) {
 // and its clamp or repeat region lies inside it; w[24] then says where, and the card's setup keeps it (hwdraw.cpp). The rules are the painter's
 // (plan_decodes, kept part only); the card's draws are writers of the identities (flush_batch).
 bool g_card_decode = true;
+double g_miss_px[7] = {};  // PS2_GPU_MISS_STAT: 0 kept copy, 1 larger than 1024, 2 region outside, 3 drawn at the scale, 4 a picture (drawn pages), 5 not worth a decode, 6 no room
+std::uint64_t g_miss_n[7] = {};
 
 void plan_card_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
@@ -2982,14 +2984,25 @@ void plan_card_decodes(std::uint32_t prims) {
     const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
     ++g_dec_batch;
     static const int kKey[] = {12, 13, 14, 15, 16, 17, 20, 22};
+    // PS2_GPU_MISS_STAT=1: the pixels (boxes of the shapes) of the card's textured set-ups by what became of their texture, printed at the end
+    static const bool miss_stat = os::env("PS2_GPU_MISS_STAT") == "1";
+    std::vector<double> box;
+    if (miss_stat) {
+        box.assign(setups, 0.0);
+        for (std::uint32_t q = 0; q < prims; ++q) {
+            const std::uint32_t *rec = b.prims.data() + q * kPrimWords;
+            if (rec[0] < setups) box[rec[0]] += static_cast<double>((rec[3] & 0xFFFFu) - (rec[2] & 0xFFFFu) + 1) * static_cast<double>((rec[3] >> 16) - (rec[2] >> 16) + 1);
+        }
+    }
+    const auto note = [&](std::uint32_t i, int why) { if (miss_stat) g_miss_px[why] += box[i], ++g_miss_n[why]; };
     for (std::uint32_t i = 0; i < setups; ++i) {
         std::uint32_t *w = b.setups.data() + i * kSetupWords;
         if (!(w[0] & 2u) || w[24] != 0xFFFFFFFFu) continue;
         const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
-        if (tw > 10 || th > 10) continue;
+        if (tw > 10 || th > 10) { note(i, 1); continue; }
         const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
         const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
-        if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
+        if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) { note(i, 2); continue; }
         bool shared = false;
         for (const Decode &d : g_assigned) {
             const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
@@ -3001,12 +3014,12 @@ void plan_card_decodes(std::uint32_t prims) {
                 break;
             }
         }
-        if (shared) continue;
-        if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
+        if (shared) { note(i, 0); continue; }
+        if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) { note(i, 3); continue; }
         std::uint64_t ident;
-        if (!texture_id(w, ident)) continue;
+        if (!texture_id(w, ident)) { note(i, 4); continue; }
         const std::uint32_t words = 1u << (tw + th);
-        kept_assign(w, i, ident, [&] {
+        const Kept_ got = kept_assign(w, i, ident, [&] {
             if (g_setup_taps.empty()) {
                 g_setup_taps.assign(setups, 0.0);
                 for (std::uint32_t q = 0; q < prims; ++q) {
@@ -3018,6 +3031,7 @@ void plan_card_decodes(std::uint32_t prims) {
             const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0) * g_scale * g_scale;
             return taps * 8.0 >= static_cast<double>(words);
         });
+        note(i, got == Kept_::assigned ? 0 : got == Kept_::skipped ? 5 : 6);
     }
     if (!g_decodes.empty()) {
         const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
@@ -6480,6 +6494,12 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
 void stats() {
     if (g_mode == Mode::off) return;
     if (g_live) hw::live_stats();
+    if (os::env("PS2_GPU_MISS_STAT") == "1") {
+        static const char *const kWhy[7] = {"kept copy", "larger than 1024", "region outside", "drawn at the scale", "a picture", "not worth a decode", "no room"};
+        double all = 0;
+        for (double v : g_miss_px) all += v;
+        for (int k = 0; k < 7; ++k) std::fprintf(stderr, "[gpu] card textures: %-20s %6.2f %% of pixels, %llu set-ups\n", kWhy[k], all > 0 ? 100.0 * g_miss_px[k] / all : 0.0, static_cast<unsigned long long>(g_miss_n[k]));
+    }
     if (g_cpu_clut) std::fprintf(stderr, "[gpu] palettes made on the processor: %llu, by the card: %llu\n", static_cast<unsigned long long>(g_clut_cpu_n), static_cast<unsigned long long>(g_clut_gpu_n));
     if (tiles::owner()) finish_tiles(true);  // the lists of the batches that were flushed but not submitted yet count in the fingerprint below; not from the emulation thread,
                                              // which calls this at the end of a run while the window thread may still be placing jobs (a crash at the end, 2026-11-11)
