@@ -1939,6 +1939,21 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     decoded[prm(1u) + i] = convert(s, load_at(addr(s.tf, x, y), 0u));
 }
 
+// decode at the internal scale: every sample of every texel, row by row of samples (2^tw * SCALE wide). The card path's kept copies of pictures the game drew
+// (hwdraw.cpp LOp::Decode), whose samples differ: texel (x, y), sample (sx, sy) is word (y * SCALE + sy) * (SCALE << tw) + x * SCALE + sx.
+@compute @workgroup_size(64)
+fn decode_scaled(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x + gid.y * 64u * 1024u;
+    if (i >= prm(2u)) {
+        return;
+    }
+    let s = load_setup(prm(0u));
+    let w = SCALE << s.tw;
+    let sx = i % w;
+    let sy = i / w;
+    decoded[prm(1u) + i] = convert(s, load_at(addr(s.tf, sx / SCALE, sy / SCALE), (sy % SCALE) * SCALE + sx % SCALE));
+}
+
 @compute @workgroup_size(64)
 fn snapshot(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x + gid.y * 64u * 1024u;

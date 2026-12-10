@@ -45,6 +45,16 @@ fn hscale() -> u32 {
 // graphics memory word gs.wgsl reads for this pixel (fetch k). 0 outside shade (one sample, as before).
 var<private> own_sub: vec2<i32> = vec2<i32>(0, 0);
 var<private> own_k: u32 = 0u;
+
+// A word of a kept decoded copy: one per texel, or (scaled: setup word 41 bit 3, pictures at the internal scale) every sample of every texel, the
+// pixel's own sample as the read from memory takes it (raw_axes, own_k): texel (x, y), sample (sx, sy) at (y * n + sy) * (n << tw) + x * n + sx.
+fn kept_word(dec: u32, tw: u32, x: u32, y: u32, scaled: bool) -> u32 {
+    if (!scaled) {
+        return decoded[dec + (y << tw) + x];
+    }
+    let n = hscale();
+    return decoded[dec + (y * n + u32(own_sub.y)) * (n << tw) + x * n + u32(own_sub.x)];
+}
 @group(0) @binding(4) var<storage, read> tables: array<u32>;  // the swizzle tables of gs.wgsl
 @group(0) @binding(5) var<storage, read> clut: array<u32>;  // the palettes, 512 entries per slot
 @group(0) @binding(6) var src_tex: texture_2d<f32>;
@@ -539,6 +549,7 @@ fn shade(in: VOut) -> Shaded {
         // a kept decoded copy of an uploaded texture (gpu.cpp plan_card_decodes): one read per tap instead of the table, the word and the palette,
         // and none of the texture's format words
         let cached = TEX == 2u || (TEX != 4u && DIRECT && !from_target && dec != 0xFFFFFFFFu);
+        let kscaled = (in.w2.z & 8u) != 0u;
         // its place in the card's texture array (TEX 2 only): the card's filter where the four taps lie inside it
         let aloc = in.w3.z;
         let in_atlas = TEX == 2u && aloc != 0xFFFFFFFFu;
@@ -580,7 +591,7 @@ fn shade(in: VOut) -> Shaded {
             } else if (in_atlas) {
                 t = floor(textureLoad(atlas, a_at + vec2<i32>(i32(x), i32(y)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
             } else if (cached) {
-                t = unpack(decoded[dec + (y << tw) + x]);
+                t = unpack(kept_word(dec, tw, x, y, kscaled));
             } else if (DIRECT) {
                 t = texel_axes(tex, axis_x(tex, x), axis_y(tex, y));
             } else {
@@ -623,10 +634,10 @@ fn shade(in: VOut) -> Shaded {
                 t01 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xa), i32(yb)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
                 t11 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xb), i32(yb)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
             } else if (cached) {
-                t00 = unpack(decoded[dec + (ya << tw) + xa]);
-                t10 = unpack(decoded[dec + (ya << tw) + xb]);
-                t01 = unpack(decoded[dec + (yb << tw) + xa]);
-                t11 = unpack(decoded[dec + (yb << tw) + xb]);
+                t00 = unpack(kept_word(dec, tw, xa, ya, kscaled));
+                t10 = unpack(kept_word(dec, tw, xb, ya, kscaled));
+                t01 = unpack(kept_word(dec, tw, xa, yb, kscaled));
+                t11 = unpack(kept_word(dec, tw, xb, yb, kscaled));
             } else if (DIRECT) {
                 let axa = axis_x(tex, xa);
                 let axb = axis_x(tex, xb);

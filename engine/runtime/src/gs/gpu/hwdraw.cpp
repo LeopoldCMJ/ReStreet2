@@ -3919,37 +3919,46 @@ bool batch(const LiveBatch &b) {
     for (std::uint32_t i = 0; i < nset; ++i) {
         std::uint32_t *w = LV.setups.data() + static_cast<std::size_t>(base + i) * kHwSetup;
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
+        bool kscaled = false;  // the kept copy holds every sample (gpu.cpp: setup word 24 bit 30)
+        if (w[24] != 0xFFFFFFFFu && (w[24] & 0x40000000u)) kscaled = true;
         if (w[24] != 0xFFFFFFFFu && (w[24] & 0x80000000u)) {
             // a picture the game drew (gpu.cpp plan_card_decodes, kPictureDecode): decoded here from memory, after the write-backs above, unless the batch samples
             // it on the card (then its kept copy is dropped: it was never decoded)
-            const std::uint32_t off = w[24] & 0x7FFFFFFFu, tw = w[15] & 0xFFu, th = w[15] >> 8;
+            const std::uint32_t off = w[24] & 0x3FFFFFFFu, tw = w[15] & 0xFFu, th = w[15] >> 8;
             if (fed[i]) {
                 g_pictures_skipped.push_back(off);
                 w[24] = 0xFFFFFFFFu;
             } else {
                 if (std::find(g_pictures_done.begin(), g_pictures_done.end(), off) == g_pictures_done.end()) {
-                    const std::uint32_t words = 1u << (tw + th), groups = (words + 63) / 64;
+                    const std::uint32_t S = kscaled ? g_gpu.ctx->scale : 1u, words = (1u << (tw + th)) * S * S, groups = (words + 63) / 64;
                     LOp &d = push_op(LOp::Decode, nullptr);
                     d.param = add_p({(base + i) * kHwSetup, off, words});
                     d.x = std::min(groups, 1024u);
                     d.y = (groups + 1023) / 1024;
-                    atlas_fill(off, tw, th);
+                    d.rect[0] = kscaled ? 1u : 0u;  // the decode at the scale
+                    if (!kscaled) atlas_fill(off, tw, th);
                     g_pictures_done.push_back(off);
                     ++LV.st.picture_decodes;
                 }
                 w[24] = off;
             }
         }
+        if (kscaled && w[24] != 0xFFFFFFFFu) w[24] &= 0x3FFFFFFFu;
         if (!g_gpu.ctx->decoded || w[24] >= (1u << 23)) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
         w[43] = atlas_loc(w[24]);  // its place in the texture array (live::Atlas), or none
         w[40] = looks[i].alpha_out ? 1u : 0u;
-        w[41] = (fed[i] ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u);  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew
+        w[41] = (fed[i] ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u) | (kscaled && w[24] != 0xFFFFFFFFu ? 8u : 0u);  // bit 3: the kept copy holds every sample  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew
         w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;
         w[44] = w[3] == 0 && (w[4] >> 24) != 0xFFu ? w[4] >> 24 : 0u;  // the alpha bits a partial mask keeps (Look::amask), read by the shader  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
         if (g_gpu.ctx->scale > 1 && (w[0] & 16384u) && (w[41] & 5u)) looks[i].fine = alts[i].fine = true;  // (alts: read only when has_alt)
         if ((w[41] & 1u) && scene_setup(w) && os::env("PS2_GPU_HW_SCENE") != "0") looks[i].scene = alts[i].scene = scene_bits() & 3u;  // reads its own frame on the card
-        if (g_tex_paths) looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 1u) && !looks[i].fine && !looks[i].scene ? 2u
-                                    : w[24] == 0xFFFFFFFFu && !(w[41] & 1u) && !looks[i].fine && !looks[i].scene ? 4u : 0u;
+        if (g_tex_paths) {
+            // (the filter between samples, Look::fine, only counts with PS2_GPU_HW_FINE bit 2: the Graphics page's Upscaled detail)
+            static const bool fine_on = os::env("PS2_GPU_HW_FINE").empty() || (std::atoi(os::env("PS2_GPU_HW_FINE").c_str()) & 2);
+            const bool fine = looks[i].fine && fine_on;
+            looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 2u
+                                        : w[24] == 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 4u : 0u;
+        }
         if (static const bool tex_stat = os::env("PS2_GPU_HW_TEX_STAT") == "1"; tex_stat) {  // pixels of the shapes by texture path (0 split by why), printed at the end
             double px = 0;
             for (std::uint32_t k = 0; k < b.prim_count; ++k) {
@@ -4906,7 +4915,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         case LOp::Decode: {  // a picture the game drew, from memory into its kept copy (gs.wgsl decode, in the card's group: setups at binding 3, decoded at 7)
             open();
             const std::uint32_t offset = op.param * 256u;
-            wgpuComputePassEncoderSetPipeline(cp, c.pipelines[c.id_decode]);
+            wgpuComputePassEncoderSetPipeline(cp, c.pipelines[op.rect[0] ? c.id_decode_scaled : c.id_decode]);
             wgpuComputePassEncoderSetBindGroup(cp, 0, LV.group, 1, &offset);
             wgpuComputePassEncoderDispatchWorkgroups(cp, op.x, op.y, 1);
             break;
