@@ -2999,7 +2999,7 @@ struct Stats {
     std::uint64_t card_batches = 0, card_shapes = 0, painter_batches = 0, painter_shapes = 0, runs = 0, draws = 0;
     std::uint64_t loads = 0, load_px = 0, stores = 0, store_px = 0, store_zs = 0, load_zs = 0, growths = 0, evictions = 0, display_card = 0, display_memory = 0, state_drops = 0;
     std::uint64_t by_reader = 0, by_writer = 0, by_overlap = 0, by_read = 0, by_load = 0, by_grow = 0, by_painter = 0, by_eager = 0, by_other = 0;
-    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0;
+    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0, fed_layout = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
     std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the setups the painter keeps, by reason and registers
@@ -3711,6 +3711,60 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
     return S;
 }
 
+
+// The layout feed (PS2_GPU_HW_LAYOUT_FEED=0 off): a texture that reads a 32-bit picture held by the card in another layout (8-bit or 4-bit indices, another base
+// or width: FIFA Street 2 unpacks its kits and flags so) is read from that picture by the shader (hwdraw.wgsl TEX 5): the texel's word of graphics memory, then
+// the picture's pixel at that word (the 32-bit page, block and column layout taken backwards) and its own sample. No write-back of the picture, no read of memory.
+// Only when every page the texture can reach lies in the picture's pages and no other picture holds newer data there; fed[i] = 4.
+const bool g_layout_feed = os::env("PS2_GPU_HW_LAYOUT_FEED") != "0";
+Tgt *pick_layout_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rect &need) {
+    if (!g_layout_feed) return nullptr;
+    const std::uint32_t nset = b.setup_count;
+    static const bool fine_on = os::env("PS2_GPU_HW_FINE").empty() || (std::atoi(os::env("PS2_GPU_HW_FINE").c_str()) & 2);
+    Pg written;  // the batch's own pages: a texture there would change under the draw
+    pages_of(b.fbp, b.fbw, b.fpsm, std::max(b.minx, 0), std::max(b.miny, 0), b.maxx, b.maxy, written);
+    if (b.zwrite) pages_of(b.zbp, b.fbw, b.zpsm, std::max(b.minx, 0), std::max(b.miny, 0), b.maxx, b.maxy, written);
+    Tgt *S = nullptr;
+    Pg read;
+    for (std::uint32_t i = 0; i < nset; ++i) {
+        const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
+        if (!(s[0] & 2u)) continue;
+        const std::uint32_t tw = s[15] & 0xFFu, th = s[15] >> 8, mu = (s[7] >> 24) & 3u, mv = (s[7] >> 26) & 3u;
+        Pg tp;
+        pages_of(s[12], s[13], s[14], 0, 0, static_cast<int>(1u << tw) - 1, static_cast<int>(1u << th) - 1, tp);
+        Tgt *hit = nullptr;
+        for (auto &t : LV.targets)
+            if (t.get() != &T && t->g && !t->drawn.empty() && (t->dpages & tp).any()) {
+                if (hit) return nullptr;  // two pictures under one texture
+                hit = t.get();
+            }
+        if (!hit) continue;
+        if (hit->fpsm != 0 || (hit->fbp & 31u) || mu == 3 || mv == 3 || tw > 10 || th > 10) return nullptr;
+        if ((tp & ~hit->pages).any() || (tp & written).any()) return nullptr;
+        if (fine_on && g_gpu.ctx->scale > 1 && (s[0] & 16384u)) return nullptr;  // the filter between samples reads the picture another way
+        if (S && S != hit) return nullptr;
+        S = hit;
+        fed[i] = 4;
+        read |= tp;
+    }
+    if (!S) return nullptr;
+    for (auto &t : LV.targets)
+        if (t.get() != S && ((!t->drawn.empty() && (t->dpages & read).any()) || (!t->zdrawn.empty() && (t->zdpages & read).any()))) {
+            fed.assign(nset, 0);
+            return nullptr;
+        }
+    // the picture's rows of pages that the textures read (made current: a part never loaded, or stale, is loaded from memory)
+    const std::uint32_t first_page = S->fbp >> 5;
+    for (std::uint32_t p = 0; p < 512; ++p) {
+        if (!read[p]) continue;
+        const std::uint32_t rel = (p - first_page) & 511u, row = rel / S->fbw, col = rel % S->fbw;
+        need.add(static_cast<int>(col * 64), static_cast<int>(row * 32), static_cast<int>(col * 64 + 63), static_cast<int>(row * 32 + 31));
+    }
+    need = clipped(*S->g, need);
+    ++LV.st.fed_layout;
+    return S;
+}
+
 bool batch(const LiveBatch &b) {
     const std::uint32_t nset = b.setup_count;
     // PS2_GPU_HW_REFUSE=<mask> (debug bisection): batches with any setup of a kind go to the painter. 1 textured, 2 bilinear, 4 blended,
@@ -3839,7 +3893,8 @@ bool batch(const LiveBatch &b) {
     Rect copy_box;
     Rect need;
     Pg out_pages;
-    Tgt *const S = g_feedback && !g_eager ? pick_source(b, T, fed, copy_box, need, out_pages) : nullptr;
+    Tgt *S = g_feedback && !g_eager ? pick_source(b, T, fed, copy_box, need, out_pages) : nullptr;
+    if (!S && g_feedback && !g_eager) S = pick_layout_source(b, T, fed, need);  // (fed[i] = 4)
     // a partial mask of the alpha byte (Look::amask): the shader reads the kept bits from the shadow copy of the target, so the batch cannot sample another picture
     bool amask_batch = false;
     for (std::uint32_t i = 0; g_amask && i < nset && !amask_batch; ++i) {
@@ -3947,7 +4002,8 @@ bool batch(const LiveBatch &b) {
         if (!g_gpu.ctx->decoded || w[24] >= (1u << 23)) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
         w[43] = atlas_loc(w[24]);  // its place in the texture array (live::Atlas), or none
         w[40] = looks[i].alpha_out ? 1u : 0u;
-        w[41] = (fed[i] ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u) | (kscaled && w[24] != 0xFFFFFFFFu ? 8u : 0u);  // bit 3: the kept copy holds every sample  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew
+        w[41] = (fed[i] == 1 ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u) | (kscaled && w[24] != 0xFFFFFFFFu ? 8u : 0u) | (fed[i] == 4 ? 16u : 0u);  // bit 4: read through the layout of the picture (pick_layout_source)
+        if (fed[i] == 4) w[45] = S->fbp, w[46] = S->fbw | static_cast<std::uint32_t>(S->g->h) << 16;  // the picture: base, width, height
         w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;
         w[44] = w[3] == 0 && (w[4] >> 24) != 0xFFu ? w[4] >> 24 : 0u;  // the alpha bits a partial mask keeps (Look::amask), read by the shader  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
         if (g_gpu.ctx->scale > 1 && (w[0] & 16384u) && (w[41] & 5u)) looks[i].fine = alts[i].fine = true;  // (alts: read only when has_alt)
@@ -3956,7 +4012,7 @@ bool batch(const LiveBatch &b) {
             // (the filter between samples, Look::fine, only counts with PS2_GPU_HW_FINE bit 2: the Graphics page's Upscaled detail)
             static const bool fine_on = os::env("PS2_GPU_HW_FINE").empty() || (std::atoi(os::env("PS2_GPU_HW_FINE").c_str()) & 2);
             const bool fine = looks[i].fine && fine_on;
-            looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 2u
+            looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : (w[41] & 16u) ? 5u : w[24] != 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 2u
                                         : w[24] == 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 4u : 0u;
         }
         if (static const bool tex_stat = os::env("PS2_GPU_HW_TEX_STAT") == "1"; tex_stat) {  // pixels of the shapes by texture path (0 split by why), printed at the end
@@ -4305,6 +4361,14 @@ void live_writer(std::uint64_t lo, std::uint64_t hi) {
     if (!LV.on || hi <= lo) return;
     Tm tm(3);
     const Pg p = pages_bytes(lo, hi);
+    if (static const bool wlog = os::env("PS2_GPU_HW_WRITER_LOG") == "1"; wlog) {  // measuring aid: memory writers that make the card write a picture back
+        static int n = 0;
+        for (auto &t : LV.targets)
+            if (n < 60 && !t->drawn.empty() && (t->dpages & p).any())
+                ++n, std::fprintf(stderr, "[hw-writer] bytes %llu..%llu (blocks %llu..%llu) over picture fbp %u fbw %u psm %02x drawn %d,%d-%d,%d\n", static_cast<unsigned long long>(lo),
+                                  static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo >> 8), static_cast<unsigned long long>((hi - 1) >> 8), t->fbp, t->fbw, t->fpsm,
+                                  t->drawn.x0, t->drawn.y0, t->drawn.x1, t->drawn.y1);
+    }
     write_back(p, LV.st.by_writer);
     for (auto &t : LV.targets) {
         if ((t->pages & p).any()) t->stale = t->valid;
@@ -5161,6 +5225,7 @@ void live_submitted(bool handed) {
 }
 
 void live_stats() {
+    std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu\n", static_cast<unsigned long long>(live::LV.st.fed_layout));
     if (os::env("PS2_GPU_HW_TEX_STAT") == "1") {
         static const char *const kN[8] = {"-", "untextured", "kept copy (TEX 2)", "card picture inside (TEX 3)", "card picture + edge (TEX 0)", "drawn at scale, memory (TEX 0)", "kept, fine/scene (TEX 0)", "memory (TEX 0)"};
         double all = 0;

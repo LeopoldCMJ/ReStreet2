@@ -29,6 +29,7 @@ struct VOut {
     @location(6) @interpolate(flat) w1: vec4<u32>,
     @location(7) @interpolate(flat) w2: vec4<u32>,
     @location(8) @interpolate(flat) w3: vec4<u32>,
+    @location(9) @interpolate(flat) w4: vec2<u32>,  // words 45, 46: the picture a TEX 5 setup reads through its memory layout (base; width | height << 16)
 }
 
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
@@ -72,7 +73,7 @@ override DEPTH_ONLY: bool = false;
 override AMASK: bool = false;  // a partial mask of the alpha byte (hwdraw.cpp Look::amask): the kept bits (setup word 44) come from the target's shadow copy, bound as src_tex
 override ATEST: bool = true;  // the alpha test is compiled in (hwdraw.cpp Look::atest); off: no discard, hidden pixels can be rejected before shading
 override TEX: u32 = 0u;  // the texture paths compiled in (hwdraw.cpp Look::tex): 0 all, 1 none (the pipeline's shapes are untextured), 2 a kept decoded copy only,
-                         // 4 graphics memory only
+                         // 4 graphics memory only, 5 a 32-bit picture on the card read through its memory layout (src_tex; raw_axes_pic)
 override SCENE: u32 = 0u;  // the scene pass of the game's full-screen tint (gs.wgsl SCENE, PS2_SCENE): 1 colour and dither, 2 glow; only in that sprite's pipeline
 override FINE: u32 = 7u;  // PS2_GPU_HW_FINE=<bits> (an A/B aid): 1 own sample, 2 bilinear between samples of drawn pictures, 4 sprite sampling; 0 as before 80d404e  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
@@ -102,6 +103,7 @@ fn vs(v: VIn) -> VOut {
     o.w1 = vec4<u32>(setups[b + 14u], setups[b + 15u], setups[b + 18u], setups[b + 19u]);
     o.w2 = vec4<u32>(setups[b + 21u], setups[b + 24u], setups[b + 41u], setups[b + 42u]);
     o.w3 = vec4<u32>(setups[b + 40u], setups[b + 20u], setups[b + 43u], setups[b + 44u]);
+    o.w4 = vec2<u32>(setups[b + 45u], setups[b + 46u]);
     return o;
 }
 
@@ -209,6 +211,32 @@ fn raw_axes_k(t: Tex, ax: Axis, ay: Axis, k: u32) -> u32 {
     let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
     let sc = hscale();
     return (vram[((a & 0x3FFFFFu) >> 2u) * sc * sc + k] >> shift) & f.mask;
+}
+
+// raw_axes, but the word comes from the 32-bit picture bound as src_tex where the texel's word lies in it (TEX 5, hwdraw.cpp pick_layout_source): the word's
+// place in the picture's pages (base pic.x in blocks, pic.y & 0xFFFF pages a row), then in its page the 32-bit layout taken backwards: blocks of 8 x 8 in an 8 x 4
+// grid (block bits: x0 y0 x1 y1 x2), in a block 4 columns of 8 x 2 (word bits: x0 y0 x1 x2, then the column), and the pixel's own sample. A word past the picture's
+// height is read from memory (memory holds it: nothing drew it there).
+fn raw_axes_pic(t: Tex, ax: Axis, ay: Axis, pic: vec2<u32>) -> u32 {
+    let f = t.tf;
+    let n = tables[f.table + ay.lo + ax.lo];
+    let nbit = (f.bits >> 10u) & 1u;
+    let a = ax.page + ay.page + (n >> nbit);
+    let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
+    let off = ((a & 0x3FFFFFu) >> 2u) - pic.x * 64u;
+    let per_row = pic.y & 0xFFFFu;
+    let page = off / 2048u;
+    let within = off % 2048u;
+    let bl = within / 64u;
+    let w = within % 64u;
+    let px = (page % per_row) * 64u + ((bl & 1u) | (((bl >> 2u) & 1u) << 1u) | ((bl >> 4u) << 2u)) * 8u + ((w & 1u) | (((w >> 2u) & 3u) << 1u));
+    let py = (page / per_row) * 32u + (((bl >> 1u) & 1u) | (((bl >> 3u) & 1u) << 1u)) * 8u + ((w >> 1u) & 1u) + (w >> 4u) * 2u;
+    let sc = hscale();
+    if (off >= 0x100000u || py >= (pic.y >> 16u)) {
+        return (vram[((a & 0x3FFFFFu) >> 2u) * sc * sc + own_k] >> shift) & f.mask;
+    }
+    let c = vec4<u32>(clamp(textureLoad(src_tex, vec2<i32>(i32(px * sc) + own_sub.x, i32(py * sc) + own_sub.y), 0) * 255.0 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    return ((c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u)) >> shift) & f.mask;
 }
 
 // A texel of a picture the card holds (hw.cpp: same base address, same width, a format whose texel can be rebuilt from the four channels). The channels are
@@ -545,10 +573,10 @@ fn shade(in: VOut) -> Shaded {
         let maxv = in.w1.w >> 16u;
         let sw = i32(1u << tw);
         let sh = i32(1u << th);
-        let from_target = TEX != 2u && TEX != 4u && DIRECT && (in.w2.z & 1u) != 0u;
+        let from_target = TEX != 2u && TEX != 4u && TEX != 5u && DIRECT && (in.w2.z & 1u) != 0u;
         // a kept decoded copy of an uploaded texture (gpu.cpp plan_card_decodes): one read per tap instead of the table, the word and the palette,
         // and none of the texture's format words
-        let cached = TEX == 2u || (TEX != 4u && DIRECT && !from_target && dec != 0xFFFFFFFFu);
+        let cached = TEX == 2u || (TEX != 4u && TEX != 5u && DIRECT && !from_target && dec != 0xFFFFFFFFu);
         let kscaled = (in.w2.z & 8u) != 0u;
         // its place in the card's texture array (TEX 2 only): the card's filter where the four taps lie inside it
         let aloc = in.w3.z;
@@ -559,7 +587,7 @@ fn shade(in: VOut) -> Shaded {
         if (DIRECT && !cached) {
             tex = load_tex(b);
         }
-        let edge_mem = TEX != 2u && TEX != 4u && (in.w2.z & 2u) != 0u;
+        let edge_mem = TEX != 2u && TEX != 4u && TEX != 5u && (in.w2.z & 2u) != 0u;
         var t: vec4<f32>;
         // The filter by the GS's level of detail (gs.wgsl mip_pick, TEX1 in setup word 42): magnified (LOD <= 0) MMAG's, reduced MMIN's
         // (level 0 only: a setup that reads higher levels takes level 0's filter). Without it every pixel took MMAG's bilinear, and a far
@@ -592,12 +620,14 @@ fn shade(in: VOut) -> Shaded {
                 t = floor(textureLoad(atlas, a_at + vec2<i32>(i32(x), i32(y)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
             } else if (cached) {
                 t = unpack(kept_word(dec, tw, x, y, kscaled));
+            } else if (TEX == 5u) {
+                t = unpack(convert(tex, raw_axes_pic(tex, axis_x(tex, x), axis_y(tex, y), in.w4)));
             } else if (DIRECT) {
                 t = texel_axes(tex, axis_x(tex, x), axis_y(tex, y));
             } else {
                 t = unpack(decoded[dec + (y << tw) + x]);
             }
-        } else if (TEX != 2u && (FINE & 2u) != 0u && DIRECT && n_sc > 1u && (from_target || (in.w2.z & 4u) != 0u) && (flags & F_BILINEAR) != 0u) {
+        } else if (TEX != 2u && TEX != 5u && (FINE & 2u) != 0u && DIRECT && n_sc > 1u && (from_target || (in.w2.z & 4u) != 0u) && (flags & F_BILINEAR) != 0u) {
             // a texture the GS drew at the internal scale (on the card, or written back; gpu.cpp kUpscaledSource): bilinear between its
             // own samples (gs.wgsl sample_upscaled), not between whole texels read at one sample
             let wr = Wrap(sw, sh, mu, mv, minu, maxu, minv, maxv);
@@ -643,7 +673,11 @@ fn shade(in: VOut) -> Shaded {
                 let axb = axis_x(tex, xb);
                 let aya = axis_y(tex, ya);
                 let ayb = axis_y(tex, yb);
-                let c = convert4(tex, vec4<u32>(raw_axes(tex, axa, aya), raw_axes(tex, axb, aya), raw_axes(tex, axa, ayb), raw_axes(tex, axb, ayb)));
+                var r4 = vec4<u32>(raw_axes(tex, axa, aya), raw_axes(tex, axb, aya), raw_axes(tex, axa, ayb), raw_axes(tex, axb, ayb));
+                if (TEX == 5u) {
+                    r4 = vec4<u32>(raw_axes_pic(tex, axa, aya, in.w4), raw_axes_pic(tex, axb, aya, in.w4), raw_axes_pic(tex, axa, ayb, in.w4), raw_axes_pic(tex, axb, ayb, in.w4));
+                }
+                let c = convert4(tex, r4);
                 t00 = unpack(c.x);
                 t10 = unpack(c.y);
                 t01 = unpack(c.z);
