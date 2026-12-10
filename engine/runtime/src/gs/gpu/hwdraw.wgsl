@@ -24,11 +24,11 @@ struct VOut {
     @location(3) @interpolate(flat) si: u32,
     @location(4) @interpolate(flat) spr: u32,  // 1: a sprite (the corners' si carry kSpriteBit, hwdraw.cpp)
     // the setup words the pixel shader reads, read once per corner here: a storage read per word and pixel cost most of the time of the
-    // untextured and kept-copy pipelines on Intel Gen9. w0: words 0, 7, 8, 9; w1: 14, 15, 18, 19; w2: 21, 24, 41, 42; w3: 40, 20
+    // untextured and kept-copy pipelines on Intel Gen9. w0: words 0, 7, 8, 9; w1: 14, 15, 18, 19; w2: 21, 24, 41, 42; w3: 40, 20, 43, 44
     @location(5) @interpolate(flat) w0: vec4<u32>,
     @location(6) @interpolate(flat) w1: vec4<u32>,
     @location(7) @interpolate(flat) w2: vec4<u32>,
-    @location(8) @interpolate(flat) w3: vec2<u32>,
+    @location(8) @interpolate(flat) w3: vec4<u32>,
 }
 
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
@@ -47,7 +47,9 @@ var<private> own_sub: vec2<i32> = vec2<i32>(0, 0);
 var<private> own_k: u32 = 0u;
 @group(0) @binding(4) var<storage, read> tables: array<u32>;  // the swizzle tables of gs.wgsl
 @group(0) @binding(5) var<storage, read> clut: array<u32>;  // the palettes, 512 entries per slot
-@group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
+@group(0) @binding(6) var src_tex: texture_2d<f32>;
+@group(0) @binding(7) var atlas: texture_2d_array<f32>;  // the kept decoded textures (hwdraw.cpp live::Atlas): place in setup word 43, layer << 20 | y << 10 | x
+@group(0) @binding(8) var atlas_sampler: sampler;      // bilinear, clamped  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
 
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
 override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only, 3 = the depth draw does nothing, 4 = no texture, 5 = no shading, 7 / 8 = no texture where it is / is not a picture the card holds
@@ -57,6 +59,8 @@ override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (se
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
 override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
 override DEPTH_ONLY: bool = false;
+override AMASK: bool = false;  // a partial mask of the alpha byte (hwdraw.cpp Look::amask): the kept bits (setup word 44) come from the target's shadow copy, bound as src_tex
+override ATEST: bool = true;  // the alpha test is compiled in (hwdraw.cpp Look::atest); off: no discard, hidden pixels can be rejected before shading
 override TEX: u32 = 0u;  // the texture paths compiled in (hwdraw.cpp Look::tex): 0 all, 1 none (the pipeline's shapes are untextured), 2 a kept decoded copy only
 override SCENE: u32 = 0u;  // the scene pass of the game's full-screen tint (gs.wgsl SCENE, PS2_SCENE): 1 colour and dither, 2 glow; only in that sprite's pipeline
 override FINE: u32 = 7u;  // PS2_GPU_HW_FINE=<bits> (an A/B aid): 1 own sample, 2 bilinear between samples of drawn pictures, 4 sprite sampling; 0 as before 80d404e  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
@@ -86,7 +90,7 @@ fn vs(v: VIn) -> VOut {
     o.w0 = vec4<u32>(setups[b], setups[b + 7u], setups[b + 8u], setups[b + 9u]);
     o.w1 = vec4<u32>(setups[b + 14u], setups[b + 15u], setups[b + 18u], setups[b + 19u]);
     o.w2 = vec4<u32>(setups[b + 21u], setups[b + 24u], setups[b + 41u], setups[b + 42u]);
-    o.w3 = vec2<u32>(setups[b + 40u], setups[b + 20u]);
+    o.w3 = vec4<u32>(setups[b + 40u], setups[b + 20u], setups[b + 43u], setups[b + 44u]);
     return o;
 }
 
@@ -534,6 +538,11 @@ fn shade(in: VOut) -> Shaded {
         // a kept decoded copy of an uploaded texture (gpu.cpp plan_card_decodes): one read per tap instead of the table, the word and the palette,
         // and none of the texture's format words
         let cached = TEX == 2u || (DIRECT && !from_target && dec != 0xFFFFFFFFu);
+        // its place in the card's texture array (TEX 2 only): the card's filter where the four taps lie inside it
+        let aloc = in.w3.z;
+        let in_atlas = TEX == 2u && aloc != 0xFFFFFFFFu;
+        let a_at = vec2<i32>(i32(aloc & 1023u), i32((aloc >> 10u) & 1023u));
+        let a_layer = i32(aloc >> 20u);
         var tex: Tex;
         if (DIRECT && !cached) {
             tex = load_tex(b);
@@ -567,6 +576,8 @@ fn shade(in: VOut) -> Shaded {
             let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
             if (from_target) {
                 t = target_texel(tex, x, y, edge_mem);
+            } else if (in_atlas) {
+                t = floor(textureLoad(atlas, a_at + vec2<i32>(i32(x), i32(y)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
             } else if (cached) {
                 t = unpack(decoded[dec + (y << tw) + x]);
             } else if (DIRECT) {
@@ -581,6 +592,10 @@ fn shade(in: VOut) -> Shaded {
             let fu = u * f32(n_sc) - 0.5;
             let fv = vv * f32(n_sc) - 0.5;
             t = floor(clamp(fine_bilinear(tex, fu, fv, wr, from_target, edge_mem) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+        } else if (in_atlas && mu <= 1u && mv <= 1u && floor(u - 0.5) >= 0.0 && floor(vv - 0.5) >= 0.0 && floor(u - 0.5) < f32(sw - 1) && floor(vv - 0.5) < f32(sh - 1)) {
+            // all four taps inside the texture: the card's bilinear filter (its weights are rounded to its own precision)
+            let p = (vec2<f32>(a_at) + vec2<f32>(u, vv)) / f32(1024u);
+            t = floor(clamp(textureSampleLevel(atlas, atlas_sampler, p, a_layer, 0.0) * 255.0 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
         } else {
             let uu = u - 0.5;
             let vf = vv - 0.5;
@@ -601,6 +616,11 @@ fn shade(in: VOut) -> Shaded {
                 t10 = target_texel(tex, xb, ya, edge_mem);
                 t01 = target_texel(tex, xa, yb, edge_mem);
                 t11 = target_texel(tex, xb, yb, edge_mem);
+            } else if (in_atlas) {
+                t00 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xa), i32(ya)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
+                t10 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xb), i32(ya)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
+                t01 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xa), i32(yb)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
+                t11 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xb), i32(yb)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
             } else if (cached) {
                 t00 = unpack(decoded[dec + (ya << tw) + xa]);
                 t10 = unpack(decoded[dec + (ya << tw) + xb]);
@@ -682,7 +702,7 @@ fn shade(in: VOut) -> Shaded {
         bl = (f * bl + (255 - f) * i32((fc >> 16u) & 0xFFu)) >> 8u;
     }
     var keep_alpha = false;
-    if ((flags & F_ATE) != 0u) {
+    if (ATEST && (flags & F_ATE) != 0u) {
         let av = u32(a);
         let aref = in.w0.z;
         var ok = false;
@@ -762,6 +782,21 @@ fn shade(in: VOut) -> Shaded {
     return s;
 }
 
+// AMASK: the alpha the shape writes, with the bits the frame mask keeps taken from the target as it was before the batch (its shadow copy; the
+// batch never writes those bits, so a shape drawn over another in the same batch reads the right ones)
+fn amask_merge(in: VOut, a: f32) -> f32 {
+    let keep = in.w3.w;
+    if (keep == 0u) {
+        return a;
+    }
+    let old = u32(textureLoad(src_tex, vec2<i32>(in.pos.xy), 0).a * 255.0 + 0.5);
+    let now = u32(clamp(a, 0.0, 1.0) * 255.0 + 0.5);
+    if (PROBE == 9u) {  // measuring aid: the old alpha kept whole
+        return f32(old) / 255.0;
+    }
+    return f32((old & keep) | (now & ~keep & 255u)) / 255.0;
+}
+
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     if (PROBE == 5u) {  // measuring aid (wrong picture): no shading at all, what is left is rasterizing, depth, blending and the passes
@@ -772,6 +807,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     var out_a = s.alpha;
     if ((in.w3.x & 1u) != 0u && !ALPHA_ONLY) {
         out_a = s.factor;
+    }
+    if (AMASK) {
+        out_a = amask_merge(in, out_a);
     }
     return vec4<f32>(s.rgb, out_a);
 }
@@ -797,6 +835,10 @@ fn fs_dual(in: VOut) -> DualOut {
     var o: DualOut;
     o.c = vec4<f32>(s.rgb, s.alpha);
     o.f = vec4<f32>(s.factor, s.factor, s.factor, s.awrite);
+    if (AMASK) {
+        o.c.a = amask_merge(in, s.alpha);
+        o.f.w = 1.0;
+    }
     return o;
 }
 //DUAL_END

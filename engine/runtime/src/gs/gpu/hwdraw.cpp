@@ -281,7 +281,10 @@ bool want_dual(WGPUDevice device) { return os::env("PS2_GPU_HW_DUAL") != "0" && 
 bool g_cache = false;  // PS2_GPU_HW_CACHE=1: decoded textures stay between replays while the memory they came from holds the same bytes
 std::vector<hwcache::Request> g_dec_req;  // per entry of the plan's params that is a decode: what to ask the cache
 bool g_direct = false;  // PS2_GPU_HW_DIRECT=1: the fragment shader reads the textures from graphics memory, no decode step
-bool g_tex_paths = os::env("PS2_GPU_HW_TEX_PATHS") != "0";  // pipelines per texture path (Look::tex); 0: every pipeline has them all
+bool g_tex_paths = os::env("PS2_GPU_HW_TEX_PATHS") != "0";
+// Partial masks of the alpha byte on the card (Look::amask), PS2_GPU_HW_AMASK=1; off by default: FIFA Street 2's kit and flag unpack sprites came out wrong
+// on the card (3-5 % of a match frame's pixels, horizontal stripes in flags and kit numbers) even with the old alpha kept whole, so the fault is not the merge.
+bool g_amask = os::env("PS2_GPU_HW_AMASK") == "1";  // pipelines per texture path (Look::tex); 0: every pipeline has them all
 bool g_linear = true;   // targets stay linear on the card, are sampled directly and written back lazily (PS2_GPU_HW_LINEAR=0: the trial's page-level write-back)
 bool g_overshoot = true;  // PS2_GPU_HW_OVERSHOOT (on unless =0): ignore the one-texel overshoot of the bilinear taps past a target's valid area (the tap reads the edge texel, not the memory beyond)
 bool g_self = true;     // PS2_GPU_HW_SELF (on unless =0): a draw that reads the target it draws on reads a copy of the box made just before the draw (the trial wrote the box back and read memory instead)
@@ -520,9 +523,12 @@ struct Look {
     bool date_mark = false;  // DATM 0 with FBA: a pixel that passes gets its top bit, so the stencil goes to 1
     bool fine = false;       // the setup reads a picture the GS drew, bilinear: the pipeline filters between its samples (hwdraw.wgsl FINE bit 1; set per batch)
     std::uint32_t scene = 0; // the game's full-screen tint with the scene pass's colour (1) and glow (2) (hwdraw.wgsl SCENE; set per batch)
+    bool amask = false;      // a partial mask of the alpha byte (FBMSK, 32-bit frame): the shader merges the kept bits from the target's shadow copy (hwdraw.wgsl AMASK)
+    bool atest = true;       // the alpha test is compiled into the pipeline (hwdraw.wgsl ATEST): off for setups whose test cannot fail, so the shader has no
+                             // discard and the card can reject hidden pixels before shading them
     std::uint32_t tex = 0;   // the texture path compiled into the pipeline (hwdraw.wgsl TEX; set per batch): 0 all, 1 none (untextured), 2 a kept decoded copy only
     bool operator==(const Look &o) const {
-        return fine == o.fine && scene == o.scene && tex == o.tex && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
+        return fine == o.fine && scene == o.scene && tex == o.tex && atest == o.atest && amask == o.amask && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
     }
 };
 
@@ -604,6 +610,7 @@ Look classify(const std::uint32_t *s, bool decodable) {
         for (int i = 0; i < 4; ++i) {
             const std::uint32_t m = (s[4] >> (8 * i)) & 0xFFu;
             if (m == 0) l.mask |= 1u << i;
+            else if (m != 0xFF && i == 3 && fpsm == 0 && g_amask) l.amask = true, l.mask |= 8u;  // the alpha byte in part: merged in the shader (Look::amask)
             else if (m != 0xFF) { l.why = "partial frame mask"; return l; }
         }
         if (fpsm == 1) l.mask &= 7u;
@@ -613,6 +620,8 @@ Look classify(const std::uint32_t *s, bool decodable) {
     }
     bool zwrite = zte && !(flags & 32u);
     bool keep_alpha = false;  // a failed alpha test leaves the old alpha in place (failure mode 3: colour written, alpha and depth not)
+    static const bool atest_paths = os::env("PS2_GPU_HW_ATEST_PATHS") != "0";
+    l.atest = !atest_paths || ((flags & 64u) && (modes & 7u) != 1u);
     if (flags & 64u) {  // alpha test
         const std::uint32_t atst = modes & 7u, afail = (modes >> 4) & 3u;
         if (atst == 0) {  // always fails
@@ -646,6 +655,7 @@ Look classify(const std::uint32_t *s, bool decodable) {
         l.mask &= 7u;
     }
     if (l.date && l.two_pass) { l.why = "destination alpha test"; return l; }
+    if (l.amask && (l.alpha_two || l.date)) { l.why = "partial frame mask"; return l; }  // the alpha written by a draw of its own, or the stencil from it: not merged
     l.ok = true;
     return l;
 }
@@ -1943,7 +1953,9 @@ struct Gpu {
     WGPUShaderModule render_module = nullptr;
     WGPUComputePipeline load = nullptr, store = nullptr, store_z = nullptr, display = nullptr;  // display: the picture of a target into the display buffer
     WGPUBindGroupLayout store_z_layout = nullptr;
-    std::map<std::uint32_t, WGPURenderPipeline> pipelines;
+    WGPUTextureView atlas_view = nullptr;  // bindings 7 and 8 of the render layout: the live path's texture array of kept decoded textures (a 1x1 one until it makes it)
+    WGPUSampler atlas_sampler = nullptr;
+    std::map<std::uint64_t, WGPURenderPipeline> pipelines;
     std::map<std::uint64_t, WGPUBindGroup> groups;  // (target drawn on << 32 | target sampled or ~0) -> render bind group
     WGPUTexture dummy = nullptr;
     WGPUTextureView dummy_view = nullptr;
@@ -1970,21 +1982,21 @@ WGPUBlendFactor factor_of(std::uint32_t f) {
 // One render pipeline per combination of blend, depth state and colour mask; `depth_only` is the second draw of a two-draw shape.
 // with async set the pipeline is made in the background (wgpuDeviceCreateRenderPipelineAsync) and the answer is nullptr until it is ready;
 // the live path routes a shape to the painter meanwhile. The keys that were needed are written to games/<name>/hw/pipelines.txt and made at the next start.
-std::uint32_t pipe_key(const Look &l, bool depth_only, bool alpha_only) {
+std::uint64_t pipe_key(const Look &l, bool depth_only, bool alpha_only) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
-    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26) | ((l.scene & 3u) << 27) | ((l.tex & 3u) << 29);
+    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22) | (l.date << 23) | ((l.date_mark ? 1u : 0u) << 25) | ((l.fine ? 1u : 0u) << 26) | ((l.scene & 3u) << 27) | ((l.tex & 3u) << 29) | ((l.atest ? 0u : 1u) << 31) | static_cast<std::uint64_t>(l.amask ? 1u : 0u) << 32;
 }
 std::mutex g_scope_mutex;
-std::set<std::uint32_t> g_pending;  // keys whose creation was started
+std::set<std::uint64_t> g_pending;  // keys whose creation was started
 std::uint64_t g_async_ready = 0;    // completions so far: the setup cache asks again when it changed
 std::uint64_t g_async_done = 0, g_async_failed = 0;
 std::string g_pipes_path;
-std::set<std::uint32_t> g_pipes_known;
-void record_pipeline_key(std::uint32_t key) {
+std::set<std::uint64_t> g_pipes_known;
+void record_pipeline_key(std::uint64_t key) {
     if (g_pipes_path.empty() || !g_pipes_known.insert(key).second) return;
     std::ofstream out(g_pipes_path, std::ios::app);
-    char line[16];
-    std::snprintf(line, sizeof line, "%08x\n", key);
+    char line[24];
+    std::snprintf(line, sizeof line, "%08llx\n", static_cast<unsigned long long>(key));
     out << line;
 }
 WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_only) {
@@ -2037,7 +2049,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
         ds.stencilReadMask = ds.stencilWriteMask = 0xFFu;
     }
     ds.depthCompare = l.ztest == 0 ? WGPUCompareFunction_Always : l.ztest == 1 ? WGPUCompareFunction_GreaterEqual : WGPUCompareFunction_Greater;
-    WGPUConstantEntry k[11];
+    WGPUConstantEntry k[13];
     for (auto &e : k) e = WGPU_CONSTANT_ENTRY_INIT;
     k[0].key = sv("DEPTH_ONLY");
     k[0].value = depth_only ? 1.0 : 0.0;
@@ -2071,10 +2083,14 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     // the texture path: an uber-shader with every path compiled to 3,100-7,300 instructions on Intel Gen9, SIMD8 only (UHD 620), and most pixels need one
     k[10].key = sv("TEX");
     k[10].value = static_cast<double>(l.tex);
+    k[11].key = sv("ATEST");
+    k[11].value = l.atest ? 1.0 : 0.0;
+    k[12].key = sv("AMASK");
+    k[12].value = l.amask && !depth_only && !alpha_only ? 1.0 : 0.0;
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
     fs.module = g_gpu.render_module;
     fs.entryPoint = sv(dual ? "fs_dual" : "fs");
-    fs.constantCount = 11;
+    fs.constantCount = 13;
     fs.constants = k;
     fs.targetCount = 1;
     fs.targets = &ct;
@@ -2119,12 +2135,12 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
 }
 
 // The pipelines of the live path are made by one worker thread (wgpu-native's own wgpuDeviceCreateRenderPipelineAsync is not implemented in this release: it panics), the finished ones are taken over by the window thread.
-struct PipeJob { Look l; bool depth_only, alpha_only; std::uint32_t key; };
+struct PipeJob { Look l; bool depth_only, alpha_only; std::uint64_t key; };
 struct PipeWorker {
     std::mutex m;
     std::condition_variable cv;
     std::deque<PipeJob> jobs;
-    std::vector<std::pair<std::uint32_t, WGPURenderPipeline>> done;
+    std::vector<std::pair<std::uint64_t, WGPURenderPipeline>> done;
     bool started = false;
     void submit(const PipeJob &j) {
         std::lock_guard<std::mutex> lk(m);
@@ -2154,7 +2170,7 @@ PipeWorker *g_pipe_worker = nullptr;  // never destroyed: the process ends with 
 // The window thread takes the finished pipelines over.
 void drain_pipelines() {
     if (!g_pipe_worker) return;
-    std::vector<std::pair<std::uint32_t, WGPURenderPipeline>> got;
+    std::vector<std::pair<std::uint64_t, WGPURenderPipeline>> got;
     {
         std::lock_guard<std::mutex> lk(g_pipe_worker->m);
         got.swap(g_pipe_worker->done);
@@ -2168,7 +2184,7 @@ void drain_pipelines() {
 }
 
 WGPURenderPipeline pipeline_for(const Look &l, bool depth_only, bool alpha_only = false, bool async = false) {
-    const std::uint32_t key = pipe_key(l, depth_only, alpha_only);
+    const std::uint64_t key = pipe_key(l, depth_only, alpha_only);
     if (const auto it = g_gpu.pipelines.find(key); it != g_gpu.pipelines.end()) return it->second;
     if (async) {
         if (g_pending.count(key)) return nullptr;
@@ -2196,8 +2212,8 @@ WGPUBindGroupLayout make_layout(Context &c, std::initializer_list<WGPUBindGroupL
 bool build_layouts(Context &c) {
     Gpu &G = g_gpu;
     // layouts and pipelines
-    WGPUBindGroupLayoutEntry rl[7];
-    for (int i = 0; i < 7; ++i) {
+    WGPUBindGroupLayoutEntry rl[9];
+    for (int i = 0; i < 9; ++i) {
         rl[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         rl[i].binding = static_cast<std::uint32_t>(i);
     }
@@ -2213,7 +2229,31 @@ bool build_layouts(Context &c) {
     rl[6].visibility = WGPUShaderStage_Fragment;  // the picture of another target, sampled directly
     rl[6].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
     rl[6].texture.viewDimension = WGPUTextureViewDimension_2D;
-    G.render_layout = make_layout(c, {rl[0], rl[1], rl[2], rl[3], rl[4], rl[5], rl[6]});
+    rl[7].visibility = WGPUShaderStage_Fragment;  // the kept decoded textures as a texture array, sampled by the card's filter (live::Atlas)
+    rl[7].texture.sampleType = WGPUTextureSampleType_Float;
+    rl[7].texture.viewDimension = WGPUTextureViewDimension_2DArray;
+    rl[8].visibility = WGPUShaderStage_Fragment;
+    rl[8].sampler.type = WGPUSamplerBindingType_Filtering;
+    G.render_layout = make_layout(c, {rl[0], rl[1], rl[2], rl[3], rl[4], rl[5], rl[6], rl[7], rl[8]});
+    if (!G.atlas_view) {
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.dimension = WGPUTextureDimension_2D;
+        td.size = {1, 1, 1};
+        td.mipLevelCount = 1;
+        td.sampleCount = 1;
+        td.format = WGPUTextureFormat_RGBA8Unorm;
+        td.usage = WGPUTextureUsage_TextureBinding;
+        WGPUTexture t = wgpuDeviceCreateTexture(c.device, &td);
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.dimension = WGPUTextureViewDimension_2DArray;
+        vd.arrayLayerCount = 1;
+        G.atlas_view = wgpuTextureCreateView(t, &vd);
+        WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        sd.magFilter = sd.minFilter = WGPUFilterMode_Linear;
+        sd.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+        sd.addressModeU = sd.addressModeV = sd.addressModeW = WGPUAddressMode_ClampToEdge;
+        G.atlas_sampler = wgpuDeviceCreateSampler(c.device, &sd);
+    }
     WGPUBindGroupLayoutEntry ll = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
     ll.binding = 0;
     ll.visibility = WGPUShaderStage_Compute;
@@ -2357,8 +2397,10 @@ bool build_gpu(Context &c) {
         const std::uint64_t key = (static_cast<std::uint64_t>(ti) << 32) | src;
         if (const auto it = G.groups.find(key); it != G.groups.end()) return it->second;
         Target &t = P.targets[ti];
-        WGPUBindGroupEntry re[7] = {};
-        for (int i = 0; i < 7; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
+        WGPUBindGroupEntry re[9] = {};
+        for (int i = 0; i < 9; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
+        re[7].textureView = G.atlas_view;
+        re[8].sampler = G.atlas_sampler;
         re[0].buffer = G.setups;
         re[1].buffer = G.decoded;
         re[2].buffer = t.view_buf;
@@ -2369,7 +2411,7 @@ bool build_gpu(Context &c) {
         re[6].textureView = src == ~0u ? G.dummy_view : src >= n_targets ? P.targets[src - n_targets].shadow_view : P.targets[src].color_view;
         WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         d.layout = G.render_layout;
-        d.entryCount = 7;
+        d.entryCount = 9;
         d.entries = re;
         return G.groups[key] = memlog::new_group(c.device, &d);
     };
@@ -2943,7 +2985,7 @@ struct Tgt {
 };
 
 struct LOp {
-    enum Kind { Load, Store, StoreZ, LoadZ, Draw, Display, Copy, Stencil } kind = Load;
+    enum Kind { Load, Store, StoreZ, LoadZ, Draw, Display, Copy, Stencil, AtlasCopy } kind = Load;
     std::uint32_t after = 0;  // number of compute commands of the submit that run before it
     Gen *g = nullptr;
     Gen *src = nullptr;       // Draw: the picture the shapes marked in setup word 41 sample (g itself: its shadow copy), or none
@@ -3269,21 +3311,21 @@ void load_pipeline_keys() {
     }
     g_pipes_path = path;
     std::ifstream in(path);
-    std::vector<std::uint32_t> keys;
+    std::vector<std::uint64_t> keys;
     for (std::string line; std::getline(in, line);) {
         char *end = nullptr;
-        const unsigned long k = std::strtoul(line.c_str(), &end, 16);
-        if (end != line.c_str()) keys.push_back(static_cast<std::uint32_t>(k));
+        const unsigned long long k = std::strtoull(line.c_str(), &end, 16);
+        if (end != line.c_str()) keys.push_back(static_cast<std::uint64_t>(k));
     }
-    for (const std::uint32_t k : keys) g_pipes_known.insert(k);
+    for (const std::uint64_t k : keys) g_pipes_known.insert(k);
     unsigned made = 0;
-    for (const std::uint32_t k : keys) {
+    for (const std::uint64_t k : keys) {
         Look l;
         l.ok = true;
         l.blend = k & 1u, l.src = (k >> 1) & 7u, l.dst = (k >> 4) & 7u, l.op = (k >> 7) & 3u, l.ztest = (k >> 9) & 3u, l.zwrite = (k >> 11) & 1u, l.mask = (k >> 12) & 15u, l.two_pass = (k >> 16) & 1u;
         const bool depth_only = (k >> 17) & 1u, alpha_only = (k >> 18) & 1u, dual = (k >> 19) & 1u;
         l.alpha_two = dual;  // the key only holds "dual" (alpha_two with dual-source blending); a key made without it has alpha_only set or alpha_two is not part of it
-        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u, l.scene = (k >> 27) & 3u, l.tex = (k >> 29) & 3u;
+        l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u, l.date = (k >> 23) & 3u, l.date_mark = (k >> 25) & 1u, l.fine = (k >> 26) & 1u, l.scene = (k >> 27) & 3u, l.tex = (k >> 29) & 3u, l.atest = !((k >> 31) & 1u), l.amask = (k >> 32) & 1u;
         if (pipe_key(l, depth_only, alpha_only) != k) continue;  // made on a device without dual-source blending: not this one's key
         if (!g_gpu.pipelines.count(k)) pipeline_for(l, depth_only, alpha_only, true), ++made;
     }
@@ -3298,6 +3340,50 @@ void load_pipeline_keys() {
 }  // namespace live
 
 namespace live {
+// ---- The kept decoded textures as a texture array (PS2_GPU_HW_ATLAS=<layers of 1024 x 1024>, default 16; 0: off). The draw shader of the kept-copy
+// pipelines (TEX 2) samples it with the card's own bilinear filter where all four taps lie inside the texture, and reads single texels from it elsewhere,
+// instead of four reads of gpu.cpp's decoded buffer and a blend in the shader. The filter's weights have the card's precision (about 1/256 on Intel), so a
+// filtered texel may differ by a level from the shader's blend. Each layer holds textures of one size in a grid; a place belongs to one kept copy of gpu.cpp
+// (by its offset in the decoded buffer) from atlas_fill to atlas_drop, and its texels are copied from the decoded buffer at that point of the command stream.
+struct Atlas {
+    WGPUTexture tex = nullptr;
+    struct Layer {
+        int tw = -1, th = -1;
+        std::uint32_t used = 0;
+        std::vector<std::uint32_t> free;
+    };
+    std::vector<Layer> layers;
+    std::unordered_map<std::uint32_t, std::uint32_t> at;  // kept offset -> place: layer << 20 | y << 10 | x
+    std::uint64_t placed = 0, refused = 0, dropped = 0;
+} AT;
+constexpr std::uint32_t kAtlasSide = 1024;
+
+std::uint32_t atlas_loc(std::uint32_t offset) {
+    if (!AT.tex || offset == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    const auto it = AT.at.find(offset);
+    return it == AT.at.end() ? 0xFFFFFFFFu : it->second;
+}
+
+std::uint32_t atlas_take(int tw, int th) {
+    Atlas::Layer *pick = nullptr;
+    std::uint32_t li = 0;
+    for (std::uint32_t i = 0; i < AT.layers.size() && !pick; ++i)
+        if (AT.layers[i].tw == tw && AT.layers[i].th == th && !AT.layers[i].free.empty()) pick = &AT.layers[i], li = i;
+    for (std::uint32_t i = 0; i < AT.layers.size() && !pick; ++i)
+        if (AT.layers[i].tw < 0) {
+            pick = &AT.layers[i], li = i;
+            pick->tw = tw, pick->th = th;
+            pick->free.clear();
+            for (std::uint32_t y = (kAtlasSide >> th); y-- > 0;)
+                for (std::uint32_t x = (kAtlasSide >> tw); x-- > 0;) pick->free.push_back(li << 20 | (y << th) << 10 | (x << tw));
+        }
+    if (!pick) return 0xFFFFFFFFu;
+    const std::uint32_t loc = pick->free.back();
+    pick->free.pop_back();
+    ++pick->used;
+    return loc;
+}
+
 
 bool decodable_of(const std::uint32_t *s) {
     if (!(s[0] & 2u)) return true;
@@ -3749,6 +3835,13 @@ bool batch(const LiveBatch &b) {
     Rect need;
     Pg out_pages;
     Tgt *const S = g_feedback && !g_eager ? pick_source(b, T, fed, copy_box, need, out_pages) : nullptr;
+    // a partial mask of the alpha byte (Look::amask): the shader reads the kept bits from the shadow copy of the target, so the batch cannot sample another picture
+    bool amask_batch = false;
+    for (std::uint32_t i = 0; g_amask && i < nset && !amask_batch; ++i) {
+        const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords, m = s[4] >> 24;
+        amask_batch = s[3] == 0 && m != 0 && m != 0xFF;
+    }
+    if (amask_batch && S && S != &T) return false;
     if (!g_feedback || g_eager) {
         for (std::uint32_t i = 0; i < b.read_count; ++i) write_back(pages_bytes(b.reads[2 * i], b.reads[2 * i + 1]), LV.st.by_read);
     } else {
@@ -3821,9 +3914,11 @@ bool batch(const LiveBatch &b) {
         std::uint32_t *w = LV.setups.data() + static_cast<std::size_t>(base + i) * kHwSetup;
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
         if (!g_gpu.ctx->decoded || w[24] >= (1u << 23)) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
+        w[43] = atlas_loc(w[24]);  // its place in the texture array (live::Atlas), or none
         w[40] = looks[i].alpha_out ? 1u : 0u;
         w[41] = (fed[i] ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u);  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory; bit 2: a picture the GS drew
-        w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
+        w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;
+        w[44] = w[3] == 0 && (w[4] >> 24) != 0xFFu ? w[4] >> 24 : 0u;  // the alpha bits a partial mask keeps (Look::amask), read by the shader  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
         if (g_gpu.ctx->scale > 1 && (w[0] & 16384u) && (w[41] & 5u)) looks[i].fine = alts[i].fine = true;  // (alts: read only when has_alt)
         if ((w[41] & 1u) && scene_setup(w) && os::env("PS2_GPU_HW_SCENE") != "0") looks[i].scene = alts[i].scene = scene_bits() & 3u;  // reads its own frame on the card
         if (g_tex_paths) looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : w[24] != 0xFFFFFFFFu && !(w[41] & 5u) && !looks[i].fine && !looks[i].scene ? 2u : 0u;
@@ -3966,8 +4061,8 @@ bool batch(const LiveBatch &b) {
     close();
     const std::uint32_t run_count = static_cast<std::uint32_t>(LV.runs.size()) - run_first;
     if (run_count) {
-        if (S == &T) {  // the box the shapes read, copied after the loads above and just before the draw
-            const Rect c = clipped(G, copy_box);
+        if (S == &T || amask_batch) {  // the box the shapes read (and the box drawn, for a partial alpha mask), copied after the loads above and just before the draw
+            const Rect c = clipped(G, amask_batch ? unite(copy_box, B) : copy_box);
             make_shadow(G);
             if (!c.empty()) {
                 LOp &cp = push_op(LOp::Copy, &G);
@@ -3992,7 +4087,7 @@ bool batch(const LiveBatch &b) {
             }
         }
         LOp &o = push_op(LOp::Draw, &G);
-        o.src = S ? S->g.get() : nullptr;
+        o.src = S ? S->g.get() : amask_batch ? &G : nullptr;
         o.run_first = run_first;
         o.run_count = run_count;
         LV.st.runs += run_count;
@@ -4019,6 +4114,40 @@ bool batch(const LiveBatch &b) {
 bool live_on() { return live::LV.on; }
 void live_position(std::uint32_t commands) { live::LV.at = commands; }
 
+void atlas_fill(std::uint32_t offset, std::uint32_t tw, std::uint32_t th) {
+    using namespace live;
+    if (!AT.tex || tw > 10 || th > 10 || AT.at.count(offset)) return;
+    if (tw < 6 && th > 6) {  // narrow rows are copied one by one: not for tall narrow textures
+        ++AT.refused;
+        return;
+    }
+    const std::uint32_t loc = atlas_take(static_cast<int>(tw), static_cast<int>(th));
+    if (loc == 0xFFFFFFFFu) {
+        ++AT.refused;
+        return;
+    }
+    AT.at[offset] = loc;
+    ++AT.placed;
+    LOp op;
+    op.kind = LOp::AtlasCopy;
+    op.after = LV.at;
+    op.param = offset;
+    op.x = loc;
+    op.y = tw | th << 8;
+    LV.ops.push_back(op);
+}
+
+void atlas_drop(std::uint32_t offset) {
+    using namespace live;
+    const auto it = AT.at.find(offset);
+    if (it == AT.at.end()) return;
+    Atlas::Layer &l = AT.layers[it->second >> 20];
+    l.free.push_back(it->second);
+    if (--l.used == 0) l.tw = l.th = -1, l.free.clear();
+    AT.at.erase(it);
+    ++AT.dropped;
+}
+
 int live_route(const std::uint32_t *s) {
     using namespace live;
     if (!LV.on) return 0;
@@ -4032,7 +4161,7 @@ int live_route(const std::uint32_t *s) {
         static const bool mask_log = os::env("PS2_GPU_HW_MASK_LOG") == "1";  // measuring aid: which setups the painter keeps, by reason and registers
         if (mask_log) {
             char key[200];
-            std::snprintf(key, sizeof key, "%s: fbmsk %08x fpsm %02x fbp %u fbw %u flags %04x modes %08x tpsm %02x tbp %u tw %u th %u", l.why, s[4], s[3], s[1], s[2], s[0] & 0xFFFFu, s[7], s[14], s[12],
+            std::snprintf(key, sizeof key, "%s: fbmsk %08x fpsm %02x fbp %u fbw %u flags %04x modes %08x fix %u tpsm %02x tbp %u tw %u th %u", l.why, s[4], s[3], s[1], s[2], s[0] & 0xFFFFu, s[7], s[9], s[14], s[12],
                           s[15] & 0xFFu, s[15] >> 8);
             ++LV.st.mask_keys[key];
         }
@@ -4148,7 +4277,7 @@ void live_painter(const LiveBatch &b) {
             if (lk.alpha_two && !g_dual) ps[2] = pipe_state(lk, false, true);
         }
         std::fprintf(stderr, "[hw-live] painter batch fbp %u fpsm %02X zbp %u zte %d box %d,%d-%d,%d shapes %u reads %u why %s ok %d pipes %d %d %d key %08X\n", b.fbp, b.fpsm, b.zbp, b.zte ? 1 : 0, b.minx, b.miny,
-                     b.maxx, b.maxy, b.prim_count, b.read_count, why ? why : "-", lk.ok ? 1 : 0, ps[0], ps[1], ps[2], lk.ok ? pipe_key(lk, false, false) : 0u);
+                     b.maxx, b.maxy, b.prim_count, b.read_count, why ? why : "-", lk.ok ? 1 : 0, ps[0], ps[1], ps[2], lk.ok ? static_cast<std::uint32_t>(pipe_key(lk, false, false)) : 0u);
     }
     for (std::uint32_t i = 0; i < b.read_count; ++i) write_back(pages_bytes(b.reads[2 * i], b.reads[2 * i + 1]), LV.st.by_painter);
     Rect B;
@@ -4510,8 +4639,10 @@ namespace live {
 WGPUBindGroup render_group_of(Gen &g, WGPUBuffer view_buf) {
     Context &c = *g_gpu.ctx;
     if (!view_buf && g.render_group && g.render_gen == LV.render_gen) return g.render_group;
-    WGPUBindGroupEntry re[7] = {};
-    for (int i = 0; i < 7; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
+    WGPUBindGroupEntry re[9] = {};
+    for (int i = 0; i < 9; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
+    re[7].textureView = g_gpu.atlas_view;
+    re[8].sampler = g_gpu.atlas_sampler;
     re[0].buffer = LV.sbuf;
     re[1].buffer = c.decoded ? c.decoded : LV.dummy_buf;
     re[2].buffer = view_buf ? view_buf : g.view_buf;
@@ -4521,7 +4652,7 @@ WGPUBindGroup render_group_of(Gen &g, WGPUBuffer view_buf) {
     re[6].textureView = LV.dummy_view;
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     d.layout = g_gpu.render_layout;
-    d.entryCount = 7;
+    d.entryCount = 9;
     d.entries = re;
     WGPUBindGroup grp = memlog::new_group(c.device, &d);
     if (view_buf) return grp;  // a group of its own for one depth load (the caller releases it after the submit)
@@ -4544,8 +4675,10 @@ WGPUBindGroup src_group_of(Gen &g, Gen &src) {
         }
     }
     Context &c = *g_gpu.ctx;
-    WGPUBindGroupEntry re[7] = {};
-    for (int i = 0; i < 7; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
+    WGPUBindGroupEntry re[9] = {};
+    for (int i = 0; i < 9; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
+    re[7].textureView = g_gpu.atlas_view;
+    re[8].sampler = g_gpu.atlas_sampler;
     re[0].buffer = LV.sbuf;
     re[1].buffer = c.decoded ? c.decoded : LV.dummy_buf;
     re[2].buffer = g.view_buf;
@@ -4555,7 +4688,7 @@ WGPUBindGroup src_group_of(Gen &g, Gen &src) {
     re[6].textureView = &src == &g ? g.shadow_view : src.color_view;
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     d.layout = g_gpu.render_layout;
-    d.entryCount = 7;
+    d.entryCount = 9;
     d.entries = re;
     WGPUBindGroup grp = memlog::new_group(c.device, &d);
     if (slots[3].group) memlog::del_group(slots[3].group);
@@ -4724,6 +4857,33 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
             wgpuRenderPassEncoderEnd(rp);
             wgpuRenderPassEncoderRelease(rp);
+            break;
+        }
+        case LOp::AtlasCopy: {  // a kept decoded texture into its place of the texture array (live::Atlas)
+            close();
+            const std::uint32_t tw = op.y & 0xFFu, th = op.y >> 8, w = 1u << tw, h = 1u << th;
+            WGPUTexelCopyBufferInfo from = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+            from.buffer = c.decoded;
+            WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+            to.texture = AT.tex;
+            const std::uint32_t x = op.x & 1023u, y = (op.x >> 10) & 1023u, layer = op.x >> 20;
+            if (w * 4 >= 256) {  // rows of whole multiples of 256 bytes: one copy
+                from.layout.offset = static_cast<std::uint64_t>(op.param) * 4;
+                from.layout.bytesPerRow = w * 4;
+                from.layout.rowsPerImage = h;
+                to.origin = {x, y, layer};
+                const WGPUExtent3D size = {w, h, 1};
+                wgpuCommandEncoderCopyBufferToTexture(enc, &from, &to, &size);
+            } else {
+                for (std::uint32_t r = 0; r < h; ++r) {  // narrower rows one at a time (a copy of one row needs no row pitch)
+                    from.layout.offset = (static_cast<std::uint64_t>(op.param) + static_cast<std::uint64_t>(r) * w) * 4;
+                    from.layout.bytesPerRow = WGPU_COPY_STRIDE_UNDEFINED;
+                    from.layout.rowsPerImage = WGPU_COPY_STRIDE_UNDEFINED;
+                    to.origin = {x, y + r, layer};
+                    const WGPUExtent3D size = {w, 1, 1};
+                    wgpuCommandEncoderCopyBufferToTexture(enc, &from, &to, &size);
+                }
+            }
             break;
         }
         case LOp::Copy: {  // the box a batch reads of the picture it draws on, into the picture's shadow copy
@@ -5097,6 +5257,21 @@ bool live_init(Context &ctx) {
         std::fprintf(stderr, "[hw-live] the card path could not be set up: the painter draws everything\n");
         return false;
     }
+    if (const int layers = os::env("PS2_GPU_HW_ATLAS").empty() ? 16 : std::atoi(os::env("PS2_GPU_HW_ATLAS").c_str()); layers > 0 && ctx.decoded) {  // live::Atlas
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.dimension = WGPUTextureDimension_2D;
+        td.size = {kAtlasSide, kAtlasSide, static_cast<std::uint32_t>(std::min(layers, 63))};
+        td.mipLevelCount = 1;
+        td.sampleCount = 1;
+        td.format = WGPUTextureFormat_RGBA8Unorm;
+        td.usage = static_cast<WGPUTextureUsage>(WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+        AT.tex = wgpuDeviceCreateTexture(ctx.device, &td);
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.dimension = WGPUTextureViewDimension_2DArray;
+        vd.arrayLayerCount = td.size.depthOrArrayLayers;
+        g_gpu.atlas_view = wgpuTextureCreateView(AT.tex, &vd);
+        AT.layers.assign(td.size.depthOrArrayLayers, Atlas::Layer());
+    }
     // the depth load: a full-screen triangle writes the depth the memory holds
     {
         WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -5215,6 +5390,8 @@ void run(Context &, std::vector<Sub> &, unsigned, void (*)(), void (*)(const cha
 bool live_init(Context &) { return false; }
 bool live_on() { return false; }
 void live_position(std::uint32_t) {}
+void atlas_fill(std::uint32_t, std::uint32_t, std::uint32_t) {}
+void atlas_drop(std::uint32_t) {}
 int live_route(const std::uint32_t *) { return 0; }
 int live_look() { return -1; }
 bool live_waits() { return false; }

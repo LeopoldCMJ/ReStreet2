@@ -460,6 +460,8 @@ struct Job {
     Words shapes;
     std::size_t shape_words = 0;
     std::vector<std::array<std::uint32_t, kParamStride / 4>> records;
+    std::vector<std::uint32_t> clut_slots;                         // palettes made on the processor (g_cpu_clut): slots and their entries, written first
+    std::vector<std::array<std::uint32_t, kClutEntries>> clut_entries;
 };
 struct State {
     std::mutex mutex;
@@ -1116,6 +1118,15 @@ bool rendered(const Range &r) {
 constexpr std::uint32_t kCachedOrder = 23;  // 8 Mi words (32 MB), handed out in powers of two (a decoded texture is 2^(tw + th) words)
 constexpr std::uint32_t kCachedWords = 1u << kCachedOrder;
 bool g_dec_on = true, g_dec_small = true, g_dec_stat = false;
+// Palettes made on the processor (card path; PS2_GPU_CPU_CLUT=1 on): a palette load whose source blocks hold only bytes the game uploaded (the processor's copy of
+// them is exact: g_block_cpu) and whose slot before it is known (g_clut_cpu_ok) is worked out here (g_dump_clut, from g_state_vram_1x) and its slot written with the
+// submit's data, instead of a palette-load command: about 67 one-workgroup commands a frame in a match, each a wait for the card. PS2_GPU_CPU_CLUT=1; off by
+// default: on a UHD 620 laptop (i7-8665U) a match at 2x went from 26.2 to 25.0 fps with it (the processor's copy of every upload costs more than the commands).
+bool g_cpu_clut = false;
+std::vector<std::uint8_t> g_block_cpu;      // per 256-byte block: the processor's copy is what graphics memory holds
+std::vector<std::uint32_t> g_clut_cpu_ok;   // per palette slot, one bit per group of 16 entries: g_dump_clut holds what the card's slot holds there
+std::vector<std::uint32_t> g_clut_cpu_writes;  // slots to write before the next submit
+std::uint64_t g_clut_cpu_n = 0, g_clut_gpu_n = 0;
 
 void fmt_words(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t *out);
 
@@ -1160,6 +1171,7 @@ void stamp_pages(const Range &r, bool drawn) {
         g_id.page[p] = fresh_id();
         g_id.page_seq[p] = g_id.touched[p] = ++g_id.seq;
         g_id.page_drawn[p] = drawn;
+        if (!g_block_cpu.empty()) std::memset(&g_block_cpu[p * 32u], 0, 32);
     }
 }
 
@@ -1201,6 +1213,7 @@ bool id_upload(const std::uint32_t *rec, std::uint64_t content) {
         bool drawn = false;
         const std::uint64_t prev = block_id(b, drawn);
         const std::uint64_t next = (full ? mix64(chunk, b) : mix64(mix64(prev, chunk), b)) | 1;
+        if (!g_block_cpu.empty()) g_block_cpu[b] = full || (g_block_cpu[b] && !drawn);  // (the processor's copy gets every upload when g_cpu_clut)
         if (!full || drawn || prev != next) changed = true;
         g_id.block[b] = next;
         g_id.block_seq[b] = ++g_id.seq;
@@ -1367,6 +1380,7 @@ void kept_drop(std::uint32_t i) {
             break;
         }
     space_free(e.offset, e.order);
+    if (g_live) hw::atlas_drop(e.offset);
     e.live = false;
     g_kept_free.push_back(i);
 }
@@ -3004,9 +3018,16 @@ void plan_card_decodes(std::uint32_t prims) {
             return taps * 8.0 >= static_cast<double>(words);
         });
     }
-    if (g_decodes.empty()) return;
-    const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
-    for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+    if (!g_decodes.empty()) {
+        const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
+        for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+    }
+    // every kept copy the batch reads gets its place in the card's texture array (copied once, after its decode)
+    hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
+    for (const Decode &d : g_assigned) {
+        const std::uint32_t *w = b.setups.data() + d.setup * kSetupWords;
+        hw::atlas_fill(d.offset, w[15] & 0xFFu, w[15] >> 8);
+    }
 }
 
 // Copies the words of graphics memory that the batch's textures read and its pixels write, so that the textures read them as they were before the batch.
@@ -3578,7 +3599,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     const Range pal_range_of_upload = op.range;
     queue_pre(op);
     const bool upload_changed = g_dec_on ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
-    if (g_tex_overrides_enabled || g_tex_dump_enabled) {
+    if (g_tex_overrides_enabled || g_tex_dump_enabled || g_cpu_clut) {
         for (std::uint64_t at = op.range.lo & ~8191ull; at < op.range.hi; at += 8192) g_mirrored[(at >> 13) & 511u] = false;
         if (op.range.lo < op.range.hi) {
             // exactly the 256-byte blocks the upload writes: its range is whole pages, and what lies beside it there keeps its name
@@ -3682,6 +3703,9 @@ void run(Job &j) {
     const auto from = std::chrono::steady_clock::now();
     if (j.blit) wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, j.blit_words, sizeof j.blit_words);
     j.blit = false;
+    for (std::size_t i = 0; i < j.clut_slots.size(); ++i)
+        wgpuQueueWriteBuffer(g_queue, g_clut, static_cast<std::uint64_t>(j.clut_slots[i]) * kClutEntries * 4, j.clut_entries[i].data(), kClutEntries * 4);
+    j.clut_slots.clear();
     if (j.writes) {
         wgpuQueueWriteBuffer(g_queue, j.data, 0, j.arena.data(), j.arena.size() * 4);
         if (j.shape_words) wgpuQueueWriteBuffer(g_queue, j.data, j.arena.size() * 4, j.shapes.data(), j.shape_words * 4);
@@ -3930,7 +3954,9 @@ void blit_check() {
 }
 
 // PS2_GPU_PROFILE in a window also times the picture's render pass (blit and overlay), as a line "present" after the frame's commands.
+void write_cpu_cluts();
 void profile_submit(WGPUTextureView present_view) {
+    write_cpu_cluts();
     constexpr std::uint32_t kMax = 2048;
     if (!g_profile_queries) {
         WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
@@ -4073,6 +4099,13 @@ void limit_frames_ahead() {
         wgpuDevicePoll(g_device, false, nullptr);
     }
 #endif
+}
+
+// The palettes made on the processor since the last submit, written before it (g_cpu_clut)
+void write_cpu_cluts() {
+    for (const std::uint32_t slot : g_clut_cpu_writes)
+        wgpuQueueWriteBuffer(g_queue, g_clut, static_cast<std::uint64_t>(slot) * kClutEntries * 4, g_dump_clut[slot].data(), kClutEntries * 4);
+    g_clut_cpu_writes.clear();
 }
 
 void submit(WGPUTextureView present_view = nullptr) {
@@ -4222,6 +4255,10 @@ void submit(WGPUTextureView present_view = nullptr) {
     if (async) {
         post::Job &j = post::slot();
         j.enc = enc;
+        j.clut_entries.resize(g_clut_cpu_writes.size());
+        for (std::size_t i = 0; i < g_clut_cpu_writes.size(); ++i) j.clut_entries[i] = g_dump_clut[g_clut_cpu_writes[i]];
+        j.clut_slots.swap(g_clut_cpu_writes);
+        g_clut_cpu_writes.clear();
         j.measure = measure;
         j.data = g_data;
         j.params = g_params;
@@ -4248,6 +4285,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         post::g_presented_async = present_view != nullptr;
         if (g_live) hw::live_submitted(true);
     } else {
+    write_cpu_cluts();
     const std::uint64_t t_finish = g_live ? hw::live_clock() : 0;  // PS2_GPU_HW_TIME=1 times wgpu's finish and submit
     WGPUCommandBuffer cmd;
     {
@@ -5375,7 +5413,7 @@ bool init(Mode m) {
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     init_tex_overrides();
     const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
-    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (g_tex_overrides_enabled ? WGPUBufferUsage_CopyDst : 0);
+    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | (g_tex_overrides_enabled ? WGPUBufferUsage_CopyDst : 0);  // CopySrc: the card's texture array (hwdraw.cpp live::Atlas)
     g_decoded = make_buffer(decoded_words * 4, decoded_usage);  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
     if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
     if (const char *cache = std::getenv("PS2_DECODE_CACHE")) g_dec_on = std::atoi(cache) != 0, g_dec_small = std::atoi(cache) != 2;  // 0 off, 2 not for small batches
@@ -5420,6 +5458,14 @@ bool init(Mode m) {
         g_card_decode = os::env("PS2_GPU_HW_DECODE") != "0";
         if (g_card_decode) hc.decoded = g_decoded;
         g_live = hw::live_init(hc);
+        if (g_live && g_dec_on && os::env("PS2_GPU_CPU_CLUT") == "1") {  // memory and palettes start as zeros on both sides
+            g_cpu_clut = true;
+            g_block_cpu.assign(16384, 1);
+            g_clut_cpu_ok.assign(kClutSlots, 0);
+            g_clut_cpu_ok[g_clut_slot] = 0xFFFFFFFFu;
+            if (g_state_vram_1x.size() < kMemorySize) g_state_vram_1x.assign(kMemorySize, 0);
+            if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
+        }
     }
     g_mode = m;
     g_current_mode = m;
@@ -6036,8 +6082,24 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
     }
     op.range = csm ? region(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov))
                    : region(cbp, 1, cpsm, 0, 0, 15, 15);
-    queue_pre(op);
-    if ((g_tex_dump_enabled || g_tex_overrides_enabled) && !g_swizzle.empty() && g_state_vram_1x.size() >= kMemorySize) {
+    bool cpu = false;
+    std::uint32_t written = 0;  // the groups of 16 entries the load writes
+    bool source_known = false;
+    if (g_cpu_clut && !g_swizzle.empty()) {
+        const std::uint32_t first = (op.rec[10] & 511u) / 16u, groups = (op.rec[10] >> 16) / 16u;
+        for (std::uint32_t g = 0; g < groups; ++g) written |= 1u << ((first + g) & 31u);
+        if (batch_conflict(op.range, true)) emit_all();  // a batch that draws over the palette's memory first (its pages are then marked)
+        source_known = op.range.lo < op.range.hi;
+        for (std::uint64_t at = op.range.lo & ~255ull; source_known && at < op.range.hi; at += 256) source_known = g_block_cpu[(at >> 8) & 16383u] != 0;
+        cpu = source_known && (g_clut_cpu_ok[g_clut_slot] | written) == 0xFFFFFFFFu;  // every entry of the new slot known: written here, all of it
+    }
+    if (!cpu) queue_pre(op);
+    if (g_cpu_clut) {
+        g_clut_cpu_ok[next] = (g_clut_cpu_ok[g_clut_slot] & ~written) | (source_known ? written : 0u);
+        ++(cpu ? g_clut_cpu_n : g_clut_gpu_n);
+        if (cpu) g_clut_cpu_writes.push_back(next);
+    }
+    if ((g_tex_dump_enabled || g_tex_overrides_enabled || g_cpu_clut) && !g_swizzle.empty() && g_state_vram_1x.size() >= kMemorySize) {
         if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
         g_dump_clut[next] = g_dump_clut[g_clut_slot];
         std::uint32_t f[5];
@@ -6384,6 +6446,18 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
         wgpuQueueWriteBuffer(g_queue, g_vram, 0, layers.data(), layers.size() * 4);
     }
     if (clut.size() >= kClutEntries) wgpuQueueWriteBuffer(g_queue, g_clut, static_cast<std::uint64_t>(g_clut_slot) * kClutEntries * 4, clut.data(), kClutEntries * 4);
+    if (g_cpu_clut) {  // the processor's copies from the state: memory (the first sample of each word) and the current palette slot
+        const bool ok = clut.size() >= kClutEntries && vram.size() >= static_cast<std::size_t>(words) * from && words * 4 == kMemorySize;
+        std::fill(g_clut_cpu_ok.begin(), g_clut_cpu_ok.end(), 0);
+        g_clut_cpu_writes.clear();
+        std::fill(g_block_cpu.begin(), g_block_cpu.end(), ok ? 1 : 0);
+        if (ok) {
+            for (std::size_t w = 0; w < words; ++w) std::memcpy(&g_state_vram_1x[w * 4], &vram[w * from], 4);
+            std::copy(clut.begin(), clut.begin() + kClutEntries, g_dump_clut[g_clut_slot].begin());
+            g_clut_cpu_ok[g_clut_slot] = 0xFFFFFFFFu;
+            ++g_mirror_epoch;
+        }
+    }
     if (g_live) hw::pal_state(from == to && to == 1 && vram.size() == words ? vram.data() : nullptr, vram.size());
     if (g_live) hw::live_state_loaded();  // memory is the truth: the card's pictures are dropped, nothing is written back
     wait_idle();
@@ -6392,6 +6466,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
 void stats() {
     if (g_mode == Mode::off) return;
     if (g_live) hw::live_stats();
+    if (g_cpu_clut) std::fprintf(stderr, "[gpu] palettes made on the processor: %llu, by the card: %llu\n", static_cast<unsigned long long>(g_clut_cpu_n), static_cast<unsigned long long>(g_clut_gpu_n));
     if (tiles::owner()) finish_tiles(true);  // the lists of the batches that were flushed but not submitted yet count in the fingerprint below; not from the emulation thread,
                                              // which calls this at the end of a run while the window thread may still be placing jobs (a crash at the end, 2026-11-11)
     tiles::report();
