@@ -23,6 +23,12 @@ struct VOut {
     @location(2) fog: f32,
     @location(3) @interpolate(flat) si: u32,
     @location(4) @interpolate(flat) spr: u32,  // 1: a sprite (the corners' si carry kSpriteBit, hwdraw.cpp)
+    // the setup words the pixel shader reads, read once per corner here: a storage read per word and pixel cost most of the time of the
+    // untextured and kept-copy pipelines on Intel Gen9. w0: words 0, 7, 8, 9; w1: 14, 15, 18, 19; w2: 21, 24, 41, 42; w3: 40, 20
+    @location(5) @interpolate(flat) w0: vec4<u32>,
+    @location(6) @interpolate(flat) w1: vec4<u32>,
+    @location(7) @interpolate(flat) w2: vec4<u32>,
+    @location(8) @interpolate(flat) w3: vec2<u32>,
 }
 
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
@@ -46,7 +52,7 @@ var<private> own_k: u32 = 0u;
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
 override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only, 3 = the depth draw does nothing, 4 = no texture, 5 = no shading, 7 / 8 = no texture where it is / is not a picture the card holds
 override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
-override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colour is moved down by whole levels (rounding), 2 / 3 the colour is the product floor / ceil(Cs * C)
+override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colour is moved down by whole levels (rounding), 2 / 3 the colour is the product floor / ceil(Cs * C), 4 Cs - ceil(Cs * C)
 override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
 override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
@@ -76,6 +82,11 @@ fn vs(v: VIn) -> VOut {
     o.fog = v.fog;
     o.si = v.si & 0x7FFFFFFFu;
     o.spr = v.si >> 31u;
+    let b = o.si * STRIDE;
+    o.w0 = vec4<u32>(setups[b], setups[b + 7u], setups[b + 8u], setups[b + 9u]);
+    o.w1 = vec4<u32>(setups[b + 14u], setups[b + 15u], setups[b + 18u], setups[b + 19u]);
+    o.w2 = vec4<u32>(setups[b + 21u], setups[b + 24u], setups[b + 41u], setups[b + 42u]);
+    o.w3 = vec2<u32>(setups[b + 40u], setups[b + 20u]);
     return o;
 }
 
@@ -442,7 +453,7 @@ fn shade(in: VOut) -> Shaded {
         return none;
     }
     let b = in.si * STRIDE;
-    let flags = setups[b];
+    let flags = in.w0.x;
     // the texture coordinates' steps per target pixel (here, in uniform control flow): a sprite's are constant
     let dsx = dpdx(in.st);
     let dsy = dpdy(in.st);
@@ -452,15 +463,15 @@ fn shade(in: VOut) -> Shaded {
         own_sub = vec2<i32>(at % vec2<u32>(n_sc, n_sc));
         own_k = u32(own_sub.y) * n_sc + u32(own_sub.x);
     }
-    let modes = setups[b + 7u];
+    let modes = in.w0.y;
     var r = i32(in.col.x + 0.001);
     var g = i32(in.col.y + 0.001);
     var bl = i32(in.col.z + 0.001);
     var a = i32(in.col.w + 0.001);
-    let probe_src = (setups[b + 41u] & 1u) != 0u;  // PROBE 7 / 8 (wrong picture): no texture where it is a picture the card holds / where it is not
+    let probe_src = (in.w2.z & 1u) != 0u;  // PROBE 7 / 8 (wrong picture): no texture where it is a picture the card holds / where it is not
     if ((flags & F_TME) != 0u && TEX != 1u && PROBE != 4u && !(PROBE == 7u && probe_src) && !(PROBE == 8u && !probe_src)) {  // PROBE 4 (wrong picture): no texture at all, the cost of the rest
-        let tw = setups[b + 15u] & 0xFFu;
-        let th = setups[b + 15u] >> 8u;
+        let tw = in.w1.y & 0xFFu;
+        let th = in.w1.y >> 8u;
         var u: f32;
         var vv: f32;
         if ((flags & F_FST) != 0u) {
@@ -491,9 +502,9 @@ fn shade(in: VOut) -> Shaded {
                 du = du / qq * f32(1u << tw);
                 dv = dv / qq * f32(1u << th);
             }
-            let tpsm = setups[b + 14u];
+            let tpsm = in.w1.x;
             let direct_fmt = tpsm == 0x00u || tpsm == 0x01u || tpsm == 0x02u || tpsm == 0x0Au || tpsm >= 0x30u;
-            let drawn = (setups[b + 41u] & 5u) != 0u;
+            let drawn = (in.w2.z & 5u) != 0u;
             let nearest = (flags & F_BILINEAR) == 0u;
             let point = !drawn && (nearest || direct_fmt);
             let stretched = point && nearest && direct_fmt;
@@ -510,16 +521,16 @@ fn shade(in: VOut) -> Shaded {
                 vv = vv + dv * centre;
             }
         }
-        let dec = setups[b + 24u];
+        let dec = in.w2.y;
         let mu = (modes >> 24u) & 3u;
         let mv = (modes >> 26u) & 3u;
-        let minu = setups[b + 18u] & 0xFFFFu;
-        let maxu = setups[b + 18u] >> 16u;
-        let minv = setups[b + 19u] & 0xFFFFu;
-        let maxv = setups[b + 19u] >> 16u;
+        let minu = in.w1.z & 0xFFFFu;
+        let maxu = in.w1.z >> 16u;
+        let minv = in.w1.w & 0xFFFFu;
+        let maxv = in.w1.w >> 16u;
         let sw = i32(1u << tw);
         let sh = i32(1u << th);
-        let from_target = TEX != 2u && DIRECT && (setups[b + 41u] & 1u) != 0u;
+        let from_target = TEX != 2u && DIRECT && (in.w2.z & 1u) != 0u;
         // a kept decoded copy of an uploaded texture (gpu.cpp plan_card_decodes): one read per tap instead of the table, the word and the palette,
         // and none of the texture's format words
         let cached = TEX == 2u || (DIRECT && !from_target && dec != 0xFFFFFFFFu);
@@ -527,13 +538,13 @@ fn shade(in: VOut) -> Shaded {
         if (DIRECT && !cached) {
             tex = load_tex(b);
         }
-        let edge_mem = TEX != 2u && (setups[b + 41u] & 2u) != 0u;
+        let edge_mem = TEX != 2u && (in.w2.z & 2u) != 0u;
         var t: vec4<f32>;
         // The filter by the GS's level of detail (gs.wgsl mip_pick, TEX1 in setup word 42): magnified (LOD <= 0) MMAG's, reduced MMIN's
         // (level 0 only: a setup that reads higher levels takes level 0's filter). Without it every pixel took MMAG's bilinear, and a far
         // floor with MMIN nearest (FIFA Street 2's pitch) was blurred.
         var bilinear = (flags & F_BILINEAR) != 0u;
-        let mip = setups[b + 42u];
+        let mip = in.w2.w;
         if (mip != 0u) {
             let lk = f32(bitcast<i32>(((mip >> 16u) & 0xFFFu) << 20u) >> 20u) / 16.0;
             var lod = lk;
@@ -563,7 +574,7 @@ fn shade(in: VOut) -> Shaded {
             } else {
                 t = unpack(decoded[dec + (y << tw) + x]);
             }
-        } else if (TEX != 2u && (FINE & 2u) != 0u && DIRECT && n_sc > 1u && (from_target || (setups[b + 41u] & 4u) != 0u) && (flags & F_BILINEAR) != 0u) {
+        } else if (TEX != 2u && (FINE & 2u) != 0u && DIRECT && n_sc > 1u && (from_target || (in.w2.z & 4u) != 0u) && (flags & F_BILINEAR) != 0u) {
             // a texture the GS drew at the internal scale (on the card, or written back; gpu.cpp kUpscaledSource): bilinear between its
             // own samples (gs.wgsl sample_upscaled), not between whole texels read at one sample
             let wr = Wrap(sw, sh, mu, mv, minu, maxu, minv, maxv);
@@ -665,7 +676,7 @@ fn shade(in: VOut) -> Shaded {
     }
     if ((flags & F_FGE) != 0u) {
         let f = i32(in.fog + 0.001);
-        let fc = setups[b + 21u];
+        let fc = in.w2.x;
         r = (f * r + (255 - f) * i32(fc & 0xFFu)) >> 8u;
         g = (f * g + (255 - f) * i32((fc >> 8u) & 0xFFu)) >> 8u;
         bl = (f * bl + (255 - f) * i32((fc >> 16u) & 0xFFu)) >> 8u;
@@ -673,7 +684,7 @@ fn shade(in: VOut) -> Shaded {
     var keep_alpha = false;
     if ((flags & F_ATE) != 0u) {
         let av = u32(a);
-        let aref = setups[b + 8u];
+        let aref = in.w0.z;
         var ok = false;
         switch (modes & 7u) {
             case 0u {
@@ -725,12 +736,16 @@ fn shade(in: VOut) -> Shaded {
     var levels = vec3<f32>(f32(r & 255), f32(g & 255), f32(bl & 255));
     s.factor = f32(min(a, 128)) / 128.0;
     if (BMODE != 0u) {
-        let cf = select(a, i32(setups[b + 9u]), BFAC == 1u);  // the chip's factor, 0x80 = 1.0
+        let cf = select(a, i32(in.w0.w), BFAC == 1u);  // the chip's factor, 0x80 = 1.0
         if (BMODE >= 2u) {
             // The forms Cs * C added to or taken from the target: the product is computed here as the chip does ((Cs * C) >> 7, taken from below or above) and the card only
             // adds it (its factors are one), so nothing is rounded by the card. A product over 255 saturates the same way in the card.
-            let m = vec3<i32>(r & 255, g & 255, bl & 255) * cf + vec3<i32>(select(0, 127, BMODE == 3u));
+            let cs = vec3<i32>(r & 255, g & 255, bl & 255);
+            let m = cs * cf + vec3<i32>(select(0, 127, BMODE >= 3u));
             levels = vec3<f32>(min(m >> vec3<u32>(7u), vec3<i32>(255)));
+            if (BMODE == 4u) {  // (0 - Cs) * C + Cs: the source less its product, rounded as the chip's shift of a negative number (down)
+                levels = vec3<f32>(clamp(cs - (m >> vec3<u32>(7u)), vec3<i32>(0), vec3<i32>(255)));
+            }
         } else if (cf > 0) {
             // The card's blender takes the colour and the factor in 8 bits and rounds to nearest; the chip cuts down. The blend adds Cs * F (F = n / 255), so moving the colour
             // down by RND / F levels (a whole number: the card keeps no fraction of it) moves the result down by about RND, just under half a step.
@@ -755,7 +770,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     // the output alpha: the card's blend factor when the draw blends with the shape's alpha (the chip counts 0x80 as 1.0), else the alpha itself
     let s = shade(in);
     var out_a = s.alpha;
-    if ((setups[in.si * STRIDE + 40u] & 1u) != 0u && !ALPHA_ONLY) {
+    if ((in.w3.x & 1u) != 0u && !ALPHA_ONLY) {
         out_a = s.factor;
     }
     return vec4<f32>(s.rgb, out_a);

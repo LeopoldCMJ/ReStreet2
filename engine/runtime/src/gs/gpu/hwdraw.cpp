@@ -510,7 +510,8 @@ struct Look {
     const char *why = "";
     std::uint32_t src = kOne, dst = kZero, op = 0;  // blend: factors and operation (0 add, 1 subtract, 2 reverse subtract)
     bool blend = false;
-    std::uint32_t premul = 0;  // 1 the shader outputs floor(Cs * C) itself and the card only adds it, 2 the same with the next integer up (the subtract form)
+    std::uint32_t premul = 0;  // 1 the shader outputs floor(Cs * C) itself and the card only adds it, 2 the same with the next integer up (the subtract form),
+                               // 3 the shader outputs Cs - ceil(Cs * C) (the chip's (0 - Cs) * C + Cs) and the card writes it
     bool fix = false;          // the chip's factor C is FIX (setup word 9) and not the shape's alpha
     std::uint32_t ztest = 0;  // 0 always, 1 greater or equal, 2 greater
     std::uint32_t mask = 15;  // colour write mask: 1 red, 2 green, 4 blue, 8 alpha
@@ -570,6 +571,7 @@ bool blend_of(const std::uint32_t *s, Look &l) {
     else if (a == 0 && b == 1 && d == 2) l.src = cf, l.dst = cf, l.op = 1;
     else if (a == 0 && b == 2 && d == 2) exact ? (void)(l.src = kOne, l.dst = kZero, l.premul = 1) : (void)(l.src = cf, l.dst = kZero);
     else if (a == 1 && b == 2 && d == 0) l.src = kOne, l.dst = cf;  // (Cd - 0) * c + Cs: the target scaled, the source added (FIFA Street 2's pitch floor)
+    else if (a == 2 && b == 0 && d == 0 && exact) l.src = kOne, l.dst = kZero, l.premul = 3;  // (0 - Cs) * c + Cs = Cs - ceil(Cs * c): nothing of the target, the shader computes it all
     else {
         l.why = "blend equation";
         return false;
@@ -2050,7 +2052,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     const bool colour_draw = !depth_only && !alpha_only && g_round > 0.0f;
     const bool shifted = colour_draw && l.blend && !l.premul && l.src >= kSrcA;
     k[4].key = sv("BMODE");
-    k[4].value = !colour_draw || !l.blend && !l.premul ? 0.0 : l.premul == 1 ? 2.0 : l.premul == 2 ? 3.0 : shifted ? 1.0 : 0.0;
+    k[4].value = !colour_draw || !l.blend && !l.premul ? 0.0 : l.premul == 1 ? 2.0 : l.premul == 2 ? 3.0 : l.premul == 3 ? 4.0 : shifted ? 1.0 : 0.0;
     k[5].key = sv("BFAC");
     k[5].value = l.fix ? 1.0 : 0.0;
     k[6].key = sv("BINV");
@@ -2199,7 +2201,8 @@ bool build_layouts(Context &c) {
         rl[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         rl[i].binding = static_cast<std::uint32_t>(i);
     }
-    rl[0].visibility = rl[1].visibility = WGPUShaderStage_Fragment;
+    rl[0].visibility = static_cast<WGPUShaderStage>(WGPUShaderStage_Vertex | WGPUShaderStage_Fragment);  // the vertex stage hands the setup words on (hwdraw.wgsl VOut)
+    rl[1].visibility = WGPUShaderStage_Fragment;
     rl[0].buffer.type = rl[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     rl[2].visibility = static_cast<WGPUShaderStage>(WGPUShaderStage_Vertex | WGPUShaderStage_Fragment);  // the fragment stage reads view.z (the depth load)
     rl[2].buffer.type = WGPUBufferBindingType_Uniform;
@@ -2955,7 +2958,7 @@ struct Stats {
     std::uint64_t fallbacks = 0, stencil_preps = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
-    std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the partial frame masks the painter keeps, by setup
+    std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the setups the painter keeps, by reason and registers
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> kinds;  // PS2_GPU_HW_LOG=1: what the card draws (target, depth use, texture, blend), batches and shapes
 };
 
@@ -4026,10 +4029,11 @@ int live_route(const std::uint32_t *s) {
     g_route_waits = false;
     if (!l.ok) {
         ++LV.st.refused[l.why];
-        static const bool mask_log = os::env("PS2_GPU_HW_MASK_LOG") == "1";  // measuring aid: which partial frame masks the painter keeps
-        if (mask_log && std::strcmp(l.why, "partial frame mask") == 0) {
-            char key[160];
-            std::snprintf(key, sizeof key, "fbmsk %08x fpsm %02x fbp %u fbw %u flags %04x modes %08x tpsm %02x tbp %u", s[4], s[3], s[1], s[2], s[0] & 0xFFFFu, s[7], s[14], s[12]);
+        static const bool mask_log = os::env("PS2_GPU_HW_MASK_LOG") == "1";  // measuring aid: which setups the painter keeps, by reason and registers
+        if (mask_log) {
+            char key[200];
+            std::snprintf(key, sizeof key, "%s: fbmsk %08x fpsm %02x fbp %u fbw %u flags %04x modes %08x tpsm %02x tbp %u tw %u th %u", l.why, s[4], s[3], s[1], s[2], s[0] & 0xFFFFu, s[7], s[14], s[12],
+                          s[15] & 0xFFu, s[15] >> 8);
             ++LV.st.mask_keys[key];
         }
         return 0;
@@ -4980,7 +4984,7 @@ void live_stats() {
     std::fprintf(stderr, "[hw-live] palette record: %llu palette loads (%llu from the memo), %llu with every entry known; %llu shapes of refinable setups looked at, %llu proved to pass the alpha test (one pass, no check)\n", static_cast<unsigned long long>(pal::n_loads),
                  static_cast<unsigned long long>(pal::n_memo_hits), static_cast<unsigned long long>(pal::n_loads_known), static_cast<unsigned long long>(pal::n_shapes_tried), static_cast<unsigned long long>(pal::n_shapes_pass));
     for (const auto &kv : s.kinds) std::fprintf(stderr, "[hw-live] card draws %llu batches (%llu shapes): %s\n", static_cast<unsigned long long>(kv.second.first), static_cast<unsigned long long>(kv.second.second), kv.first.c_str());
-    for (const auto &kv : s.mask_keys) std::fprintf(stderr, "[hw-live] partial mask: %s (%llu routes)\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second));
+    for (const auto &kv : s.mask_keys) std::fprintf(stderr, "[hw-live] painter keeps %s (%llu routes)\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second));
     for (const auto &kv : s.refused) std::fprintf(stderr, "[hw-live] painter keeps: %s (%llu setups)\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second));
 }
 
