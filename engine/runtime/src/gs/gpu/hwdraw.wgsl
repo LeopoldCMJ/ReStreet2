@@ -73,7 +73,8 @@ override DEPTH_ONLY: bool = false;
 override AMASK: bool = false;  // a partial mask of the alpha byte (hwdraw.cpp Look::amask): the kept bits (setup word 44) come from the target's shadow copy, bound as src_tex
 override ATEST: bool = true;  // the alpha test is compiled in (hwdraw.cpp Look::atest); off: no discard, hidden pixels can be rejected before shading
 override TEX: u32 = 0u;  // the texture paths compiled in (hwdraw.cpp Look::tex): 0 all, 1 none (the pipeline's shapes are untextured), 2 a kept decoded copy only,
-                         // 4 graphics memory only, 5 a 32-bit picture on the card read through its memory layout (src_tex; raw_axes_pic)
+                         // 3 a picture the card holds (src_tex; past its edge from memory), 4 graphics memory only, 5 a 32-bit picture on the card read
+                         // through its memory layout (src_tex; raw_axes_pic)
 override SCENE: u32 = 0u;  // the scene pass of the game's full-screen tint (gs.wgsl SCENE, PS2_SCENE): 1 colour and dither, 2 glow; only in that sprite's pipeline
 override FINE: u32 = 7u;  // PS2_GPU_HW_FINE=<bits> (an A/B aid): 1 own sample, 2 bilinear between samples of drawn pictures, 4 sprite sampling; 0 as before 80d404e  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
@@ -573,7 +574,7 @@ fn shade(in: VOut) -> Shaded {
         let maxv = in.w1.w >> 16u;
         let sw = i32(1u << tw);
         let sh = i32(1u << th);
-        let from_target = TEX != 2u && TEX != 4u && TEX != 5u && DIRECT && (in.w2.z & 1u) != 0u;
+        let from_target = TEX == 3u || (TEX != 2u && TEX != 4u && TEX != 5u && DIRECT && (in.w2.z & 1u) != 0u);
         // a kept decoded copy of an uploaded texture (gpu.cpp plan_card_decodes): one read per tap instead of the table, the word and the palette,
         // and none of the texture's format words
         let cached = TEX == 2u || (TEX != 4u && TEX != 5u && DIRECT && !from_target && dec != 0xFFFFFFFFu);

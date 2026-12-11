@@ -282,7 +282,8 @@ bool g_cache = false;  // PS2_GPU_HW_CACHE=1: decoded textures stay between repl
 std::vector<hwcache::Request> g_dec_req;  // per entry of the plan's params that is a decode: what to ask the cache
 bool g_direct = false;  // PS2_GPU_HW_DIRECT=1: the fragment shader reads the textures from graphics memory, no decode step
 bool g_tex_paths = os::env("PS2_GPU_HW_TEX_PATHS") != "0";
-double g_tex_px[8] = {};  // PS2_GPU_HW_TEX_STAT: 0 unused, 1 untextured, 2 kept copy, 3 card picture inside, 4 card picture with edge (general), 5 drawn at the scale from memory, 6 kept copy but fine/scene, 7 memory
+double g_tex_px[12] = {};  // (10: TEX 2 pixels with no place in the texture array, 11: of those, textures narrower than 64 and taller than 64)
+std::uint64_t g_narrow_refused = 0;  // PS2_GPU_HW_TEX_STAT: pixels by Look::tex 1-5, then TEX 0 by why: 6 card picture, 7 drawn at the scale from memory, 8 kept copy but fine/scene, 9 memory
 // Partial masks of the alpha byte on the card (Look::amask); PS2_GPU_HW_AMASK=0: the painter draws them. gpu.cpp cuts batches between such shapes and others (a shape of another
 // set-up could write the kept bits after the shadow copy was made: FIFA Street 2 fills its kit buffers with a tile, then adds the kit sprite).
 bool g_amask = os::env("PS2_GPU_HW_AMASK") != "0";  // pipelines per texture path (Look::tex); 0: every pipeline has them all
@@ -528,7 +529,8 @@ struct Look {
     bool atest = true;       // the alpha test is compiled into the pipeline (hwdraw.wgsl ATEST): off for setups whose test cannot fail, so the shader has no
                              // discard and the card can reject hidden pixels before shading them
     std::uint32_t tex = 0;   // the texture path compiled into the pipeline (hwdraw.wgsl TEX; set per batch): 0 all, 1 none (untextured), 2 a kept decoded copy only,
-                             // 4 graphics memory only (no picture on the card, no kept copy, no filter between samples)
+                             // 3 a picture the card holds (src_tex; past its edge from memory), 4 graphics memory only (no picture on the card, no kept copy,
+                             // no filter between samples), 5 a 32-bit card picture through its memory layout
     bool operator==(const Look &o) const {
         return fine == o.fine && scene == o.scene && tex == o.tex && atest == o.atest && amask == o.amask && ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant && date == o.date && date_mark == o.date_mark;
     }
@@ -3345,48 +3347,115 @@ void load_pipeline_keys() {
 }  // namespace live
 
 namespace live {
-// ---- The kept decoded textures as a texture array (PS2_GPU_HW_ATLAS=<layers of 1024 x 1024>, default 16; 0: off). The draw shader of the kept-copy
+// ---- The kept decoded textures as a texture array (PS2_GPU_HW_ATLAS=<layers of 1024 x 1024>, default 32; 0: off). The draw shader of the kept-copy
 // pipelines (TEX 2) samples it with the card's own bilinear filter where all four taps lie inside the texture, and reads single texels from it elsewhere,
 // instead of four reads of gpu.cpp's decoded buffer and a blend in the shader. The filter's weights have the card's precision (about 1/256 on Intel), so a
-// filtered texel may differ by a level from the shader's blend. Each layer holds textures of one size in a grid; a place belongs to one kept copy of gpu.cpp
+// filtered texel may differ by a level from the shader's blend. Places are power-of-two rectangles of a two-dimensional buddy allocator; a place belongs to one kept copy of gpu.cpp
 // (by its offset in the decoded buffer) from atlas_fill to atlas_drop, and its texels are copied from the decoded buffer at that point of the command stream.
 struct Atlas {
     WGPUTexture tex = nullptr;
-    struct Layer {
-        int tw = -1, th = -1;
-        std::uint32_t used = 0;
-        std::vector<std::uint32_t> free;
+    // A two-dimensional buddy allocator per layer: a node is a power-of-two rectangle; taking a smaller one splits it in halves along the side that is
+    // too long, freeing merges two free halves back. Any size goes in any layer.
+    struct Node {
+        std::int32_t parent = -1, child[2] = {-1, -1};
+        std::uint16_t x = 0, y = 0;
+        std::uint8_t lw = 10, lh = 10, layer = 0, state = 0;  // state: 0 free leaf, 1 used leaf, 2 split, 3 unused slot
+        std::uint32_t gen = 0;  // bumped whenever it becomes a free leaf: a free-list entry of another generation is stale
     };
-    std::vector<Layer> layers;
-    std::unordered_map<std::uint32_t, std::uint32_t> at;  // kept offset -> place: layer << 20 | y << 10 | x
+    std::vector<Node> nodes;
+    std::vector<std::int32_t> spare;              // unused node slots
+    std::vector<std::uint64_t> free_of[11][11];   // free leaves by log width, log height: node | generation << 32 (stale entries skipped)
+    std::vector<std::int32_t> roots;
+    std::unordered_map<std::uint32_t, std::int32_t> at;  // kept offset -> node
     std::uint64_t placed = 0, refused = 0, dropped = 0;
 } AT;
 constexpr std::uint32_t kAtlasSide = 1024;
 
+std::uint32_t atlas_loc_of(const Atlas::Node &n) { return static_cast<std::uint32_t>(n.layer) << 20 | static_cast<std::uint32_t>(n.y) << 10 | n.x; }
+
 std::uint32_t atlas_loc(std::uint32_t offset) {
     if (!AT.tex || offset == 0xFFFFFFFFu) return 0xFFFFFFFFu;
     const auto it = AT.at.find(offset);
-    return it == AT.at.end() ? 0xFFFFFFFFu : it->second;
+    return it == AT.at.end() ? 0xFFFFFFFFu : atlas_loc_of(AT.nodes[it->second]);
 }
 
-std::uint32_t atlas_take(int tw, int th) {
-    Atlas::Layer *pick = nullptr;
-    std::uint32_t li = 0;
-    for (std::uint32_t i = 0; i < AT.layers.size() && !pick; ++i)
-        if (AT.layers[i].tw == tw && AT.layers[i].th == th && !AT.layers[i].free.empty()) pick = &AT.layers[i], li = i;
-    for (std::uint32_t i = 0; i < AT.layers.size() && !pick; ++i)
-        if (AT.layers[i].tw < 0) {
-            pick = &AT.layers[i], li = i;
-            pick->tw = tw, pick->th = th;
-            pick->free.clear();
-            for (std::uint32_t y = (kAtlasSide >> th); y-- > 0;)
-                for (std::uint32_t x = (kAtlasSide >> tw); x-- > 0;) pick->free.push_back(li << 20 | (y << th) << 10 | (x << tw));
+std::int32_t atlas_node() {
+    if (!AT.spare.empty()) {
+        const std::int32_t i = AT.spare.back();
+        AT.spare.pop_back();
+        const std::uint32_t gen = AT.nodes[i].gen;
+        AT.nodes[i] = Atlas::Node();
+        AT.nodes[i].gen = gen;
+        return i;
+    }
+    AT.nodes.emplace_back();
+    return static_cast<std::int32_t>(AT.nodes.size() - 1);
+}
+
+void atlas_free_leaf(std::int32_t i) {
+    Atlas::Node &n = AT.nodes[i];
+    n.state = 0;
+    ++n.gen;
+    AT.free_of[n.lw][n.lh].push_back(static_cast<std::uint64_t>(i) | static_cast<std::uint64_t>(n.gen) << 32);
+}
+bool atlas_entry_live(std::uint64_t e) {
+    const Atlas::Node &n = AT.nodes[static_cast<std::uint32_t>(e)];
+    return n.state == 0 && n.gen == static_cast<std::uint32_t>(e >> 32);
+}
+
+void atlas_init(std::uint32_t layers) {
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        const std::int32_t r = atlas_node();
+        AT.nodes[r].layer = static_cast<std::uint8_t>(l);
+        AT.roots.push_back(r);
+        atlas_free_leaf(r);
+    }
+}
+
+// a free leaf of at least 2^a x 2^b, split down to exactly that; -1: none
+std::int32_t atlas_take(int a, int b) {
+    std::int32_t pick = -1;
+    int best = 99;
+    for (int lw = a; lw <= 10; ++lw)
+        for (int lh = b; lh <= 10; ++lh) {
+            if (lw + lh >= best) continue;
+            auto &list = AT.free_of[lw][lh];
+            while (!list.empty() && !atlas_entry_live(list.back())) list.pop_back();  // (stale: taken, merged or reused since)
+            if (!list.empty()) pick = static_cast<std::int32_t>(static_cast<std::uint32_t>(list.back())), best = lw + lh;
         }
-    if (!pick) return 0xFFFFFFFFu;
-    const std::uint32_t loc = pick->free.back();
-    pick->free.pop_back();
-    ++pick->used;
-    return loc;
+    if (pick < 0) return -1;
+    auto &list = AT.free_of[AT.nodes[pick].lw][AT.nodes[pick].lh];
+    list.pop_back();
+    while (AT.nodes[pick].lw > a || AT.nodes[pick].lh > b) {
+        Atlas::Node n = AT.nodes[pick];
+        const bool across = n.lw > a && (n.lw >= n.lh || n.lh == b);  // halve the width, else the height
+        std::int32_t c[2];
+        for (int k = 0; k < 2; ++k) {
+            c[k] = atlas_node();
+            Atlas::Node &m = AT.nodes[c[k]];
+            m.parent = pick, m.layer = n.layer;
+            m.lw = static_cast<std::uint8_t>(across ? n.lw - 1 : n.lw), m.lh = static_cast<std::uint8_t>(across ? n.lh : n.lh - 1);
+            m.x = static_cast<std::uint16_t>(n.x + (across && k ? 1u << (n.lw - 1) : 0u));
+            m.y = static_cast<std::uint16_t>(n.y + (!across && k ? 1u << (n.lh - 1) : 0u));
+        }
+        AT.nodes[pick].state = 2, AT.nodes[pick].child[0] = c[0], AT.nodes[pick].child[1] = c[1];
+        atlas_free_leaf(c[1]);
+        pick = c[0];
+    }
+    AT.nodes[pick].state = 1;
+    return pick;
+}
+
+void atlas_release(std::int32_t i) {
+    atlas_free_leaf(i);
+    for (std::int32_t p = AT.nodes[i].parent; p >= 0; p = AT.nodes[p].parent) {  // two free halves make their parent free again
+        const std::int32_t c0 = AT.nodes[p].child[0], c1 = AT.nodes[p].child[1];
+        if (AT.nodes[c0].state != 0 || AT.nodes[c1].state != 0) break;
+        AT.nodes[c0].state = AT.nodes[c1].state = 3;  // (stale in their free lists)
+        AT.spare.push_back(c0), AT.spare.push_back(c1);
+        AT.nodes[p].child[0] = AT.nodes[p].child[1] = -1;
+        atlas_free_leaf(p);
+    }
 }
 
 
@@ -4012,7 +4081,8 @@ bool batch(const LiveBatch &b) {
             // (the filter between samples, Look::fine, only counts with PS2_GPU_HW_FINE bit 2: the Graphics page's Upscaled detail)
             static const bool fine_on = os::env("PS2_GPU_HW_FINE").empty() || (std::atoi(os::env("PS2_GPU_HW_FINE").c_str()) & 2);
             const bool fine = looks[i].fine && fine_on;
-            looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : (w[41] & 16u) ? 5u : w[24] != 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 2u
+            looks[i].tex = alts[i].tex = !(w[0] & 2u) ? 1u : (w[41] & 16u) ? 5u : (w[41] & 1u) && !fine && !looks[i].scene ? 3u
+                                        : w[24] != 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 2u
                                         : w[24] == 0xFFFFFFFFu && !(w[41] & 1u) && !fine && !looks[i].scene ? 4u : 0u;
         }
         if (static const bool tex_stat = os::env("PS2_GPU_HW_TEX_STAT") == "1"; tex_stat) {  // pixels of the shapes by texture path (0 split by why), printed at the end
@@ -4022,8 +4092,12 @@ bool batch(const LiveBatch &b) {
                 if (rk[0] == i) px += static_cast<double>((rk[3] & 0xFFFFu) - (rk[2] & 0xFFFFu) + 1) * static_cast<double>((rk[3] >> 16) - (rk[2] >> 16) + 1);
             }
             const std::uint32_t t = looks[i].tex;
-            const int slot = t != 0 ? static_cast<int>(t) : (w[41] & 1u) ? 4 : (w[41] & 4u) ? 5 : w[24] != 0xFFFFFFFFu ? 6 : 7;
+            const int slot = t != 0 ? static_cast<int>(t) : (w[41] & 1u) ? 6 : (w[41] & 4u) ? 7 : w[24] != 0xFFFFFFFFu ? 8 : 9;
             g_tex_px[slot] += px;
+            if (t == 2 && w[43] == 0xFFFFFFFFu) {
+                g_tex_px[10] += px;
+                if ((w[15] & 0xFFu) < 6 && (w[15] >> 8) > 6) g_tex_px[11] += px;
+            }
         }
         if (w[42]) ++g_filter_pick_setups;
     }
@@ -4220,22 +4294,18 @@ void live_position(std::uint32_t commands) { live::LV.at = commands; }
 void atlas_fill(std::uint32_t offset, std::uint32_t tw, std::uint32_t th) {
     using namespace live;
     if (!AT.tex || tw > 10 || th > 10 || AT.at.count(offset)) return;
-    if (tw < 6 && th > 6) {  // narrow rows are copied one by one: not for tall narrow textures
+    const std::int32_t node = atlas_take(static_cast<int>(tw), static_cast<int>(th));
+    if (node < 0) {
         ++AT.refused;
         return;
     }
-    const std::uint32_t loc = atlas_take(static_cast<int>(tw), static_cast<int>(th));
-    if (loc == 0xFFFFFFFFu) {
-        ++AT.refused;
-        return;
-    }
-    AT.at[offset] = loc;
+    AT.at[offset] = node;
     ++AT.placed;
     LOp op;
     op.kind = LOp::AtlasCopy;
     op.after = LV.at;
     op.param = offset;
-    op.x = loc;
+    op.x = atlas_loc_of(AT.nodes[node]);
     op.y = tw | th << 8;
     LV.ops.push_back(op);
 }
@@ -4250,9 +4320,7 @@ void atlas_drop(std::uint32_t offset) {
     using namespace live;
     const auto it = AT.at.find(offset);
     if (it == AT.at.end()) return;
-    Atlas::Layer &l = AT.layers[it->second >> 20];
-    l.free.push_back(it->second);
-    if (--l.used == 0) l.tw = l.th = -1, l.free.clear();
+    atlas_release(it->second);
     AT.at.erase(it);
     ++AT.dropped;
 }
@@ -5277,11 +5345,19 @@ void live_stats() {
     std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu; pictures dropped, not written back, under a writer that overwrote them whole: %llu colour, %llu depth; cut by rows: %llu\n",
                  static_cast<unsigned long long>(live::LV.st.fed_layout), static_cast<unsigned long long>(live::LV.st.dropped_colour), static_cast<unsigned long long>(live::LV.st.dropped_depth),
                  static_cast<unsigned long long>(live::LV.st.trimmed_colour));
+    {
+        std::uint32_t used_layers = 0;
+        for (const std::int32_t r : live::AT.roots) used_layers += live::AT.nodes[r].state != 0;
+        std::fprintf(stderr, "[hw-live] texture array: %llu placed, %llu refused, %llu dropped; %u of %zu layers in use at the end\n", static_cast<unsigned long long>(live::AT.placed),
+                     static_cast<unsigned long long>(live::AT.refused), static_cast<unsigned long long>(live::AT.dropped), used_layers, live::AT.roots.size());
+    }
     if (os::env("PS2_GPU_HW_TEX_STAT") == "1") {
-        static const char *const kN[8] = {"-", "untextured", "kept copy (TEX 2)", "card picture inside (TEX 3)", "card picture + edge (TEX 0)", "drawn at scale, memory (TEX 0)", "kept, fine/scene (TEX 0)", "memory (TEX 0)"};
+        static const char *const kN[10] = {"-", "untextured (TEX 1)", "kept copy (TEX 2)", "card picture (TEX 3)", "memory only (TEX 4)", "picture by layout (TEX 5)", "card picture (TEX 0)",
+                                           "drawn at scale, memory (TEX 0)", "kept, fine/scene (TEX 0)", "memory (TEX 0)"};
         double all = 0;
-        for (double v : g_tex_px) all += v;
-        for (int k = 1; k < 8; ++k) std::fprintf(stderr, "[hw-live] pixels %-32s %6.2f %%\n", kN[k], all > 0 ? 100.0 * g_tex_px[k] / all : 0.0);
+        for (int k = 0; k < 10; ++k) all += g_tex_px[k];
+        for (int k = 1; k < 10; ++k) std::fprintf(stderr, "[hw-live] pixels %-32s %6.2f %%\n", kN[k], all > 0 ? 100.0 * g_tex_px[k] / all : 0.0);
+        std::fprintf(stderr, "[hw-live] pixels of TEX 2 with no place in the texture array %6.2f %% (narrow and tall %6.2f %%)\n", all > 0 ? 100.0 * g_tex_px[10] / all : 0.0, all > 0 ? 100.0 * g_tex_px[11] / all : 0.0);
     }
     using namespace live;
     if (!LV.on) return;
@@ -5440,7 +5516,7 @@ bool live_init(Context &ctx) {
         std::fprintf(stderr, "[hw-live] the card path could not be set up: the painter draws everything\n");
         return false;
     }
-    if (const int layers = os::env("PS2_GPU_HW_ATLAS").empty() ? 16 : std::atoi(os::env("PS2_GPU_HW_ATLAS").c_str()); layers > 0 && ctx.decoded) {  // live::Atlas
+    if (const int layers = os::env("PS2_GPU_HW_ATLAS").empty() ? 32 : std::atoi(os::env("PS2_GPU_HW_ATLAS").c_str()); layers > 0 && ctx.decoded) {  // live::Atlas
         WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
         td.dimension = WGPUTextureDimension_2D;
         td.size = {kAtlasSide, kAtlasSide, static_cast<std::uint32_t>(std::min(layers, 63))};
@@ -5453,7 +5529,7 @@ bool live_init(Context &ctx) {
         vd.dimension = WGPUTextureViewDimension_2DArray;
         vd.arrayLayerCount = td.size.depthOrArrayLayers;
         g_gpu.atlas_view = wgpuTextureCreateView(AT.tex, &vd);
-        AT.layers.assign(td.size.depthOrArrayLayers, Atlas::Layer());
+        atlas_init(td.size.depthOrArrayLayers);
     }
     // the depth load: a full-screen triangle writes the depth the memory holds
     {
