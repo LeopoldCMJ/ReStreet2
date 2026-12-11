@@ -106,6 +106,16 @@ void live_shape(int look, const std::uint32_t *setup, const std::uint32_t *rec, 
 bool live_batch(const LiveBatch &b);           // the batch is drawn by the card (false: nothing was done, the painter takes it)
 void live_painter(const LiveBatch &b);         // the painter draws this batch: write back what it reads, mark what it writes
 void live_reader(std::uint64_t lo, std::uint64_t hi);  // someone reads graphics memory [lo, hi) at this point of the command stream
+// What a compute command of the painter's stream touches (hwdraw.cpp live_defer): pages of graphics memory it reads and writes, and the words of the decoded
+// buffer it writes [dlo, dhi). A barrier (the default: raster, display, anything not described) is never moved past.
+struct Foot {
+    std::bitset<512> reads, writes;
+    std::uint32_t dlo = 0, dhi = 0;
+    bool barrier = true;
+};
+// Before a submit's card work is encoded: each card op is moved later in the command stream, past the painter's commands it does not conflict with (never past
+// another card op), so card batches that the uploads and palette loads of the next objects used to cut apart share one render pass. `foot` has one entry per command.
+void live_defer(const std::vector<Foot> &foot);
 void live_writer(std::uint64_t lo, std::uint64_t hi, const std::bitset<512> *whole = nullptr);  // someone overwrites graphics memory [lo, hi) here; `whole`: the pages
                                                                                                 // it overwrites every byte of (a picture whose newer part lies only there is dropped, not written back)
 bool live_display(const LiveDisplay &d, const std::uint32_t *params, std::uint32_t count);  // the picture comes from a target (the display op is queued); false: the old way

@@ -2995,13 +2995,18 @@ struct LOp {
     Gen *src = nullptr;       // Draw: the picture the shapes marked in setup word 41 sample (g itself: its shadow copy), or none
     std::uint32_t param = 0, x = 0, y = 0, run_first = 0, run_count = 0;
     std::uint32_t rect[4] = {};  // LoadZ, Copy, Stencil: x, y, width, height
+    // what it touches, for live_defer: pages of graphics memory read and written, ranges of the decoded buffer read, the range it writes; a barrier is never moved
+    bool barrier = true;
+    Pg mem_reads, mem_writes;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> dec_reads;
+    std::uint32_t dlo = 0, dhi = 0;
 };
 
 struct Stats {
     std::uint64_t card_batches = 0, card_shapes = 0, painter_batches = 0, painter_shapes = 0, runs = 0, draws = 0;
     std::uint64_t loads = 0, load_px = 0, stores = 0, store_px = 0, store_zs = 0, load_zs = 0, growths = 0, evictions = 0, display_card = 0, display_memory = 0, state_drops = 0;
     std::uint64_t by_reader = 0, by_writer = 0, by_overlap = 0, by_read = 0, by_load = 0, by_grow = 0, by_painter = 0, by_eager = 0, by_other = 0;
-    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0, fed_layout = 0, dropped_colour = 0, dropped_depth = 0, trimmed_colour = 0;
+    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0, fed_layout = 0, dropped_colour = 0, dropped_depth = 0, trimmed_colour = 0, deferred = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
     std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the setups the painter keeps, by reason and registers
@@ -3072,6 +3077,9 @@ Rect clipped(const Gen &g, const Rect &r) {
 
 void sync_op(LOp::Kind kind, Tgt &t, const Rect &d) {
     LOp &o = push_op(kind, t.g.get());
+    o.barrier = false;
+    const bool z = kind == LOp::LoadZ || kind == LOp::StoreZ;
+    pages_of(z ? t.zbp : t.fbp, t.fbw, z ? t.zpsm : t.fpsm, d.x0, d.y0, d.x1, d.y1, (kind == LOp::Load || kind == LOp::LoadZ) ? o.mem_reads : o.mem_writes);
     o.param = add_p({sync_rec(t) * kHwSetup, static_cast<std::uint32_t>(d.x0), static_cast<std::uint32_t>(d.y0), static_cast<std::uint32_t>(d.x1 - d.x0 + 1), static_cast<std::uint32_t>(d.y1 - d.y0 + 1)});
     const int S = static_cast<int>(g_gpu.ctx->scale);  // one invocation per sample
     o.x = static_cast<std::uint32_t>(((d.x1 - d.x0 + 1) * S + 7) / 8);
@@ -4040,6 +4048,8 @@ bool batch(const LiveBatch &b) {
     const std::uint32_t base = static_cast<std::uint32_t>(LV.setups.size() / kHwSetup);
     LV.setups.resize(LV.setups.size() + static_cast<std::size_t>(nset) * kHwSetup, 0);
     g_pictures_done.clear();
+    Pg batch_mem_reads;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> batch_dec_reads;
     for (std::uint32_t i = 0; i < nset; ++i) {
         std::uint32_t *w = LV.setups.data() + static_cast<std::size_t>(base + i) * kHwSetup;
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
@@ -4056,6 +4066,9 @@ bool batch(const LiveBatch &b) {
                 if (std::find(g_pictures_done.begin(), g_pictures_done.end(), off) == g_pictures_done.end()) {
                     const std::uint32_t S = kscaled ? g_gpu.ctx->scale : 1u, words = (1u << (tw + th)) * S * S, groups = (words + 63) / 64;
                     LOp &d = push_op(LOp::Decode, nullptr);
+                    d.barrier = false;
+                    pages_of(w[12], w[13], w[14], 0, 0, static_cast<int>(1u << tw) - 1, static_cast<int>(1u << th) - 1, d.mem_reads);
+                    d.dlo = off, d.dhi = off + words;
                     d.param = add_p({(base + i) * kHwSetup, off, words});
                     d.x = std::min(groups, 1024u);
                     d.y = (groups + 1023) / 1024;
@@ -4097,6 +4110,15 @@ bool batch(const LiveBatch &b) {
             if (t == 2 && w[43] == 0xFFFFFFFFu) {
                 g_tex_px[10] += px;
                 if ((w[15] & 0xFFu) < 6 && (w[15] >> 8) > 6) g_tex_px[11] += px;
+            }
+        }
+        if (w[0] & 2u) {  // what the batch's draws read (live_defer): a kept copy's words, else the texture's pages of memory (also for a picture's edge)
+            const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+            if (looks[i].tex == 2u && w[24] != 0xFFFFFFFFu) {
+                const std::uint32_t S = (w[41] & 8u) ? g_gpu.ctx->scale : 1u;
+                batch_dec_reads.emplace_back(w[24], w[24] + (1u << (tw + th)) * S * S);
+            } else {
+                pages_of(w[12], w[13], w[14], 0, 0, static_cast<int>(1u << tw) - 1, static_cast<int>(1u << th) - 1, batch_mem_reads);
             }
         }
         if (w[42]) ++g_filter_pick_setups;
@@ -4243,6 +4265,7 @@ bool batch(const LiveBatch &b) {
             make_shadow(G);
             if (!c.empty()) {
                 LOp &cp = push_op(LOp::Copy, &G);
+                cp.barrier = false;
                 cp.rect[0] = static_cast<std::uint32_t>(c.x0), cp.rect[1] = static_cast<std::uint32_t>(c.y0), cp.rect[2] = static_cast<std::uint32_t>(c.x1 - c.x0 + 1), cp.rect[3] = static_cast<std::uint32_t>(c.y1 - c.y0 + 1);
             }
             ++LV.st.fed_self;
@@ -4257,13 +4280,22 @@ bool batch(const LiveBatch &b) {
             if (!c.empty()) {
                 make_shadow(G);
                 LOp &cp = push_op(LOp::Copy, &G);
+                cp.barrier = false;
                 cp.rect[0] = static_cast<std::uint32_t>(c.x0), cp.rect[1] = static_cast<std::uint32_t>(c.y0), cp.rect[2] = static_cast<std::uint32_t>(c.x1 - c.x0 + 1), cp.rect[3] = static_cast<std::uint32_t>(c.y1 - c.y0 + 1);
                 LOp &st = push_op(LOp::Stencil, &G);
+                st.barrier = false;
                 std::memcpy(st.rect, cp.rect, sizeof st.rect);
                 ++LV.st.stencil_preps;
             }
         }
+        bool scene_batch = false;  // the scene pass reads the frame it tints: its ops keep their place (moved later, the 2x match differed by a level or two in a few pixels)
+        for (std::uint32_t ri = run_first; ri < run_first + run_count && !scene_batch; ++ri) scene_batch = LV.runs[ri].look.scene != 0;
+        if (scene_batch)
+            for (std::size_t k = LV.ops.size(); k-- > 0 && LV.ops[k].after == LV.at && (LV.ops[k].kind == LOp::Copy || LV.ops[k].kind == LOp::Stencil);) LV.ops[k].barrier = true;
         LOp &o = push_op(LOp::Draw, &G);
+        o.barrier = scene_batch;
+        o.mem_reads = batch_mem_reads;
+        o.dec_reads = batch_dec_reads;
         o.src = S ? S->g.get() : amask_batch ? &G : nullptr;
         o.run_first = run_first;
         o.run_count = run_count;
@@ -4291,6 +4323,39 @@ bool batch(const LiveBatch &b) {
 bool live_on() { return live::LV.on; }
 void live_position(std::uint32_t commands) { live::LV.at = commands; }
 
+void live_defer(const std::vector<Foot> &foot) {
+    using namespace live;
+    static const bool on = os::env("PS2_GPU_HW_DEFER") != "0";
+    if (!on || LV.cursor != 0 || LV.ops.empty()) return;
+    const auto overlaps = [](std::uint32_t a0, std::uint32_t a1, std::uint32_t b0, std::uint32_t b1) { return a0 < b1 && b0 < a1; };
+    const auto conflict = [&](const LOp &o, const Foot &f) {
+        if (f.barrier) return true;
+        if ((o.mem_reads & f.writes).any() || (o.mem_writes & (f.reads | f.writes)).any()) return true;
+        if (f.dhi > f.dlo) {
+            if (o.dhi > o.dlo && overlaps(o.dlo, o.dhi, f.dlo, f.dhi)) return true;
+            for (const auto &r : o.dec_reads)
+                if (overlaps(r.first, r.second, f.dlo, f.dhi)) return true;
+        }
+        return false;
+    };
+    std::uint32_t limit = static_cast<std::uint32_t>(foot.size());
+    std::uint64_t moved = 0;
+    for (std::size_t k = LV.ops.size(); k-- > 0;) {
+        LOp &o = LV.ops[k];
+        if (o.after > limit) o.after = limit;  // (an op past the last command stays there)
+        if (o.barrier) {
+            limit = o.after;
+            continue;
+        }
+        std::uint32_t pos = o.after;
+        while (pos < limit && !conflict(o, foot[pos])) ++pos;
+        if (pos != o.after) ++moved;
+        o.after = pos;
+        limit = pos;
+    }
+    LV.st.deferred += moved;
+}
+
 void atlas_fill(std::uint32_t offset, std::uint32_t tw, std::uint32_t th) {
     using namespace live;
     if (!AT.tex || tw > 10 || th > 10 || AT.at.count(offset)) return;
@@ -4304,6 +4369,8 @@ void atlas_fill(std::uint32_t offset, std::uint32_t tw, std::uint32_t th) {
     LOp op;
     op.kind = LOp::AtlasCopy;
     op.after = LV.at;
+    op.barrier = false;
+    op.dec_reads.emplace_back(offset, offset + (1u << (tw + th)));
     op.param = offset;
     op.x = atlas_loc_of(AT.nodes[node]);
     op.y = tw | th << 8;
@@ -5342,9 +5409,9 @@ void live_submitted(bool handed) {
 }
 
 void live_stats() {
-    std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu; pictures dropped, not written back, under a writer that overwrote them whole: %llu colour, %llu depth; cut by rows: %llu\n",
+    std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu; pictures dropped, not written back, under a writer that overwrote them whole: %llu colour, %llu depth; cut by rows: %llu; card ops moved later: %llu\n",
                  static_cast<unsigned long long>(live::LV.st.fed_layout), static_cast<unsigned long long>(live::LV.st.dropped_colour), static_cast<unsigned long long>(live::LV.st.dropped_depth),
-                 static_cast<unsigned long long>(live::LV.st.trimmed_colour));
+                 static_cast<unsigned long long>(live::LV.st.trimmed_colour), static_cast<unsigned long long>(live::LV.st.deferred));
     {
         std::uint32_t used_layers = 0;
         for (const std::int32_t r : live::AT.roots) used_layers += live::AT.nodes[r].state != 0;
@@ -5649,6 +5716,7 @@ void run(Context &, std::vector<Sub> &, unsigned, void (*)(), void (*)(const cha
 bool live_init(Context &) { return false; }
 bool live_on() { return false; }
 void live_position(std::uint32_t) {}
+void live_defer(const std::vector<Foot> &) {}
 void atlas_fill(std::uint32_t, std::uint32_t, std::uint32_t) {}
 void atlas_drop(std::uint32_t) {}
 std::vector<std::uint32_t> pictures_skipped() { return {}; }

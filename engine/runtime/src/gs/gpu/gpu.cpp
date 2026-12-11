@@ -77,6 +77,10 @@ constexpr std::uint32_t kDecodePrims = 64;
 Mode g_mode = Mode::off;
 bool g_live = false;  // PS2_GPU_HW=1 (experimental, off by default; see the top of hwdraw.cpp): the plain shapes go through the card path
 std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
+std::vector<hw::Foot> g_foot;  // footprints of the submit's commands that are not barriers (hw::live_defer), by command index; resized with the commands at submit
+void note_foot(const hw::Foot &f);
+struct Range;
+hw::Foot range_foot(const Range &r, bool write);
 std::uint64_t g_mip_setups = 0, g_mip_shapes = 0, g_filter_setups = 0, g_filter_shapes = 0;  // the mipmaps line of stats(): setups and shapes that read levels above 0 / only pick the filter per pixel
 
 WGPUInstance g_instance = nullptr;
@@ -2871,6 +2875,14 @@ Kept_ kept_assign(std::uint32_t *w, std::uint32_t i, std::uint64_t ident, const 
     return Kept_::assigned;
 }
 
+// A decode reads its texture's memory and writes its words of the decoded buffer
+hw::Foot decode_foot(const std::uint32_t *w, std::uint32_t offset, std::uint32_t words) {
+    const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+    hw::Foot f = range_foot(region(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1), false);
+    f.dlo = offset, f.dhi = offset + words;
+    return f;
+}
+
 void plan_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
     g_decodes.clear();
@@ -3080,7 +3092,10 @@ void plan_card_decodes(std::uint32_t prims) {
     }
     if (!g_decodes.empty()) {
         const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
-        for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+        for (const Decode &d : g_decodes) {
+            dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+            note_foot(decode_foot(b.setups.data() + d.setup * kSetupWords, d.offset, d.words));
+        }
     }
     // every kept copy the batch reads gets its place in the card's texture array (copied once, after its decode)
     hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
@@ -3345,7 +3360,10 @@ void flush_batch() {
     const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
     // The mipmap table only when a setup of the batch has one (the draw program then reads it for every setup; prm 9 is ~0 otherwise)
     const std::uint32_t mip_offset = b.any_mip && b.mips.size() / kMipWords == b.setups.size() / kSetupWords ? arena_append(b.mips.data(), b.mips.size() * 4) : 0xFFFFFFFFu;
-    for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+    for (const Decode &d : g_decodes) {
+            dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+            note_foot(decode_foot(b.setups.data() + d.setup * kSetupWords, d.offset, d.words));
+        }
     std::uint32_t tile_offset = 0;
     tiles::Lists lists;
     if (!job) {
@@ -3527,6 +3545,19 @@ void sort_pre() {
 
 // The pages of memory an upload record overwrites every byte of (hw::live_writer): its format writes whole words (not 24-bit or the upper-byte formats), its
 // base is on a page, and the page's pixels lie in the rows it writes whole.
+// The footprint of the command just pushed (hw::Foot): the card's work may be moved past it when they touch nothing in common.
+void note_foot(const hw::Foot &f) {
+    if (!g_live || g_commands.empty()) return;
+    if (g_foot.size() < g_commands.size()) g_foot.resize(g_commands.size());
+    g_foot[g_commands.size() - 1] = f;
+}
+hw::Foot range_foot(const Range &r, bool write) {
+    hw::Foot f;
+    f.barrier = false;
+    for (std::uint64_t at = r.lo & ~8191ull; at < r.hi; at += 8192) (write ? f.writes : f.reads).set((at >> 13) & 511u);
+    return f;
+}
+
 std::bitset<512> upload_whole_pages(const std::uint32_t *rec) {
     std::bitset<512> out;
     const std::uint32_t bp = rec[0], bw = rec[1], psm = rec[2], rrw = rec[5], done = rec[6], pixels = rec[7];
@@ -3608,7 +3639,14 @@ void emit_pre() {
                         squares += (bx1 - bx0 + 1) * (by1 - by0 + 1);
                         upload_stats(k, k + 1, mode == 3 ? 4 : static_cast<int>(mode));  // path 3 is the palette loads
                     }
-                    if (squares) g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, n, squares, mode})});
+                    if (squares) {
+                        g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, n, squares, mode})});
+                        hw::Foot f;
+                        f.barrier = false;
+                        for (std::size_t k = i; k < j; ++k)
+                            if (mode_of(k) == mode) f.writes |= range_foot(g_pre[k].range, true).writes;
+                        note_foot(f);
+                    }
                 }
                 i = j;
                 continue;
@@ -3639,6 +3677,15 @@ void emit_pre() {
         const std::size_t before = g_commands.size();
         if (clut) g_commands.push_back({kLoadClut, (count + 15) / 16, 1, push_params({offset, count})});  // one workgroup per 16 palette loads (CLUT_CHUNK in gs.wgsl)
         else dispatch_linear(kUpload, total, push_params({offset, count, total}));
+        if (g_commands.size() > before) {  // palette loads read memory (and write new palette slots, which no earlier draw reads); uploads write it
+            hw::Foot f;
+            f.barrier = false;
+            for (std::size_t k = i; k < j; ++k) {
+                const hw::Foot one = range_foot(g_pre[k].range, !clut);
+                f.reads |= one.reads, f.writes |= one.writes;
+            }
+            note_foot(f);
+        }
         if (g_bench.capturing && hw::enabled() && g_commands.size() > before) {
             Range both;
             for (std::size_t k = i; k < j; ++k) both.add(g_pre[k].range.lo, g_pre[k].range.hi);
@@ -4143,6 +4190,7 @@ void profile_submit(WGPUTextureView present_view) {
     }
     if (present_view) blit_check();
     g_commands.clear();
+    g_foot.clear();
     g_command_info.clear();
     ++g_serial;
     g_param_records.clear();
@@ -4246,6 +4294,10 @@ void submit(WGPUTextureView present_view = nullptr) {
     ensure_capacity();
     const bool card_work = g_live && hw::live_pending();
     if (card_work) hw::live_prepare();
+    if (card_work) {
+        g_foot.resize(g_commands.size());
+        hw::live_defer(g_foot);
+    }
     const bool pass_time = g_live && hw::pass_time_on();
     if (pass_time) hw::pass_time_harvest();
     if (ps2::hitch::on()) {
@@ -4437,6 +4489,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     }
     }
     g_commands.clear();
+    g_foot.clear();
     g_command_info.clear();
     ++g_serial;
     g_param_records.clear();
