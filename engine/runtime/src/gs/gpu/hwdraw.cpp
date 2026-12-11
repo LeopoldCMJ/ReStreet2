@@ -3000,13 +3000,14 @@ struct LOp {
     Pg mem_reads, mem_writes;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> dec_reads;
     std::uint32_t dlo = 0, dhi = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> atlas_reads;  // places of the texture array read: (place, log width | log height << 8)
 };
 
 struct Stats {
     std::uint64_t card_batches = 0, card_shapes = 0, painter_batches = 0, painter_shapes = 0, runs = 0, draws = 0;
     std::uint64_t loads = 0, load_px = 0, stores = 0, store_px = 0, store_zs = 0, load_zs = 0, growths = 0, evictions = 0, display_card = 0, display_memory = 0, state_drops = 0;
     std::uint64_t by_reader = 0, by_writer = 0, by_overlap = 0, by_read = 0, by_load = 0, by_grow = 0, by_painter = 0, by_eager = 0, by_other = 0;
-    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0, fed_layout = 0, dropped_colour = 0, dropped_depth = 0, trimmed_colour = 0, deferred = 0;
+    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0, fed_layout = 0, dropped_colour = 0, dropped_depth = 0, trimmed_colour = 0, deferred = 0, hoisted = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
     std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the setups the painter keeps, by reason and registers
@@ -3047,6 +3048,7 @@ std::uint32_t add_p(std::initializer_list<std::uint32_t> values) {
 }
 
 std::uint64_t g_before_draw[11] = {};  // PS2_GPU_HW_LOG=1: the op before each draw (kinds 0-5; 6-9: a draw, same/other picture, same/later point; 10: a copy)
+std::uint64_t g_merge_why[32] = {};  // PS2_GPU_HW_MERGE_STAT
 std::vector<std::uint32_t> g_pictures_skipped;  // kept copies of pictures the card did not decode (it samples them): gpu.cpp drops them (hw::pictures_skipped)
 std::vector<std::uint32_t> g_pictures_done;     // the pictures decoded for the batch being taken
 
@@ -4049,7 +4051,7 @@ bool batch(const LiveBatch &b) {
     LV.setups.resize(LV.setups.size() + static_cast<std::size_t>(nset) * kHwSetup, 0);
     g_pictures_done.clear();
     Pg batch_mem_reads;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> batch_dec_reads;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> batch_dec_reads, batch_atlas_reads;
     for (std::uint32_t i = 0; i < nset; ++i) {
         std::uint32_t *w = LV.setups.data() + static_cast<std::size_t>(base + i) * kHwSetup;
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
@@ -4117,6 +4119,7 @@ bool batch(const LiveBatch &b) {
             if (looks[i].tex == 2u && w[24] != 0xFFFFFFFFu) {
                 const std::uint32_t S = (w[41] & 8u) ? g_gpu.ctx->scale : 1u;
                 batch_dec_reads.emplace_back(w[24], w[24] + (1u << (tw + th)) * S * S);
+                if (w[43] != 0xFFFFFFFFu) batch_atlas_reads.emplace_back(w[43], tw | th << 8);
             } else {
                 pages_of(w[12], w[13], w[14], 0, 0, static_cast<int>(1u << tw) - 1, static_cast<int>(1u << th) - 1, batch_mem_reads);
             }
@@ -4296,6 +4299,7 @@ bool batch(const LiveBatch &b) {
         o.barrier = scene_batch;
         o.mem_reads = batch_mem_reads;
         o.dec_reads = batch_dec_reads;
+        o.atlas_reads = batch_atlas_reads;
         o.src = S ? S->g.get() : amask_batch ? &G : nullptr;
         o.run_first = run_first;
         o.run_count = run_count;
@@ -4354,6 +4358,58 @@ void live_defer(const std::vector<Foot> &foot) {
         limit = pos;
     }
     LV.st.deferred += moved;
+    // Within each point of the stream, the texture array's copies and the card's decodes go to the front, before the draws they do not touch, so that draws on
+    // one picture follow each other and share a render pass (live_encode merges them).
+    static const bool hoist = os::env("PS2_GPU_HW_HOIST") != "0";
+    if (!hoist) return;
+    const auto atlas_hit = [](std::uint32_t pa, std::uint32_t sa, std::uint32_t pb, std::uint32_t sb) {
+        if ((pa >> 20) != (pb >> 20)) return false;
+        const std::uint32_t ax = pa & 1023u, ay = (pa >> 10) & 1023u, bx = pb & 1023u, by = (pb >> 10) & 1023u;
+        return ax < bx + (1u << (sb & 0xFFu)) && bx < ax + (1u << (sa & 0xFFu)) && ay < by + (1u << (sb >> 8)) && by < ay + (1u << (sa >> 8));
+    };
+    // may prep op p go before op e (e came first)?
+    const auto passes = [&](const LOp &p, const LOp &e) {
+        if (e.barrier || e.kind == LOp::Display) return false;
+        if (e.kind == LOp::Copy || e.kind == LOp::Stencil) return true;
+        if (p.kind == LOp::AtlasCopy) {
+            const std::uint32_t pa = p.x, sa = p.y;
+            for (const auto &r : e.atlas_reads)
+                if (atlas_hit(pa, sa, r.first, r.second)) return false;
+            if (e.kind == LOp::AtlasCopy && atlas_hit(pa, sa, e.x, e.y)) return false;
+            if (e.dhi > e.dlo)
+                for (const auto &r : p.dec_reads)
+                    if (overlaps(r.first, r.second, e.dlo, e.dhi)) return false;
+            return true;
+        }
+        // a decode: it reads memory and writes its words of the decoded buffer
+        if ((p.mem_reads & e.mem_writes).any()) return false;
+        for (const auto &r : e.dec_reads)
+            if (overlaps(r.first, r.second, p.dlo, p.dhi)) return false;
+        if (e.dhi > e.dlo && overlaps(e.dlo, e.dhi, p.dlo, p.dhi)) return false;
+        return true;
+    };
+    std::uint64_t hoisted = 0;
+    for (std::size_t k = 1; k < LV.ops.size(); ++k) {
+        if (LV.ops[k].kind != LOp::AtlasCopy && LV.ops[k].kind != LOp::Decode) continue;
+        if (LV.ops[k].barrier) continue;
+        std::size_t to = k;
+        while (to > 0 && LV.ops[to - 1].after == LV.ops[k].after && passes(LV.ops[k], LV.ops[to - 1])) --to;
+        if (to == k) continue;
+        LOp moved_op = std::move(LV.ops[k]);
+        for (std::size_t m = k; m > to; --m) LV.ops[m] = std::move(LV.ops[m - 1]);
+        LV.ops[to] = std::move(moved_op);
+        ++hoisted;
+    }
+    LV.st.hoisted += hoisted;
+    if (static const bool why = os::env("PS2_GPU_HW_MERGE_STAT") == "1"; why) {  // measuring aid: what ends a render pass after a draw
+        for (std::size_t k = 0; k + 1 < LV.ops.size(); ++k) {
+            const LOp &a = LV.ops[k];
+            if (a.kind != LOp::Draw) continue;
+            const LOp &b = LV.ops[k + 1];
+            const int r = b.after != a.after ? 0 : b.kind != LOp::Draw ? 1 + static_cast<int>(b.kind) : b.g != a.g ? 20 : b.src != a.src ? 21 : 22;
+            ++g_merge_why[r];
+        }
+    }
 }
 
 void atlas_fill(std::uint32_t offset, std::uint32_t tw, std::uint32_t th) {
@@ -5409,14 +5465,21 @@ void live_submitted(bool handed) {
 }
 
 void live_stats() {
-    std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu; pictures dropped, not written back, under a writer that overwrote them whole: %llu colour, %llu depth; cut by rows: %llu; card ops moved later: %llu\n",
+    std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu; pictures dropped, not written back, under a writer that overwrote them whole: %llu colour, %llu depth; cut by rows: %llu; card ops moved later: %llu, copies and decodes moved before draws: %llu\n",
                  static_cast<unsigned long long>(live::LV.st.fed_layout), static_cast<unsigned long long>(live::LV.st.dropped_colour), static_cast<unsigned long long>(live::LV.st.dropped_depth),
-                 static_cast<unsigned long long>(live::LV.st.trimmed_colour), static_cast<unsigned long long>(live::LV.st.deferred));
+                 static_cast<unsigned long long>(live::LV.st.trimmed_colour), static_cast<unsigned long long>(live::LV.st.deferred), static_cast<unsigned long long>(live::LV.st.hoisted));
     {
         std::uint32_t used_layers = 0;
         for (const std::int32_t r : live::AT.roots) used_layers += live::AT.nodes[r].state != 0;
         std::fprintf(stderr, "[hw-live] texture array: %llu placed, %llu refused, %llu dropped; %u of %zu layers in use at the end\n", static_cast<unsigned long long>(live::AT.placed),
                      static_cast<unsigned long long>(live::AT.refused), static_cast<unsigned long long>(live::AT.dropped), used_layers, live::AT.roots.size());
+    }
+    if (os::env("PS2_GPU_HW_MERGE_STAT") == "1") {
+        static const char *const kK[] = {"Load", "Store", "StoreZ", "LoadZ", "Draw", "Display", "Copy", "Stencil", "AtlasCopy", "Decode"};
+        std::fprintf(stderr, "[hw-live] after a draw: other point %llu", static_cast<unsigned long long>(live::g_merge_why[0]));
+        for (int k = 0; k < 10; ++k) std::fprintf(stderr, ", %s %llu", kK[k], static_cast<unsigned long long>(live::g_merge_why[1 + k]));
+        std::fprintf(stderr, ", draw other picture %llu, draw other source %llu, merged %llu\n", static_cast<unsigned long long>(live::g_merge_why[20]),
+                     static_cast<unsigned long long>(live::g_merge_why[21]), static_cast<unsigned long long>(live::g_merge_why[22]));
     }
     if (os::env("PS2_GPU_HW_TEX_STAT") == "1") {
         static const char *const kN[10] = {"-", "untextured (TEX 1)", "kept copy (TEX 2)", "card picture (TEX 3)", "memory only (TEX 4)", "picture by layout (TEX 5)", "card picture (TEX 0)",
