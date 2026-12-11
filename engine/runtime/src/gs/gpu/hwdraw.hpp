@@ -5,6 +5,7 @@
 
 #include <webgpu/webgpu.h>
 
+#include <bitset>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -105,7 +106,8 @@ void live_shape(int look, const std::uint32_t *setup, const std::uint32_t *rec, 
 bool live_batch(const LiveBatch &b);           // the batch is drawn by the card (false: nothing was done, the painter takes it)
 void live_painter(const LiveBatch &b);         // the painter draws this batch: write back what it reads, mark what it writes
 void live_reader(std::uint64_t lo, std::uint64_t hi);  // someone reads graphics memory [lo, hi) at this point of the command stream
-void live_writer(std::uint64_t lo, std::uint64_t hi);  // someone overwrites graphics memory [lo, hi) here
+void live_writer(std::uint64_t lo, std::uint64_t hi, const std::bitset<512> *whole = nullptr);  // someone overwrites graphics memory [lo, hi) here; `whole`: the pages
+                                                                                                // it overwrites every byte of (a picture whose newer part lies only there is dropped, not written back)
 bool live_display(const LiveDisplay &d, const std::uint32_t *params, std::uint32_t count);  // the picture comes from a target (the display op is queued); false: the old way
 void live_state_loaded();                      // memory was replaced by a saved state: every target is dropped, nothing is written back
 // the processor-side record of palette alpha, fed in the order of the game's writes.

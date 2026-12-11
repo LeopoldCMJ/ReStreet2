@@ -2999,7 +2999,7 @@ struct Stats {
     std::uint64_t card_batches = 0, card_shapes = 0, painter_batches = 0, painter_shapes = 0, runs = 0, draws = 0;
     std::uint64_t loads = 0, load_px = 0, stores = 0, store_px = 0, store_zs = 0, load_zs = 0, growths = 0, evictions = 0, display_card = 0, display_memory = 0, state_drops = 0;
     std::uint64_t by_reader = 0, by_writer = 0, by_overlap = 0, by_read = 0, by_load = 0, by_grow = 0, by_painter = 0, by_eager = 0, by_other = 0;
-    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0, fed_layout = 0;
+    std::uint64_t fallbacks = 0, stencil_preps = 0, picture_decodes = 0, fed_layout = 0, dropped_colour = 0, dropped_depth = 0, trimmed_colour = 0;
     std::uint64_t fed_other = 0, fed_self = 0, copy_px = 0, fed_refused = 0, top_byte_kept = 0;  // batches that sampled another picture, or a copy of their own, instead of a write-back; refused: a picture was there but a rule said no
     std::map<std::string, std::uint64_t> refused;
     std::map<std::string, std::uint64_t> mask_keys;  // PS2_GPU_HW_MASK_LOG=1: the setups the painter keeps, by reason and registers
@@ -4356,11 +4356,60 @@ void live_reader(std::uint64_t lo, std::uint64_t hi) {
     write_back(pages_bytes(lo, hi), LV.st.by_reader);
 }
 
-void live_writer(std::uint64_t lo, std::uint64_t hi) {
+void live_writer(std::uint64_t lo, std::uint64_t hi, const std::bitset<512> *whole) {
     using namespace live;
     if (!LV.on || hi <= lo) return;
     Tm tm(3);
     const Pg p = pages_bytes(lo, hi);
+    // a picture whose newer part (drawn pages) the writer overwrites whole is out of date there anyway: dropped, not written back (FIFA Street 2 uploads over its kit
+    // buffers after reading them; PS2_GPU_HW_DROP_OVERWRITTEN=0 writes them back as before)
+    static const bool drop = os::env("PS2_GPU_HW_DROP_OVERWRITTEN") != "0";
+    static std::vector<const Tgt *> trimmed;  // pictures whose overwritten rows were cut off their newer part: only those rows go stale
+    trimmed.clear();
+    if (drop && whole)
+        for (auto &t : LV.targets) {
+            if (!t->zdrawn.empty() && (t->zdpages & p).any() && (t->zdpages & ~*whole).none()) t->zdrawn = Rect(), t->zdpages.reset(), ++LV.st.dropped_depth;
+            if (t->drawn.empty() || !(t->dpages & p).any()) continue;
+            if ((t->dpages & ~*whole).none()) {
+                t->drawn = Rect(), t->dpages.reset(), ++LV.st.dropped_colour;
+                continue;
+            }
+            // the writer overwrites whole page rows of the newer part, at its top or bottom (an upload in slices over a kit buffer): those rows are cut off it
+            const Pg cut = t->dpages & p;
+            if ((cut & ~*whole).any() || !t->stale.empty() || (t->fbp & 31u) || !t->fbw || !t->g) continue;
+            const int ph = (t->fpsm == 2 || t->fpsm == 0x0A) ? 64 : 32;
+            const std::uint32_t first_page = t->fbp >> 5;
+            const int r0 = t->drawn.y0 / ph, r1 = t->drawn.y1 / ph;
+            std::uint64_t rows = 0;  // page rows of the newer part the writer covers whole
+            bool ok = r1 - r0 < 64;
+            for (int r = r0; ok && r <= r1; ++r) {
+                int in = 0, out = 0;
+                for (std::uint32_t c = 0; c < t->fbw; ++c) {
+                    const std::uint32_t pg = (first_page + static_cast<std::uint32_t>(r) * t->fbw + c) & 511u;
+                    if (!t->dpages[pg]) continue;
+                    (cut[pg] ? in : out) += 1;
+                }
+                if (in && out) ok = false;
+                if (in) rows |= 1ull << (r - r0);
+            }
+            if (!ok || !rows) continue;
+            const int n = r1 - r0 + 1;
+            int top = 0, bottom = 0;
+            while (top < n && (rows >> top & 1u)) ++top;
+            while (bottom < n && (rows >> (n - 1 - bottom) & 1u)) ++bottom;
+            const int covered = __builtin_popcountll(rows);
+            Rect gone;
+            if (covered == top) gone.add(t->drawn.x0, t->drawn.y0, t->drawn.x1, (r0 + top) * ph - 1), t->drawn.y0 = (r0 + top) * ph;
+            else if (covered == bottom) gone.add(t->drawn.x0, (r1 - bottom + 1) * ph, t->drawn.x1, t->drawn.y1), t->drawn.y1 = (r1 - bottom + 1) * ph - 1;
+            else continue;
+            t->dpages.reset();
+            if (!t->drawn.empty()) pages_of(t->fbp, t->fbw, t->fpsm, t->drawn.x0, t->drawn.y0, t->drawn.x1, t->drawn.y1, t->dpages);
+            Rect st;
+            if (!t->valid.empty()) st.add(std::max(t->valid.x0, gone.x0), std::max(t->valid.y0, gone.y0), std::min(t->valid.x1, gone.x1), std::min(t->valid.y1, gone.y1));
+            t->stale = st;
+            trimmed.push_back(t.get());
+            ++LV.st.trimmed_colour;
+        }
     if (static const bool wlog = os::env("PS2_GPU_HW_WRITER_LOG") == "1"; wlog) {  // measuring aid: memory writers that make the card write a picture back
         static int n = 0;
         for (auto &t : LV.targets)
@@ -4371,7 +4420,7 @@ void live_writer(std::uint64_t lo, std::uint64_t hi) {
     }
     write_back(p, LV.st.by_writer);
     for (auto &t : LV.targets) {
-        if ((t->pages & p).any()) t->stale = t->valid;
+        if ((t->pages & p).any() && std::find(trimmed.begin(), trimmed.end(), t.get()) == trimmed.end()) t->stale = t->valid;
         if ((t->zpages & p).any()) t->zstale = t->zvalid;
     }
 }
@@ -5225,7 +5274,9 @@ void live_submitted(bool handed) {
 }
 
 void live_stats() {
-    std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu\n", static_cast<unsigned long long>(live::LV.st.fed_layout));
+    std::fprintf(stderr, "[hw-live] batches that read a picture through its memory layout (pick_layout_source): %llu; pictures dropped, not written back, under a writer that overwrote them whole: %llu colour, %llu depth; cut by rows: %llu\n",
+                 static_cast<unsigned long long>(live::LV.st.fed_layout), static_cast<unsigned long long>(live::LV.st.dropped_colour), static_cast<unsigned long long>(live::LV.st.dropped_depth),
+                 static_cast<unsigned long long>(live::LV.st.trimmed_colour));
     if (os::env("PS2_GPU_HW_TEX_STAT") == "1") {
         static const char *const kN[8] = {"-", "untextured", "kept copy (TEX 2)", "card picture inside (TEX 3)", "card picture + edge (TEX 0)", "drawn at scale, memory (TEX 0)", "kept, fine/scene (TEX 0)", "memory (TEX 0)"};
         double all = 0;
@@ -5533,7 +5584,7 @@ void live_shape(int, const std::uint32_t *, const std::uint32_t *, bool) {}
 bool live_batch(const LiveBatch &) { return false; }
 void live_painter(const LiveBatch &) {}
 void live_reader(std::uint64_t, std::uint64_t) {}
-void live_writer(std::uint64_t, std::uint64_t) {}
+void live_writer(std::uint64_t, std::uint64_t, const std::bitset<512> *) {}
 bool live_display(const LiveDisplay &, const std::uint32_t *, std::uint32_t) { return false; }
 void live_state_loaded() {}
 void pal_upload(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, const void *, std::size_t, std::uint64_t, std::uint64_t) {}

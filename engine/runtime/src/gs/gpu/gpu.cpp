@@ -3525,6 +3525,28 @@ void sort_pre() {
     g_pre.swap(sorted);
 }
 
+// The pages of memory an upload record overwrites every byte of (hw::live_writer): its format writes whole words (not 24-bit or the upper-byte formats), its
+// base is on a page, and the page's pixels lie in the rows it writes whole.
+std::bitset<512> upload_whole_pages(const std::uint32_t *rec) {
+    std::bitset<512> out;
+    const std::uint32_t bp = rec[0], bw = rec[1], psm = rec[2], rrw = rec[5], done = rec[6], pixels = rec[7];
+    std::uint32_t pw, ph;
+    switch (psm) {
+    case PSMCT32: case PSMZ32: pw = 64, ph = 32; break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: pw = 64, ph = 64; break;
+    case PSMT8: pw = 128, ph = 64; break;
+    case PSMT4: pw = 128, ph = 128; break;
+    default: return out;
+    }
+    if (!rrw || !pixels || !bw || (bp & 31u) || (bw * 64) % pw) return out;
+    const std::uint32_t x0 = rec[3], x1 = rec[3] + rrw - 1, full0 = rec[4] + (done + rrw - 1) / rrw, full_end = rec[4] + (done + pixels) / rrw;
+    if (x1 > 2047 || full_end > 2048) return out;
+    const std::uint32_t per_row = bw * 64 / pw;
+    for (std::uint32_t py = (full0 + ph - 1) / ph; (py + 1) * ph <= full_end; ++py)
+        for (std::uint32_t px = (x0 + pw - 1) / pw; (px + 1) * pw - 1 <= x1 && px < per_row; ++px) out.set(((bp >> 5) + py * per_row + px) & 511u);
+    return out;
+}
+
 void emit_pre() {
     sort_pre();
     std::size_t i = 0;
@@ -3545,7 +3567,10 @@ void emit_pre() {
             if (fits) {
                 if (g_live) {
                     hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
-                    for (std::size_t k = i; k < j; ++k) hw::live_writer(g_pre[k].range.lo, g_pre[k].range.hi);
+                    for (std::size_t k = i; k < j; ++k) {
+                        const std::bitset<512> whole = upload_whole_pages(g_pre[k].rec);
+                        hw::live_writer(g_pre[k].range.lo, g_pre[k].range.hi, &whole);
+                    }
                 }
                 // 8-bit textures in 16 x 4 squares, whole words at a time (upload_tiled in gs.wgsl, prm(3) = 2; PS2_GPU_UPLOAD_TILED=0 turns it
                 // off), the rest in 8 x 8 squares: two commands. The records of one group touch no common byte (that is why they are one
@@ -3602,7 +3627,14 @@ void emit_pre() {
         }
         if (g_live) {  // the card's pictures are told at the point of the command stream where the upload (a writer) or the palette load (a reader) runs
             hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
-            for (std::size_t k = i; k < j; ++k) clut ? hw::live_reader(g_pre[k].range.lo, g_pre[k].range.hi) : hw::live_writer(g_pre[k].range.lo, g_pre[k].range.hi);
+            for (std::size_t k = i; k < j; ++k) {
+                if (clut) {
+                    hw::live_reader(g_pre[k].range.lo, g_pre[k].range.hi);
+                    continue;
+                }
+                const std::bitset<512> whole = upload_whole_pages(g_pre[k].rec);
+                hw::live_writer(g_pre[k].range.lo, g_pre[k].range.hi, &whole);
+            }
         }
         const std::size_t before = g_commands.size();
         if (clut) g_commands.push_back({kLoadClut, (count + 15) / 16, 1, push_params({offset, count})});  // one workgroup per 16 palette loads (CLUT_CHUNK in gs.wgsl)
