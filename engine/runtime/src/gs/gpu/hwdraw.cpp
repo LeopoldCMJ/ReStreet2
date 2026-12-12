@@ -1163,7 +1163,7 @@ double g_corner_zmax = 16777215.0;
 std::uint64_t g_corner_cut = 0;  // vertices above it (their shapes may differ from the chip's per-pixel cut; PS2_GPU_HW_LOG prints the count)
 void set_corner_zmax(std::uint32_t zpsm) { g_corner_zmax = (zpsm == 0x32 || zpsm == 0x3A || zpsm == 0x02 || zpsm == 0x0A) ? 65535.0 : 16777215.0; }
 
-void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si) {
+[[gnu::always_inline]] inline Vtx make_corner(float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si) {
     Vtx v;
     v.x = x, v.y = y;
     if (z > g_corner_zmax) ++g_corner_cut;
@@ -1171,7 +1171,31 @@ void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t col
     v.r = static_cast<float>(colour & 0xFFu), v.g = static_cast<float>((colour >> 8) & 0xFFu), v.b = static_cast<float>((colour >> 16) & 0xFFu), v.a = static_cast<float>(colour >> 24);
     v.s = s, v.t = t, v.q = q, v.fog = fog;
     v.si = si;
-    out.push_back(v);
+    return v;
+}
+
+void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si) {
+    out.push_back(make_corner(x, y, z, colour, s, t, q, fog, si));
+}
+
+// A sprite's two triangles: (x0, y0) (x1, y0) (x0, y1), (x1, y0) (x1, y1) (x0, y1), as six corner() calls give them; the colour, depth, q and fog
+// are worked out once.
+void sprite_corners(std::vector<Vtx> &out, float x0, float y0, float x1, float y1, double z, std::uint32_t colour, float s0, float t0, float s1, float t1, float q,
+                    float fog, std::uint32_t si) {
+    Vtx v = make_corner(x0, y0, z, colour, s0, t0, q, fog, si);
+    if (z > g_corner_zmax) g_corner_cut += 5;
+    const std::size_t at = out.size();
+    out.resize(at + 6);
+    Vtx *w = out.data() + at;
+    w[0] = v;
+    v.x = x1, v.s = s1;
+    w[1] = v;
+    w[3] = v;
+    v.y = y1, v.t = t1;
+    w[4] = v;
+    v.x = x0, v.s = s0;
+    w[2] = v;
+    w[5] = v;
 }
 
 std::uint32_t target_for(const Batch &b) {
@@ -1516,12 +1540,7 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
                 const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
                 const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
                 const double z = r[24];
-                corner(P.vertices, x0, y0, z, r[13], s0, t0, q, fog, si | kSpriteBit);
-                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
-                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
-                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
-                corner(P.vertices, x1, y1, z, r[13], s1, t1, q, fog, si | kSpriteBit);
-                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
+                sprite_corners(P.vertices, x0, y0, x1, y1, z, r[13], s0, t0, s1, t1, q, fog, si | kSpriteBit);
             }
             const std::uint32_t n = static_cast<std::uint32_t>(P.vertices.size() - before);
             cur.vertices += n;
@@ -4307,12 +4326,7 @@ bool batch(const LiveBatch &b) {
             const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
             const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
             const double z = r[24];
-            corner(LV.vertices, x0, y0, z, r[13], s0, t0, q, fog, si | kSpriteBit);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si | kSpriteBit);
-            corner(LV.vertices, x1, y1, z, r[13], s1, t1, q, fog, si | kSpriteBit);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si | kSpriteBit);
+            sprite_corners(LV.vertices, x0, y0, x1, y1, z, r[13], s0, t0, s1, t1, q, fog, si | kSpriteBit);
         }
         const std::uint32_t n = static_cast<std::uint32_t>(LV.vertices.size() - before);
         cur.vertices += n;
@@ -4784,11 +4798,13 @@ void pal_upload(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dpsm, std::u
     if (dpsm == 0 && bpp == 32 && lead_bits == 0 && rrw && pixels <= 4096 && size >= static_cast<std::size_t>(pixels) * 4) {
         const std::uint8_t *b = static_cast<const std::uint8_t *>(bytes);
         const std::uint32_t e = ++ev;
+        // pixel done + i is at (dsax + (done + i) % rrw, dsay + (done + i) / rrw): walked one pixel at a time instead of a division each
+        std::uint32_t x = done % rrw, y = dsay + done / rrw;
         for (std::uint32_t i = 0; i < pixels; ++i) {
-            const std::uint32_t p = done + i;
-            const std::uint32_t w = (ps2::gs::address32(dbp, dbw, dsax + p % rrw, dsay + p / rrw) >> 2) & (kWords - 1);
+            const std::uint32_t w = (ps2::gs::address32(dbp, dbw, dsax + x, y) >> 2) & (kWords - 1);
             wseq[w] = e, walpha[w] = b[4 * i + 3];
             pgtouch[(w >> 11) & 511u] = e;
+            if (++x == rrw) x = 0, ++y;
         }
         return;
     }

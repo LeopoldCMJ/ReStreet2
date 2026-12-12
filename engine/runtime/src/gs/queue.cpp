@@ -114,6 +114,7 @@ bool wait_stats() {
 }
 
 void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, Wait why) {
+    flush_emulation();  // what the drawing thread must do first may still be held (post)
     const std::uint64_t t0 = wait_stats() ? now_ns() : 0;
 #ifdef __EMSCRIPTEN__
     emscripten_futex_wait(&value, seen, INFINITY);
@@ -147,7 +148,28 @@ Ring &outbox() {
 bool active() { return g_render.active(); }
 bool vu_active() { return g_vu.active(); }
 
-void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) { outbox().post(type, arg0, arg1, data, bytes); }
+// The emulation thread's messages to the drawing thread (no vector-unit thread between them) are published in batches of kBatchBytes, as
+// the vector-unit thread's are: each publish is a locked store that waits for the copies before it to reach the cache, one per message was
+// about 670,000 a second in a FIFA Street 2 match (21 times fewer held; about 1 % of the emulation thread's cycles). What is held goes out before the emulation thread waits for
+// the drawing thread (wait()) and after each picture (post_present via flush_emulation()). PS2_HANDOVER_HOLD=0: one publish per message.
+static bool hold_emulation() {
+    static const bool on = [] { const char *e = std::getenv("PS2_HANDOVER_HOLD"); return !e || std::strcmp(e, "0") != 0; }();
+    return on;
+}
+static thread_local bool t_holds = false;  // this thread is the drawing ring's producer and may hold a batch there
+
+void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
+    Ring &out = outbox();
+    if (&out == &g_render && g_role == Role::Emulation && hold_emulation()) {
+        out.hold();
+        t_holds = true;
+    }
+    out.post(type, arg0, arg1, data, bytes);
+}
+
+void flush_emulation() {
+    if (t_holds) g_render.flush();
+}
 
 void Ring::start(std::size_t capacity) {
     while (capacity & (capacity - 1)) capacity &= capacity - 1;   // a power of two (8 MiB for the drawing thread, 32 MiB for the vector-unit thread), so a position is a mask away

@@ -111,6 +111,7 @@ Ring &outbox();
 bool active();
 bool vu_active();
 void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
+void flush_emulation();  // the emulation thread: publish what it holds for the drawing thread (post)
 
 // What a thread waits for, for PS2_WAIT_STATS=1. Other is the wait for the vector-unit thread's fence (system.cpp).
 enum class Wait : unsigned { Other, Present, Download, State, RingFull, Count };

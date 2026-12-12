@@ -1860,6 +1860,7 @@ std::uint32_t present_frame() { return g_present_frame; }
 void post_present() {
     const DisplayRegs regs = display_regs();
     queue::post(queue::kPresent, static_cast<std::uint32_t>(frame_count()), 0, &regs, sizeof regs);
+    queue::flush_emulation();
     ++g_posted_presents;
     queue::stats_vblank(static_cast<std::uint32_t>(frame_count()), g_posted_presents - g_presented.load());   // PS2_WAIT_STATS only
     for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done, queue::Wait::Present);

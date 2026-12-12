@@ -130,6 +130,7 @@ WGPUQueue g_queue = nullptr;
 WGPUBuffer g_vram = nullptr, g_tables = nullptr, g_params = nullptr, g_data = nullptr, g_clut = nullptr, g_scratch = nullptr, g_readback = nullptr, g_decoded = nullptr;
 std::uint32_t g_decoded_used = 0;
 bool g_rendered[512] = {};
+std::uint32_t g_rendered_gen = 1;  // changes whenever a page of g_rendered is set (draw()'s cached upscaled-source check)
 bool g_decode = true;
 std::uint64_t g_params_size = 0, g_data_size = 0;
 WGPUBindGroupLayout g_layout = nullptr;
@@ -536,6 +537,11 @@ struct SetupCache {
     int look = -1;  // hw::live_look of this setup
     bool waits = false;  // routed to the painter only because a pipeline was still being made: ask again when one finishes
     std::uint64_t ready_seen = 0;
+    // draw()'s upscaled-source check, for every texel a shape of this setup can read (texel_rect stays inside it): whether a page of it
+    // holds a picture the GS drew, as of g_rendered_gen. Most textures hold none, and their shapes then skip texel_rect.
+    std::uint32_t up_serial = 0, up_gen = 0;
+    bool up_rendered = false;
+    Range up_region;
 } g_setup_cache;
 
 struct PreOp {
@@ -1083,6 +1089,7 @@ bool g_mirrored[512] = {};
 std::uint64_t g_mirror_id[512] = {};
 
 void mark_rendered(const Range &r, bool mirrored = false) {
+    ++g_rendered_gen;
     for (std::uint64_t at = r.lo; at < r.hi; at += 8192) {
         g_rendered[(at >> 13) & 511u] = true;
         if (!mirrored) g_mirrored[(at >> 13) & 511u] = false;
@@ -6120,8 +6127,20 @@ void draw(const State &st, const Vertex *v, int count) {
     // shader then filters between those samples instead of between whole texels (kUpscaledSource, sample_upscaled in gs.wgsl). Only
     // the texels this shape reads count: a big texture may reach round to the frame buffer without reading it.
     if (g_scale > 1 && (flags & 2u) && (flags & 16384u)) {
+        // every rectangle texel_rect gives lies in (0, 0) .. (x1, y1) below (the texture, widened by REGION_CLAMP's bounds), and region and pages of
+        // a rectangle inside another lie inside the other's: when no page of the whole holds a GS picture and it is apart from the batch's
+        // frame, no shape of this setup is an upscaled source and texel_rect is not needed
+        if (cache.up_serial != cache.serial || cache.up_gen != g_rendered_gen) {
+            const int tw = 1 << (setup[15] & 0xFFu), th = 1 << (setup[15] >> 8);
+            const int x1 = std::max({tw - 1, static_cast<int>(setup[18] & 0x3FFu), static_cast<int>(setup[18] >> 16)});
+            const int y1 = std::max({th - 1, static_cast<int>(setup[19] & 0x3FFu), static_cast<int>(setup[19] >> 16)});
+            cache.up_serial = cache.serial;
+            cache.up_gen = g_rendered_gen;
+            cache.up_region = region(setup[12], setup[13], setup[14], 0, 0, x1, y1);
+            cache.up_rendered = rendered(pages(setup[12], setup[13], setup[14], 0, 0, x1, y1));
+        }
         int rect[4];
-        if (texel_rect(setup, v, count, prim, fst, rect)) {
+        if ((cache.up_rendered || (!b.prims.empty() && cache.up_region.overlaps(b.fb_range.lo, b.fb_range.hi))) && texel_rect(setup, v, count, prim, fst, rect)) {
             const Range used = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
             if (rendered(pages(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3])) ||
                 (!b.prims.empty() && used.overlaps(b.fb_range.lo, b.fb_range.hi)))
@@ -6629,6 +6648,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     // A page counts as drawn by the GS when its samples differ within a texel; one that is the same in all of them was uploaded (or
     // is flat, which reads the same either way).
     std::fill(std::begin(g_rendered), std::end(g_rendered), false);
+    ++g_rendered_gen;
     std::fill(std::begin(g_mirrored), std::end(g_mirrored), false);
     std::fill(std::begin(g_upload_rect), std::end(g_upload_rect), UploadRect{});
     if (from == to && to > 1 && vram.size() == words * to)

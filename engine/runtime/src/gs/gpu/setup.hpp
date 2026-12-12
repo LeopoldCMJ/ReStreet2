@@ -177,14 +177,16 @@ inline void corner_attrs3(std::uint32_t *rec, const Vertex *v, bool fst, bool ii
     // that the compiler does not merge with its neighbour.
     const auto word = [](const std::uint32_t &w) { return __atomic_load_n(&w, __ATOMIC_RELAXED); };
     const std::uint32_t x0 = word(v[0].x), y0 = word(v[0].y), x1 = word(v[1].x), y1 = word(v[1].y), x2 = word(v[2].x), y2 = word(v[2].y);
-    if ((x0 | y0 | x1 | y1 | x2 | y2) >> 31) return triangle_scalar(rec, box, v, ofx, ofy, samples, scissor_x, scissor_y, fst, iip);
+    // corners of 16 bits (all the GS makes) here; the scalar version takes the rest, so the products by reciprocals below stay exact
+    if ((x0 | y0 | x1 | y1 | x2 | y2) >> 16) return triangle_scalar(rec, box, v, ofx, ofy, samples, scissor_x, scissor_y, fst, iip);
     // a = {x0, y0, x1, y1}, b = {x2, y2, x2, y2}: the corners in pixels
     const I4 ia = {static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0), static_cast<std::int32_t>(x1), static_cast<std::int32_t>(y1)};
     const I4 ib = {static_cast<std::int32_t>(x2), static_cast<std::int32_t>(y2), static_cast<std::int32_t>(x2), static_cast<std::int32_t>(y2)};
     const float fx = static_cast<float>(ofx), fy = static_cast<float>(ofy);
     const F4 off = {fx, fy, fx, fy};
-    const F4 sixteen = {16.0f, 16.0f, 16.0f, 16.0f};
-    const F4 a = (__builtin_convertvector(ia, F4) - off) / sixteen, b = (__builtin_convertvector(ib, F4) - off) / sixteen;
+    // v / 16 and v * (1 / 16) are the same float (a power of two)
+    const F4 sixteenth = {0.0625f, 0.0625f, 0.0625f, 0.0625f};
+    const F4 a = (__builtin_convertvector(ia, F4) - off) * sixteenth, b = (__builtin_convertvector(ib, F4) - off) * sixteenth;
     // d = {x1 - x0, y1 - y0, x2 - x0, y2 - y0}; area = d0 * d3 - d2 * d1
     const F4 d = __builtin_shufflevector(a, b, 2, 3, 4, 5) - __builtin_shufflevector(a, a, 0, 1, 0, 1);
     const F4 p = d * __builtin_shufflevector(d, d, 3, 2, 1, 0);
@@ -195,7 +197,12 @@ inline void corner_attrs3(std::uint32_t *rec, const Vertex *v, bool fst, bool ii
     const F4 lo = vec::min4(lo2, __builtin_shufflevector(lo2, lo2, 2, 3, 0, 1)), hi = vec::max4(hi2, __builtin_shufflevector(hi2, hi2, 2, 3, 0, 1));
     const F4 ext = __builtin_shufflevector(lo, hi, 0, 1, 4, 5);
     const F4 scale = {samples, samples, 1.0f, 1.0f};
-    const I4 whole = __builtin_convertvector(vec::floor4(vec::ceil4(ext * scale) / scale), I4) + I4{0, 0, -1, -1};
+    // c = ceil(v * samples) is a whole number with |c| <= 4096 * samples (16-bit corners); for such c and samples 1 to 16, floor(c * (1 / samples))
+    // is floor(c / samples) (each checked for every |c| < 2^22: a quotient off a whole number is at least 1/16 off it, far beyond the product's
+    // one rounding, and c * (1 / s) of a multiple of s rounds to the multiple itself). A multiply instead of a divide in the chain of every triangle.
+    const F4 rcp = {1.0f / samples, 1.0f / samples, 1.0f, 1.0f};
+    const F4 c = vec::ceil4(ext * scale);
+    const I4 whole = __builtin_convertvector(vec::floor4(samples <= 16.0f ? c * rcp : c / scale), I4) + I4{0, 0, -1, -1};
     const int scax0 = static_cast<int>(scissor_x & 0xFFFFu), scax1 = static_cast<int>(scissor_x >> 16);
     const int scay0 = static_cast<int>(scissor_y & 0xFFFFu), scay1 = static_cast<int>(scissor_y >> 16);
     const I4 low = {std::max(scax0, 0), std::max(scay0, 0), INT32_MIN, INT32_MIN}, high = {INT32_MAX, INT32_MAX, std::min(scax1, 2047), std::min(scay1, 2047)};
