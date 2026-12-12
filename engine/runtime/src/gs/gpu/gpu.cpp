@@ -3712,6 +3712,7 @@ void queue_pre(const PreOp &op) {
 
 void submit(WGPUTextureView present_view);
 
+std::uint64_t g_upload_skipped = 0, g_upload_skipped_px = 0;  // uploads left out: memory already held their bytes (queue_upload)
 std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uint32_t lead_bits) {
     Image &im = g_image;
     const std::uint64_t bits = static_cast<std::uint64_t>(size) * 8;
@@ -3757,6 +3758,16 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     const Range pal_range_of_upload = op.range;
     queue_pre(op);
     const bool upload_changed = g_dec_on ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
+    // The same bytes to the same blocks, nothing written there since (the identities say so: content compared byte for byte by the cache, or its hash):
+    // memory already holds them, so the chip's upload is left out (FIFA Street 2 sends most of its textures again every frame; at 4x each word is
+    // SCALE x SCALE stores). Every other record of the upload (palette record, caches, identities) is kept. PS2_GPU_UPLOAD_SKIP=0 off.
+    static const bool skip_same = os::env("PS2_GPU_UPLOAD_SKIP") != "0";
+    static const bool skip_all = os::env("PS2_GPU_UPLOAD_SKIP") == "all";  // measuring aid (wrong picture): no upload reaches the chip, what they cost
+    if (skip_same && (!upload_changed || skip_all) && !op.clut && !g_pre.empty() && g_pre.back().image == op.image && std::memcmp(g_pre.back().rec, op.rec, sizeof op.rec) == 0) {
+        g_pre.pop_back();
+        ++g_upload_skipped;
+        g_upload_skipped_px += pixels;
+    }
     if (g_tex_overrides_enabled || g_tex_dump_enabled || g_cpu_clut) {
         for (std::uint64_t at = op.range.lo & ~8191ull; at < op.range.hi; at += 8192) g_mirrored[(at >> 13) & 511u] = false;
         if (op.range.lo < op.range.hi) {
@@ -5726,14 +5737,14 @@ static bool compile_pipelines() {
         cd.compute.module = module;
         cd.compute.entryPoint = view(kEntryPoints[entry]);
         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
-        WGPUConstantEntry constants[13];
+        WGPUConstantEntry constants[16];
         std::size_t count = 0;
         const auto set = [&](bool declared, const char *key, double value) {
             if (!declared) return;
             constants[count] = WGPU_CONSTANT_ENTRY_INIT;
             constants[count].key = view(key);
             constants[count].value = value;
-            ++count;
+            if (count + 1 < sizeof constants / sizeof constants[0]) ++count;  // (more than the array holds: the last ones are left out, never written past it)
         };
         set(true, "SCALE", static_cast<double>(scale));
         set(has_tile, "TILE", static_cast<double>(tile));
@@ -6669,6 +6680,7 @@ void stats() {
     tiles::report();
     stat::report();
     hwcache::report();
+    std::fprintf(stderr, "[gpu] uploads left out (memory held their bytes): %llu (%llu pixels)\n", static_cast<unsigned long long>(g_upload_skipped), static_cast<unsigned long long>(g_upload_skipped_px));
     std::fprintf(stderr, "[gpu] %llu submits, dispatches:", static_cast<unsigned long long>(g_submits));
     for (int i = 0; i < kPipelines; ++i) std::fprintf(stderr, " %s %llu", kEntryPoints[i], static_cast<unsigned long long>(g_dispatches[i]));
     std::fprintf(stderr, "\n");
