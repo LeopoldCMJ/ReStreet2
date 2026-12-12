@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import statistics
 import sys
 import tempfile
@@ -172,6 +174,8 @@ def main(argv=None) -> int:
             with ClockSampler(log, MATCH) as clock:
                 code = restreet_play.main(args)
             frames = read_frame_log(log, MATCH) if log.exists() else []
+            if os.environ.get("RESTREET_BENCH_FRAMES") and log.exists():  # keep the per-frame log (frame wall_ms cpu_ms wait_window_ms ...) for a look at slow frames
+                shutil.copyfile(log, Path(os.environ["RESTREET_BENCH_FRAMES"]).expanduser())
             results[renderer] = {**frame_stats(frames), **clock_summary(clock.samples)} if frames else {"error": f"no frames (exit {code})"}
     print(table(results))
     import speed_hints
