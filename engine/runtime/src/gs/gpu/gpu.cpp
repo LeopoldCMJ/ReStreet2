@@ -6097,6 +6097,14 @@ void draw(const State &st, const Vertex *v, int count) {
             if (!known) g_batch_reads.push_back(tex);
         }
     }
+    // contact shadows (PS2_SCENE bit 2) read the depth buffer from memory (gs.wgsl contact, 512 x 512 around the pixel): the card must have written it back
+    // first, even though the tint sprite does not test depth (it was current only when something else had written it back)
+    if ((key & kSceneKey) && (g_scene & 4u)) {
+        const Range z = pages(b.zbp, b.fbw, b.zpsm, 0, 0, 511, 511);
+        bool known = false;
+        for (const Range &t : g_batch_reads) known = known || (t.lo <= z.lo && z.hi <= t.hi);
+        if (!known) g_batch_reads.push_back(z);
+    }
     // Upscaled, a bilinear texture the GS drew itself (a copy of the picture for an effect) holds SCALE x SCALE samples per texel: the
     // shader then filters between those samples instead of between whole texels (kUpscaledSource, sample_upscaled in gs.wgsl). Only
     // the texels this shape reads count: a big texture may reach round to the frame buffer without reading it.

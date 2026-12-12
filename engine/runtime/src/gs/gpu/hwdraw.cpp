@@ -282,6 +282,8 @@ bool g_cache = false;  // PS2_GPU_HW_CACHE=1: decoded textures stay between repl
 std::vector<hwcache::Request> g_dec_req;  // per entry of the plan's params that is a decode: what to ask the cache
 bool g_direct = false;  // PS2_GPU_HW_DIRECT=1: the fragment shader reads the textures from graphics memory, no decode step
 bool g_tex_paths = os::env("PS2_GPU_HW_TEX_PATHS") != "0";
+std::unordered_map<std::uint64_t, double> g_key_px;   // PS2_GPU_HW_TEX_STAT: pixels by pipeline key (the colour draw's)
+std::unordered_map<std::uint64_t, double> g_tex4_px;  // PS2_GPU_HW_TEX_STAT: pixels of TEX 4 / TEX 2 setups by path, format, size, word 12
 double g_tex_px[12] = {};  // (10: TEX 2 pixels with no place in the texture array, 11: of those, textures narrower than 64 and taller than 64)
 std::uint64_t g_narrow_refused = 0;  // PS2_GPU_HW_TEX_STAT: pixels by Look::tex 1-5, then TEX 0 by why: 6 card picture, 7 drawn at the scale from memory, 8 kept copy but fine/scene, 9 memory
 // Partial masks of the alpha byte on the card (Look::amask); PS2_GPU_HW_AMASK=0: the painter draws them. gpu.cpp cuts batches between such shapes and others (a shape of another
@@ -2005,6 +2007,10 @@ void record_pipeline_key(std::uint64_t key) {
 }
 WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_only) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
+    if (static const bool log = os::env("PS2_GPU_HW_PIPE_LOG") == "1"; log) {  // the key before the driver compiles it (with INTEL_DEBUG=fs: which shader is which)
+        std::fprintf(stderr, "[hw-pipe] %llx tex %u atest %d amask %d\n", static_cast<unsigned long long>(pipe_key(l, depth_only, alpha_only)), l.tex, l.atest ? 1 : 0, l.amask ? 1 : 0);
+        std::fflush(stderr);
+    }
     Context &c = *g_gpu.ctx;
     WGPUVertexAttribute attrs[6] = {};
     const WGPUVertexFormat formats[6] = {WGPUVertexFormat_Float32x2, WGPUVertexFormat_Float32, WGPUVertexFormat_Float32x4, WGPUVertexFormat_Float32x3, WGPUVertexFormat_Float32, WGPUVertexFormat_Uint32};
@@ -3681,6 +3687,13 @@ bool used_rect(const std::uint32_t *s, const UsedTex &u, Rect &out) {
     return true;
 }
 
+// A picture whose texels right of it are its own pixels further down (hwdraw.wgsl edge_wrap): 32-bit layout pages (64 x 32) and as wide as its buffer, so a
+// row of pages continues in the next. PS2_GPU_HW_EDGE_WRAP=0 off (those texels from memory: the picture is written back first).
+bool edge_wraps(const Tgt &S) {
+    static const bool on = os::env("PS2_GPU_HW_EDGE_WRAP") != "0";
+    return on && S.g && (S.fpsm == 0 || S.fpsm == 1) && S.g->w == static_cast<int>(S.fbw) * 64;
+}
+
 // Which picture (if any) the batch samples instead of a write-back; `fed` marks the setups that sample it, `copy_box` is the box to copy when it is the target T.
 Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rect &copy_box, Rect &need, Pg &out_pages) {
     const std::uint32_t nset = b.setup_count;
@@ -3690,13 +3703,29 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
     for (std::uint32_t i = 0; i < nset && !S; ++i) {
         const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
         if (!(s[0] & 2u)) continue;
+        // PS2_GPU_HW_FEED_CLEAN=1: a picture written back and not stale since (memory holds what the card holds) is sampled from the card as well. Off: exact
+        // either way, but slower (155H, 4x light preset, alternating: draw 10.18 / 10.14 ms on, 9.84 / 9.86 off; FIFA Street 2's copy of the frame to the display buffer)
+        static const bool clean = os::env("PS2_GPU_HW_FEED_CLEAN") == "1";
         for (auto &t : LV.targets)
-            if (t->g && !t->drawn.empty() && (t->dpages & rp).any() && t->fbp == s[12] && t->fbw == s[13] && feed_format_ok(t->fpsm, s[14])) {
+            if (t->g && t->fbp == s[12] && t->fbw == s[13] && feed_format_ok(t->fpsm, s[14]) &&
+                ((!t->drawn.empty() && (t->dpages & rp).any()) || (clean && t->drawn.empty() && t->stale.empty() && !t->valid.empty() && (t->pages & rp).any()))) {
                 S = t.get();
                 break;
             }
     }
     if (!S) {
+        if (g_log) {  // a picture the texture is, held by the card but written back (memory is current; the card's copy is still there)
+            for (auto &t : LV.targets) {
+                if (!t->g || !t->drawn.empty() || t->valid.empty()) continue;
+                for (std::uint32_t i = 0; i < nset; ++i) {
+                    const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
+                    if (!(s[0] & 2u) || t->fbp != s[12] || t->fbw != s[13] || !feed_format_ok(t->fpsm, s[14])) continue;
+                    char key[200];
+                    std::snprintf(key, sizeof key, "feedback: texture %u/%u/%02X is a written-back picture (valid %d,%d-%d,%d stale %d)", s[12], s[13], s[14], t->valid.x0, t->valid.y0, t->valid.x1, t->valid.y1, t->stale.empty() ? 0 : 1);
+                    ++LV.st.kinds[key].first;
+                }
+            }
+        }
         if (g_log) {  // PS2_GPU_HW_LOG=1: a picture the textures overlap that none of them is (another address, width or format)
             for (auto &t : LV.targets) {
                 if (!t->g || t->drawn.empty() || !(t->dpages & rp).any()) continue;
@@ -3758,21 +3787,52 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
             // Texels inside the picture's texture are read from it (made current first: a part never loaded, or stale, is loaded from memory). Texels past its edge (the
             // one-texel margin of a strip at the bottom edge, a texture that reaches into the next buffer) are read from memory by the shader (setup word 41 bit 1); they
             // are none of this picture's pixels as long as their pages hold none of its drawn part (a texel right of the buffer's width lies in the next row of pages).
-            Rect in;
+            Rect in, in_wrap;
             in.add(std::max(u.x0, 0), std::max(u.y0, 0), std::min(u.x1, SG.w - 1), std::min(u.y1, SG.h - 1));
             if (in.empty() || !covers(in, u)) {
                 Rect parts[4];
                 if (u.y1 >= SG.h) parts[0].add(u.x0, SG.h, u.x1, u.y1);
-                if (u.x1 >= SG.w) parts[1].add(SG.w, u.y0, u.x1, std::min(u.y1, SG.h - 1));
                 if (u.y0 < 0 || u.x0 < 0) return refuse("texels before the picture's origin");
+                if (u.x1 >= SG.w && u.y0 < SG.h) {
+                    const int y1 = std::min(u.y1, SG.h - 1);
+                    if (edge_wraps(*S)) {
+                        // right of the picture: the texel (x, y) is the picture's pixel (x - r W, y + 32 r) (hwdraw.wgsl edge_wrap), read from the card where
+                        // that lies in the picture, from memory below it
+                        for (int r = 1; r * SG.w <= u.x1; ++r) {
+                            const int xa = std::max(r * SG.w, u.x0), xb = std::min((r + 1) * SG.w - 1, u.x1);
+                            const int split = SG.h - 32 * r;  // rows from here on lie below the picture
+                            if (u.y0 < split) {
+                                Rect w;
+                                w.add(xa - r * SG.w, u.y0 + 32 * r, xb - r * SG.w, std::min(y1, split - 1) + 32 * r);
+                                in_wrap = unite(in_wrap, w);
+                            }
+                            if (y1 >= split) pages_of(s[12], s[13], s[14], xa, std::max(u.y0, split), xb, y1, out_pages);
+                        }
+                    } else {
+                        parts[1].add(SG.w, u.y0, u.x1, y1);
+                    }
+                }
                 for (const Rect &p : parts)
                     if (!p.empty()) pages_of(s[12], s[13], s[14], p.x0, p.y0, p.x1, p.y1, out_pages);
-                if ((out_pages & S->dpages).any()) return refuse("texels past the picture's edge lie in its drawn pages");
+                if ((out_pages & S->dpages).any()) {
+                    if (g_log) {
+                        char key[220];
+                        std::snprintf(key, sizeof key, "edge detail: tex %u/%u/%02X u %.3f..%.3f v %.3f..%.3f rect %d..%d x %d..%d modes %u/%u bilinear %u fst %u pic %dx%d", s[12], s[13], s[14], used[i].u0, used[i].u1, used[i].v0, used[i].v1,
+                                      u.x0, u.x1, u.y0, u.y1, (s[7] >> 24) & 3u, (s[7] >> 26) & 3u, (s[0] >> 14) & 1u, (s[0] >> 4) & 1u, SG.w, SG.h);
+                        ++LV.st.kinds[key].first;
+                    }
+                    return refuse("texels past the picture's edge lie in its drawn pages");
+                }
             }
             if (!in.empty()) {
                 need = unite(need, in);
                 pages_of(s[12], s[13], s[14], in.x0, in.y0, in.x1, in.y1, used_pages);
                 if (self) copy_box = unite(copy_box, in);
+            }
+            if (!in_wrap.empty()) {
+                need = unite(need, in_wrap);
+                pages_of(s[12], s[13], s[14], in_wrap.x0, in_wrap.y0, in_wrap.x1, in_wrap.y1, used_pages);
+                if (self) copy_box = unite(copy_box, in_wrap);
             }
             fed[i] = 1;
             any = true;
@@ -4086,7 +4146,7 @@ bool batch(const LiveBatch &b) {
         if (!g_gpu.ctx->decoded || w[24] >= (1u << 23)) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
         w[43] = atlas_loc(w[24]);  // its place in the texture array (live::Atlas), or none
         w[40] = looks[i].alpha_out ? 1u : 0u;
-        w[41] = (fed[i] == 1 ? 3u : 0u) | (upscaled_src[i] ? 4u : 0u) | (kscaled && w[24] != 0xFFFFFFFFu ? 8u : 0u) | (fed[i] == 4 ? 16u : 0u);  // bit 4: read through the layout of the picture (pick_layout_source)
+        w[41] = (fed[i] == 1 ? 3u | (edge_wraps(*S) ? 32u : 0u) : 0u) | (upscaled_src[i] ? 4u : 0u) | (kscaled && w[24] != 0xFFFFFFFFu ? 8u : 0u) | (fed[i] == 4 ? 16u : 0u);  // bit 4: read through the layout of the picture (pick_layout_source)
         if (fed[i] == 4) w[45] = S->fbp, w[46] = S->fbw | static_cast<std::uint32_t>(S->g->h) << 16;  // the picture: base, width, height
         w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;
         w[44] = w[3] == 0 && (w[4] >> 24) != 0xFFu ? w[4] >> 24 : 0u;  // the alpha bits a partial mask keeps (Look::amask), read by the shader  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)
@@ -4109,6 +4169,8 @@ bool batch(const LiveBatch &b) {
             const std::uint32_t t = looks[i].tex;
             const int slot = t != 0 ? static_cast<int>(t) : (w[41] & 1u) ? 6 : (w[41] & 4u) ? 7 : w[24] != 0xFFFFFFFFu ? 8 : 9;
             g_tex_px[slot] += px;
+            g_key_px[pipe_key(looks[i], false, false)] += px;
+            if (t == 4u || t == 2u) g_tex4_px[static_cast<std::uint64_t>(t) << 60 | static_cast<std::uint64_t>(w[14] & 0x3Fu) << 48 | static_cast<std::uint64_t>(w[15] & 0xFFFFu) << 32 | (w[12] & 0xFFFFFFFFu)] += px;
             if (t == 2 && w[43] == 0xFFFFFFFFu) {
                 g_tex_px[10] += px;
                 if ((w[15] & 0xFFu) < 6 && (w[15] >> 8) > 6) g_tex_px[11] += px;
@@ -5487,6 +5549,22 @@ void live_stats() {
         double all = 0;
         for (int k = 0; k < 10; ++k) all += g_tex_px[k];
         for (int k = 1; k < 10; ++k) std::fprintf(stderr, "[hw-live] pixels %-32s %6.2f %%\n", kN[k], all > 0 ? 100.0 * g_tex_px[k] / all : 0.0);
+        {
+            std::vector<std::pair<double, std::uint64_t>> keys;
+            for (const auto &kv : g_key_px) keys.emplace_back(kv.second, kv.first);
+            std::sort(keys.rbegin(), keys.rend());
+            for (std::size_t k = 0; k < keys.size() && k < 25; ++k)
+                std::fprintf(stderr, "[hw-live] pipeline %llx (tex %llu dual %llu) %6.2f %%\n", static_cast<unsigned long long>(keys[k].second),
+                             static_cast<unsigned long long>(((keys[k].second >> 29) & 3u) | ((keys[k].second >> 33) & 1u) << 2), static_cast<unsigned long long>((keys[k].second >> 19) & 1u), all > 0 ? 100.0 * keys[k].first / all : 0.0);
+        }
+        std::vector<std::pair<double, std::uint64_t>> top;
+        for (const auto &kv : g_tex4_px) top.emplace_back(kv.second, kv.first);
+        std::sort(top.rbegin(), top.rend());
+        for (std::size_t k = 0; k < top.size() && k < 30; ++k) {
+            const std::uint64_t q = top[k].second;
+            std::fprintf(stderr, "[hw-live] tex%llu psm %02llx size %llux%llu w12 %08llx %6.2f %%\n", static_cast<unsigned long long>(q >> 60), static_cast<unsigned long long>((q >> 48) & 0x3F),
+                         1ull << ((q >> 32) & 0xFF), 1ull << ((q >> 40) & 0xFF), static_cast<unsigned long long>(q & 0xFFFFFFFFu), all > 0 ? 100.0 * top[k].first / all : 0.0);
+        }
         std::fprintf(stderr, "[hw-live] pixels of TEX 2 with no place in the texture array %6.2f %% (narrow and tall %6.2f %%)\n", all > 0 ? 100.0 * g_tex_px[10] / all : 0.0, all > 0 ? 100.0 * g_tex_px[11] / all : 0.0);
     }
     using namespace live;

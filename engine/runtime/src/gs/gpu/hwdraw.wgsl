@@ -46,6 +46,9 @@ fn hscale() -> u32 {
 // graphics memory word gs.wgsl reads for this pixel (fetch k). 0 outside shade (one sample, as before).
 var<private> own_sub: vec2<i32> = vec2<i32>(0, 0);
 var<private> own_k: u32 = 0u;
+// setup word 41 bit 5 (set by shade): the picture spans its buffer's width in 64 x 32 pages, so a texel right of it is the picture's own
+// pixel 32 rows down (the pages of a row continue in the next row of pages: (x - W, y + 32) per W), read from the card where that lies in it
+var<private> edge_wrap: bool = false;
 
 // A word of a kept decoded copy: one per texel, or (scaled: setup word 41 bit 3, pictures at the internal scale) every sample of every texel, the
 // pixel's own sample as the read from memory takes it (raw_axes, own_k): texel (x, y), sample (sx, sy) at (y * n + sy) * (n << tw) + x * n + sx.
@@ -269,10 +272,33 @@ fn target_raw_at(t: Tex, ps: vec2<i32>) -> u32 {
     return c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
 }
 
+// target_texel before convert(): the raw texel from the card, or from memory past the picture's edge (so that four taps share one convert4)
+fn target_raw_edge(t: Tex, x: u32, y: u32, edge_mem: bool) -> u32 {
+    let d = textureDimensions(src_tex) / hscale();
+    if (edge_mem && (x >= d.x || y >= d.y)) {
+        if (edge_wrap && x >= d.x && y < d.y) {
+            let r = x / d.x;
+            let py = y + 32u * r;
+            if (py < d.y) {
+                return target_raw(t, i32(x - r * d.x), i32(py));
+            }
+        }
+        return raw_axes(t, axis_x(t, x), axis_y(t, y));
+    }
+    return target_raw(t, i32(x), i32(y));
+}
+
 // edge_mem (setup word 41 bit 1): a texel past the picture's edge is read from graphics memory (the card path made sure memory is current there), not clamped to the edge
 fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
     let d = textureDimensions(src_tex) / hscale();
     if (edge_mem && (x >= d.x || y >= d.y)) {
+        if (edge_wrap && x >= d.x && y < d.y) {
+            let r = x / d.x;
+            let py = y + 32u * r;
+            if (py < d.y) {
+                return unpack(convert(t, target_raw(t, i32(x - r * d.x), i32(py))));
+            }
+        }
         return texel_axes(t, axis_x(t, x), axis_y(t, y));
     }
     return unpack(convert(t, target_raw(t, i32(x), i32(y))));
@@ -304,6 +330,13 @@ fn fine_tap(t: Tex, hx: i32, hy: i32, w: Wrap, from_target: bool, edge_mem: bool
         let d = textureDimensions(src_tex) / hscale();
         if (!edge_mem || (x < d.x && y < d.y)) {
             return unpack(convert(t, target_raw_at(t, vec2<i32>(i32(x) * n + sx, i32(y) * n + sy))));
+        }
+        if (edge_wrap && x >= d.x && y < d.y) {
+            let r = x / d.x;
+            let py = y + 32u * r;
+            if (py < d.y) {
+                return unpack(convert(t, target_raw_at(t, vec2<i32>(i32(x - r * d.x) * n + sx, i32(py) * n + sy))));
+            }
         }
     }
     return unpack(convert(t, raw_axes_k(t, axis_x(t, x), axis_y(t, y), u32(sy * n + sx))));
@@ -589,6 +622,7 @@ fn shade(in: VOut) -> Shaded {
             tex = load_tex(b);
         }
         let edge_mem = TEX != 2u && TEX != 4u && TEX != 5u && (in.w2.z & 2u) != 0u;
+        edge_wrap = (in.w2.z & 32u) != 0u;
         var t: vec4<f32>;
         // The filter by the GS's level of detail (gs.wgsl mip_pick, TEX1 in setup word 42): magnified (LOD <= 0) MMAG's, reduced MMIN's
         // (level 0 only: a setup that reads higher levels takes level 0's filter). Without it every pixel took MMAG's bilinear, and a far
@@ -655,10 +689,12 @@ fn shade(in: VOut) -> Shaded {
             var t01: vec4<f32>;
             var t11: vec4<f32>;
             if (from_target) {
-                t00 = target_texel(tex, xa, ya, edge_mem);
-                t10 = target_texel(tex, xb, ya, edge_mem);
-                t01 = target_texel(tex, xa, yb, edge_mem);
-                t11 = target_texel(tex, xb, yb, edge_mem);
+                let c = convert4(tex, vec4<u32>(target_raw_edge(tex, xa, ya, edge_mem), target_raw_edge(tex, xb, ya, edge_mem),
+                                                target_raw_edge(tex, xa, yb, edge_mem), target_raw_edge(tex, xb, yb, edge_mem)));
+                t00 = unpack(c.x);
+                t10 = unpack(c.y);
+                t01 = unpack(c.z);
+                t11 = unpack(c.w);
             } else if (in_atlas) {
                 t00 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xa), i32(ya)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
                 t10 = floor(textureLoad(atlas, a_at + vec2<i32>(i32(xb), i32(ya)), a_layer, 0) * 255.0 + vec4<f32>(0.5));
