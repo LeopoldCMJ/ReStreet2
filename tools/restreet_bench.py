@@ -5,7 +5,9 @@ Each renderer plays the same match from a new save card (the presses of tests: s
 until the match, then plays MEASURE frames at the normal pace in the game window, and the frame times give: mean frames per second,
 the 1 % low (the mean of the slowest 1 % of frames), the lowest, the 95th and 99th percentile frame time, the longest frame, and how many
 frames took longer than 33 ms (below 30 frames per second), and the GPU's clock while it worked (the median of four readings a second, from /sys; a
-laptop's power profile shows here). The player's own card and mods are not touched or used. Results also go to
+laptop's power profile shows here). The player's own card and mods are not touched or used.
+The present percentiles measure the gaps between successful WebGPU present calls returning, not physical scanout.
+Use --textures DIR to include an existing texture override directory without loading other mods. Results also go to
 RESTREET_HOME/bench/<time>.json, and what moved since the last bench at the same scale is printed under the table (after a driver or power
 setting change, for example). A run takes about two minutes per renderer.
 """
@@ -54,6 +56,14 @@ def read_frame_log(path: Path, first: int) -> list[float]:
         if len(f) >= 2 and f[0].isdigit() and int(f[0]) >= first:
             out.append(float(f[1]))
     return out
+
+
+def present_stats(path: Path, first: int) -> dict:
+    """Surface handoffs. Some backends and older builds have no present log."""
+    if not path.is_file():
+        return {}
+    intervals = read_frame_log(path, first)
+    return {"present": frame_stats(intervals)} if intervals else {}
 
 
 def gpu_clock_file(root: Path = Path("/")) -> Path | None:
@@ -111,14 +121,14 @@ class ClockSampler:
             self._thread.join()
 
 
-def previous_run(folder: Path, scale: int) -> dict | None:
+def previous_run(folder: Path, scale: int, textures: bool = False) -> dict | None:
     """The newest saved bench at this scale (RESTREET_HOME/bench/<time>.json), read before this run's is saved."""
     for path in sorted(Path(folder).glob("*.json"), reverse=True):
         try:
             run = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if run.get("scale") == scale:
+        if run.get("scale") == scale and run.get("textures", False) == textures:
             return run
     return None
 
@@ -145,6 +155,10 @@ def table(results: dict) -> str:
     keys = ["mean_fps", "low1_fps", "min_fps", "median_ms", "p95_ms", "p99_ms", "max_ms", "over_33ms", "gpu_mhz_median"]
     head = ["renderer", "mean fps", "1% low", "lowest", "median ms", "p95 ms", "p99 ms", "longest ms", ">33 ms", "GPU MHz"]
     rows = [head] + [[name] + [str(r.get(k, "-")) for k in keys] for name, r in results.items()]
+    if any("present" in r for r in results.values()):
+        head.extend(["present p95 ms", "present p99 ms"])
+        for row, result in zip(rows[1:], results.values()):
+            row.extend(str(result.get("present", {}).get(k, "-")) for k in ("p95_ms", "p99_ms"))
     width = [max(len(row[i]) for row in rows) for i in range(len(head))]
     return "\n".join("  ".join(c.rjust(width[i]) if i else c.ljust(width[i]) for i, c in enumerate(row)) for row in rows)
 
@@ -156,36 +170,52 @@ def main(argv=None) -> int:
     import paths
     ap.add_argument("--data-dir", default=str(paths.HOME))
     ap.add_argument("--scale", type=int, default=3, help="inner resolution (1 to 4, default 3: about 1080 lines)")
+    ap.add_argument("--textures", type=Path, help="directory with textures_index.tsv, e.g. the installed layers/modded/textures")
     ap.add_argument("--renderers", default="classic,gpu")
     ap.add_argument("--measure", type=int, default=3000, help="frames measured (default 3000: 50 seconds)")
     ap.add_argument("--env", action="append", default=[], metavar="K=V", help="extra runtime settings for both renderers (PS2_NO_LIMIT=1: no speed limit, to measure throughput)")
     a = ap.parse_args(argv)
     data = Path(a.data_dir).expanduser()
+    if a.textures and not (a.textures.expanduser() / "textures_index.tsv").is_file():
+        ap.error("--textures needs a directory containing textures_index.tsv")
     results = {}
     for renderer in a.renderers.split(","):
         with tempfile.TemporaryDirectory(prefix="restreet-bench-") as tmp:
             log = Path(tmp) / "frames.log"
+            present = Path(tmp) / "present.log"
+            # The runner reads the picture look beside the temporary card. Keep the saved
+            # look without changing the scripted input or the player's own keys.ini.
+            if (data / "keys.ini").is_file():
+                for line in (data / "keys.ini").read_text(errors="replace").splitlines():
+                    if line.partition("=")[0].strip() == "look":
+                        (Path(tmp) / "keys.ini").write_text(line + "\n")
+                        break
             args = ["--exe", a.exe, "--elf", a.elf, "--disc", a.disc, "--cwd", a.cwd, "--data-dir", str(data), "--no-mods",
-                    "--renderer", renderer, "--card", str(Path(tmp) / "card.ps2"), "--frames", str(MATCH + a.measure),
-                    "--env", f"PS2_SCALE={a.scale}", "--env", f"PS2_FRAME_LOG={log}", "--env", f"PS2_FAST_BOOT={MATCH - 200}"] + [x for kv in a.env for x in ("--env", kv)]
+                    "--renderer", renderer, "--no-warm-up", "--card", str(Path(tmp) / "card.ps2"), "--frames", str(MATCH + a.measure),
+                    "--env", f"PS2_PRESENT_TIMES={present}", "--env", f"PS2_SCALE={a.scale}", "--env", f"PS2_FRAME_LOG={log}", "--env", f"PS2_FAST_BOOT={MATCH - 200}"] + [x for kv in a.env for x in ("--env", kv)]
+            if a.textures:
+                args += ["--env", f"PS2_TEX_OVERRIDE_DIR={a.textures.expanduser().resolve()}"]
             for f, button, length in PRESSES:
                 args += ["--press", f"{f}:{button}:{length}"]
             print(f"[bench] {renderer} at {a.scale}x: booting to a match, then {a.measure} frames...", flush=True)
             with ClockSampler(log, MATCH) as clock:
                 code = restreet_play.main(args)
-            frames = read_frame_log(log, MATCH) if log.exists() else []
+            frames = read_frame_log(log, MATCH + 1) if log.exists() else []
             if os.environ.get("RESTREET_BENCH_FRAMES") and log.exists():  # keep the per-frame log (frame wall_ms cpu_ms wait_window_ms ...) for a look at slow frames
-                shutil.copyfile(log, Path(os.environ["RESTREET_BENCH_FRAMES"]).expanduser())
-            results[renderer] = {**frame_stats(frames), **clock_summary(clock.samples)} if frames else {"error": f"no frames (exit {code})"}
+                dest = Path(os.environ["RESTREET_BENCH_FRAMES"].replace("{renderer}", renderer)).expanduser()
+                shutil.copyfile(log, dest)
+                if present.exists():
+                    shutil.copyfile(present, str(dest) + ".present")
+            results[renderer] = {**frame_stats(frames), **clock_summary(clock.samples), **present_stats(present, MATCH + 1)} if frames else {"error": f"no frames (exit {code})"}
     print(table(results))
     import speed_hints
     found = speed_hints.hints()
     if found: print(speed_hints.report())
-    if changes := compare(results, previous_run(data / "bench", a.scale)):
+    if changes := compare(results, previous_run(data / "bench", a.scale, bool(a.textures))):
         print("Since the last bench at this scale:\n  " + "\n  ".join(changes))
     out = data / "bench" / time.strftime("%Y%m%d-%H%M%S.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"scale": a.scale, "measure": a.measure, "results": results, "speed_hints": [h.what for h in found]}, indent=1))
+    out.write_text(json.dumps({"scale": a.scale, "measure": a.measure, "textures": bool(a.textures), "results": results, "speed_hints": [h.what for h in found]}, indent=1))
     print(f"[bench] saved {out}")
     return 0 if all("error" not in r for r in results.values()) else 1
 

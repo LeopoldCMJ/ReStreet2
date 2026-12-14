@@ -63,3 +63,21 @@ def test_compare_with_the_last_run(tmp_path):
     now = {"gpu": {"mean_fps": 59.1, "low1_fps": 30.0, "gpu_mhz_median": 1800}, "classic": {"mean_fps": 47.0}}
     lines = restreet_bench.compare(now, last)
     assert lines == ["gpu: mean fps 52.9 -> 59.1 (+6.2), 1% low 23.4 -> 30.0 (+6.6), GPU MHz 1250 -> 1800 (+550)"]
+
+
+def test_present_intervals(tmp_path):
+    p = tmp_path / "present.log"
+    assert not restreet_bench.present_stats(p, 8601)
+    p.write_text("frame interval_ms\n8600 52.3\n8601 16.66\n8602 27.1\n")
+    stats = restreet_bench.present_stats(p, 8601)
+    assert stats["present"]["frames"] == 2
+    assert stats["present"]["p99_ms"] == 27.1
+    table = restreet_bench.table({"gpu": stats, "classic": {}})
+    assert "present p99 ms" in table and "27.1" in table
+
+
+def test_separate_texture_benchmarks(tmp_path):
+    (tmp_path / "1.json").write_text('{"scale": 3, "textures": false}')
+    (tmp_path / "2.json").write_text('{"scale": 3, "textures": true}')
+    assert restreet_bench.previous_run(tmp_path, 3)["textures"] is False
+    assert restreet_bench.previous_run(tmp_path, 3, True)["textures"] is True

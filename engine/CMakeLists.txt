@@ -202,6 +202,7 @@ if(NOT EMSCRIPTEN)
     add_executable(ps2lobbylinktest EXCLUDE_FROM_ALL tests/lobby_link.cpp host/lobby_link.cpp)
     target_link_libraries(ps2lobbylinktest PRIVATE Threads::Threads)
     add_executable(ps2pacetest EXCLUDE_FROM_ALL tests/pace.cpp)
+    add_executable(ps2graphicstest EXCLUDE_FROM_ALL tests/graphics_settings.cpp)
     target_include_directories(ps2pacetest PRIVATE runtime/include)
     # the lines of the picture each video mode shows (480p must not be cut like a TV picture): ninja ps2displaylinestest
     add_executable(ps2displaylinestest EXCLUDE_FROM_ALL tests/display_lines.cpp)

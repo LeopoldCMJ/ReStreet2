@@ -106,6 +106,11 @@ fn vs(v: VIn) -> VOut {
     o.w0 = vec4<u32>(setups[b], setups[b + 7u], setups[b + 8u], setups[b + 9u]);
     o.w1 = vec4<u32>(setups[b + 14u], setups[b + 15u], setups[b + 18u], setups[b + 19u]);
     o.w2 = vec4<u32>(setups[b + 21u], setups[b + 24u], setups[b + 41u], setups[b + 42u]);
+    // Replacement textures use enlarged texel coordinates. STQ already scales with w1.y.
+    let hd = o.w2.z >> 6u;
+    if (hd != 0u && (o.w0.x & F_FST) != 0u) {
+        o.st = vec3<f32>(v.st.xy * f32(1u << hd), v.st.z);
+    }
     o.w3 = vec4<u32>(setups[b + 40u], setups[b + 20u], setups[b + 43u], setups[b + 44u]);
     o.w4 = vec2<u32>(setups[b + 45u], setups[b + 46u]);
     return o;
@@ -583,7 +588,7 @@ fn shade(in: VOut) -> Shaded {
             let direct_fmt = tpsm == 0x00u || tpsm == 0x01u || tpsm == 0x02u || tpsm == 0x0Au || tpsm >= 0x30u;
             let drawn = (in.w2.z & 5u) != 0u;
             let nearest = (flags & F_BILINEAR) == 0u;
-            let point = !drawn && (nearest || direct_fmt);
+            let point = !drawn && (in.w2.z >> 6u) == 0u && (nearest || direct_fmt);
             let stretched = point && nearest && direct_fmt;
             let sf = f32(n_sc);
             let centre = 0.5 - 0.5 * sf;  // in target pixels: (0.5 / scale - 0.5) console pixels

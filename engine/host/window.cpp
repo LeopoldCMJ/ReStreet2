@@ -2184,15 +2184,19 @@ bool audio_paced() {
 
 constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
 
-// Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
-// a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
+// Sleep for most of the wait, then yield until the deadline. SDL_Delay needs a longer margin.
 void wait_until(std::uint64_t target) {
     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
     for (;;) {
         const std::uint64_t now = SDL_GetPerformanceCounter();
         if (now >= target) return;
         const double left_ms = static_cast<double>(target - now) * 1000.0 / static_cast<double>(frequency);
+#ifdef __linux__
+        // Leave only the last fraction of a millisecond to yield on a high-resolution timer.
+        if (left_ms > 0.35) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(left_ms - 0.25));
+#else
         if (left_ms > 2.0) SDL_Delay(static_cast<Uint32>(left_ms - 1.5));
+#endif
         else std::this_thread::yield();
     }
 }
@@ -2880,11 +2884,17 @@ int run_window(const std::function<int()> &emulate) {
     ps2::g_options.on_vblank = [] {
         g_emu_frames.fetch_add(1, std::memory_order_relaxed);
         follow_game_widescreen();
+        // Let the drawing thread work while the clock runs, then release the picture at
+        // the deadline. PS2_PACE_BEFORE_PRESENT=0 restores the previous order.
+        static const bool before = ps2::os::env("PS2_PACE_BEFORE_PRESENT") != "0" && !audio_paced();
+        const auto start = WaitLog::Clock::now();
+        if (before) pace();
         const auto t0 = WaitLog::Clock::now();
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();
-        pace();
+        if (!before) pace();
         hold_for_menu();
+        const double pace_ms = std::chrono::duration<double, std::milli>(t0 - start).count() + WaitLog::ms(t1);
         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: a frame of the emulation thread that took long, and what it waited for (docs/hitches.md)
             static auto last = WaitLog::Clock::now();
             static double last_cpu = ps2::hitch::thread_cpu_ms();
@@ -2892,15 +2902,15 @@ int run_window(const std::function<int()> &emulate) {
             const double frame_ms = std::chrono::duration<double, std::milli>(now - last).count(), cpu = ps2::hitch::thread_cpu_ms();
             if (frame_ms > ps2::hitch::threshold_ms())
                 std::fprintf(stderr, "[hitch] frame %llu took %.1f ms: waited for the window thread %.1f ms, for the sound %.1f ms; the emulation thread itself used %.1f ms of CPU; sound queued %.0f ms\n",
-                             static_cast<unsigned long long>(ps2::frames_run()), frame_ms, std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), cpu - last_cpu, queued_ms());
+                             static_cast<unsigned long long>(ps2::frames_run()), frame_ms, std::chrono::duration<double, std::milli>(t1 - t0).count(), pace_ms, cpu - last_cpu, queued_ms());
             last = now;
             last_cpu = cpu;
         }
         if (g_frame_log.file)
-            g_frame_log.frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms());
+            g_frame_log.frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), pace_ms, queued_ms());
         if (g_waits.on) {
             g_waits.post += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            g_waits.sound += WaitLog::ms(t1);
+            g_waits.sound += pace_ms;
             g_waits.emulation_frame();
         }
     };

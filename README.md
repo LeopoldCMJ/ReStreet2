@@ -41,6 +41,17 @@ so it may be slower than its CPU suggests. Reports from a Mac are welcome. The C
 `./restreet bench` measures a match with both renderers (classic and GPU; **Options > Graphics > Renderer** picks one). On Intel laptops
 with the xe driver, a GPU power profile of `power_saving` keeps the graphics clock low; `./restreet doctor` says so and gives the command.
 
+For an integrated GPU, start at **2×** with the **GPU** renderer. HD texture packs work independently of the resolution.
+To test 3× with an installed pack and **Upscaled detail** off, run
+
+```sh
+./restreet bench --renderers gpu --scale 3 --env PS2_GPU_HW_FINE=5 \
+  --textures "$HOME/.local/share/restreet/layers/modded/textures"
+```
+
+Omit `--textures` for the base game. Compare **present p99 ms** across runs to see how evenly the renderer hands frames to
+the driver. A 60 FPS frame takes 16.7 ms. These timings do not measure display refresh or controller latency.
+
 ## In the game
 
 - Controllers: Pick Sides and Options show a **Controllers** prompt. Every controller is named and every player takes one; four can play.

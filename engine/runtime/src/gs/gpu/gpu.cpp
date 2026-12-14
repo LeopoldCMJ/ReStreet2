@@ -41,6 +41,7 @@
 #endif
 
 #include "trusted.hpp"
+#include "replacement.hpp"
 #include "hwcache.hpp"
 #include "hwstat.hpp"
 
@@ -70,7 +71,7 @@ static_assert(kKindMask == tiles::kKindMask, "the tile lists (tiles.cpp) read th
 constexpr std::uint32_t kSetupWords = 40;  // 25 fields, then the texture, frame and depth formats as the shader needs them (fmt_words)
 constexpr std::uint32_t kMipWords = 8;     // the mipmap words of a setup, in a table beside the setups (Batch::mips, make_mip)
 constexpr std::uint32_t kDecodedWords = 4u << 20;
-constexpr std::uint32_t kDecodedOverrideWords = 28u << 20;  // allocated in g_decoded only when PS2_TEX_OVERRIDES is enabled
+constexpr std::uint32_t kDecodedOverrideWords = replacement::words;  // allocated in g_decoded only when PS2_TEX_OVERRIDES is enabled
 constexpr std::uint32_t kDecodePrims = 64;
 
 
@@ -455,6 +456,7 @@ std::vector<std::uint32_t> g_shape_params;  // the parameter records of this sub
 namespace post {
 struct Job {
     WGPUCommandEncoder enc = nullptr;
+    std::uint32_t frame = 0;
     WGPUTexture texture = nullptr;  // present this surface texture after the submit (with its view)
     WGPUTextureView view = nullptr;
     WGPUBuffer data = nullptr, params = nullptr;
@@ -1128,6 +1130,7 @@ bool rendered(const Range &r) {
 // is dispatched. Off with PS2_DECODE_CACHE=0; PS2_DECODE_CACHE_STAT=1 prints what it did every 300 frames.
 constexpr std::uint32_t kCachedOrder = 23;  // 8 Mi words (32 MB), handed out in powers of two (a decoded texture is 2^(tw + th) words)
 constexpr std::uint32_t kCachedWords = 1u << kCachedOrder;
+static_assert(kCachedWords + kDecodedWords == replacement::begin);
 bool g_dec_on = true, g_dec_small = true, g_dec_stat = false;
 bool g_batch_amask = false, g_batch_other = false;  // the open batch has shapes with a partial alpha-byte mask / without (see draw(), the card's Look::amask)
 // Palettes made on the processor (card path; PS2_GPU_CPU_CLUT=1 on): a palette load whose source blocks hold only bytes the game uploaded (the processor's copy of
@@ -1408,6 +1411,9 @@ void kept_drop(std::uint32_t i) {
 }
 
 void dec_reset() {
+    if (g_live)
+        for (const auto &entry : g_kept)
+            if (entry.live) hw::atlas_drop(entry.offset);
     g_kept.clear();
     g_kept_free.clear();
     g_kept_index.clear();
@@ -2688,6 +2694,27 @@ void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint3
 constexpr std::uint32_t kTextWords = 4u << 20;
 std::unordered_map<std::uint64_t, std::uint32_t> g_text_dec;
 std::uint32_t g_text_used = 0;
+// Queue writes happen before the whole command buffer. If an area fills up, leave
+// already recorded draws intact and use the original texture until the next submit.
+bool g_reset_text = false, g_reset_overrides = false;
+std::uint64_t g_last_replacement_submit = 0;
+
+void recycle_replacements() {
+    if (g_last_replacement_submit == g_submits) return;
+    g_last_replacement_submit = g_submits;
+    if (!g_reset_text && !g_reset_overrides) return;
+    post::drain();
+    if (g_reset_text) {
+        g_text_used = 0;
+        g_text_dec.clear();
+        g_reset_text = false;
+    }
+    if (g_reset_overrides) {
+        g_override_used = 0;
+        for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
+        g_reset_overrides = false;
+    }
+}
 
 bool text_palette(const std::uint32_t *w) {
     if (w[14] != PSMT4 || w[16] != PSMCT32 || g_dump_clut.size() < kClutSlots) return false;
@@ -2713,6 +2740,10 @@ std::uint32_t text_override(const std::uint32_t *w, std::uint32_t base_w, std::u
     const int n = g_scale > 2 ? 4 : 2, sw = static_cast<int>(base_w), sh = static_cast<int>(base_h);
     const std::uint32_t count = base_w * base_h * static_cast<std::uint32_t>(n * n);
     if (count > kTextWords) return 0xFFFFFFFFu;
+    if (g_text_used + count > kTextWords) {
+        g_reset_text = true;
+        return 0xFFFFFFFFu;
+    }
     std::uint32_t used_w = base_w, used_h = base_h;
     uploaded_part(w, used_w, used_h);
     std::vector<float> src(static_cast<std::size_t>(sw) * sh), mid(static_cast<std::size_t>(sw) * n * sh);
@@ -2758,17 +2789,13 @@ std::uint32_t text_override(const std::uint32_t *w, std::uint32_t base_w, std::u
                 out[(static_cast<std::size_t>(y) * n + k) * ow + x] = rgb | (static_cast<std::uint32_t>(e + 0.5f) << 24u);
             }
     }
-    if (g_text_used + count > kTextWords) {
-        g_text_used = 0;
-        g_text_dec.clear();
-    }
     const std::uint32_t offset = kCachedWords + kDecodedWords + (kDecodedOverrideWords - kTextWords) + g_text_used;
     g_text_used += count;
     wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(offset) * 4, out.data(), static_cast<std::uint64_t>(count) * 4);
     return g_text_dec[key] = offset | ((n == 4 ? 2u : 1u) << 28);
 }
 
-// Called during plan_decodes: never calls stat(); reads only in-memory flags updated at upload time and every 120 frames at frame end.
+// Check a file on first use. Later draws read the flags updated by the hot reload scan.
 std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
     if (!g_tex_overrides_enabled) return 0xFFFFFFFFu;
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
@@ -2790,6 +2817,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     }
     if (!e.modified || base_w != e.orig_w || base_h != e.orig_h) return 0xFFFFFFFFu;
     if (!e.dirty && e.cached_dec != 0xFFFFFFFFu) return e.cached_dec;
+    if (g_reset_overrides) return 0xFFFFFFFFu;
 
     std::uint32_t png_w = 0, png_h = 0;
     std::vector<std::uint32_t> words;
@@ -2808,10 +2836,10 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     }
 
     const auto word_count = static_cast<std::uint32_t>(words.size());
+    if (word_count > kDecodedOverrideWords - kTextWords) return 0xFFFFFFFFu;
     if (g_override_used + word_count > kDecodedOverrideWords - kTextWords) {
-        g_override_used = 0;
-        for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
-        if (word_count > kDecodedOverrideWords - kTextWords) return 0xFFFFFFFFu;
+        g_reset_overrides = true;
+        return 0xFFFFFFFFu;
     }
     const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
     g_override_used += word_count;
@@ -2890,53 +2918,60 @@ hw::Foot decode_foot(const std::uint32_t *w, std::uint32_t offset, std::uint32_t
     return f;
 }
 
-void plan_decodes(std::uint32_t prims) {
+void ensure_setup_taps(std::uint32_t prims, std::uint32_t setups) {
     Batch &b = g_batch;
-    g_decodes.clear();
-    g_assigned.clear();
-    g_setup_taps.clear();
-    const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
-    const auto ensure_setup_taps = [&] {
-        if (g_setup_taps.empty()) {
-            g_setup_taps.assign(setups, 0.0);
-            for (std::uint32_t q = 0; q < prims; ++q) {
-                const std::uint32_t *rec = b.prims.data() + q * kPrimWords;
-                if (rec[0] < setups)
-                    g_setup_taps[rec[0]] += static_cast<double>((rec[3] & 0xFFFFu) - (rec[2] & 0xFFFFu) + 1) * static_cast<double>((rec[3] >> 16) - (rec[2] >> 16) + 1);
-            }
+    if (g_setup_taps.empty()) {
+        g_setup_taps.assign(setups, 0.0);
+        for (std::uint32_t q = 0; q < prims; ++q) {
+            const std::uint32_t *rec = b.prims.data() + q * kPrimWords;
+            if (rec[0] < setups)
+                g_setup_taps[rec[0]] += static_cast<double>((rec[3] & 0xFFFFu) - (rec[2] & 0xFFFFu) + 1) * static_cast<double>((rec[3] >> 16) - (rec[2] >> 16) + 1);
         }
-    };
-    if (g_tex_dump_enabled || g_tex_overrides_enabled) {
-        for (std::uint32_t i = 0; i < setups; ++i) {
-            std::uint32_t *w = b.setups.data() + i * kSetupWords;
-            if (!(w[0] & 2u)) continue;
-            const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
-            const std::uint32_t bw = 1u << tw, bh = 1u << th;
-            // Large dynamic text/glyph pages (such as Silent Hill 2's 512x512 message pages) are drawn with only a few pixels per setup:
-            // skip them for both dumping and overriding so text pages are not snapshotted or frozen when loading a dumped folder back.
-            // Unfiltered draws also unpack data (palette indices, code books) that only works unchanged: never dump or replace what they read.
-            bool skip_sparse_page = !(w[0] & 16384u);
-            if (bw * bh >= 262144u) {
-                ensure_setup_taps();
-                const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0);
-                if (taps * 8.0 < static_cast<double>(bw * bh)) skip_sparse_page = true;
-            }
-            if (!skip_sparse_page) {
-                if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
-                if (g_tex_overrides_enabled) {
-                    std::uint32_t ov = resolve_tex_override(w, bw, bh);
-                    if (ov == 0xFFFFFFFFu) ov = text_override(w, bw, bh);
-                    if (ov != 0xFFFFFFFFu) {
-                        w[24] = ov;
-                        // the replacement is read, not the upscaled picture the GS drew
-                        if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(bw) - 1, static_cast<int>(bh) - 1)))
-                            for (std::uint32_t k = 0; k < prims; ++k)
-                                if (std::uint32_t *rec = b.prims.data() + k * kPrimWords; rec[0] == i) rec[1] &= ~kUpscaledSource;
-                    }
+    }
+}
+
+// The card and the painter must see the same replacements before either chooses a decode.
+// The original setup stays in console coordinates in case the card declines the batch.
+void plan_replacements(std::uint32_t prims) {
+    recycle_replacements();
+    Batch &b = g_batch;
+    const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
+    for (std::uint32_t i = 0; i < setups; ++i) {
+        std::uint32_t *w = b.setups.data() + i * kSetupWords;
+        if (!(w[0] & 2u)) continue;
+        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+        const std::uint32_t bw = 1u << tw, bh = 1u << th;
+        // Large dynamic text/glyph pages (such as Silent Hill 2's 512x512 message pages) are drawn with only a few pixels per setup:
+        // skip them for both dumping and overriding so text pages are not snapshotted or frozen when loading a dumped folder back.
+        // Unfiltered draws also unpack data (palette indices, code books) that only works unchanged: never dump or replace what they read.
+        bool skip_sparse_page = !(w[0] & 16384u);
+        if (bw * bh >= 262144u) {
+            ensure_setup_taps(prims, setups);
+            const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0);
+            if (taps * 8.0 < static_cast<double>(bw * bh)) skip_sparse_page = true;
+        }
+        if (!skip_sparse_page && replacement::region_fits(w)) {
+            if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
+            if (g_tex_overrides_enabled) {
+                std::uint32_t ov = resolve_tex_override(w, bw, bh);
+                if (ov == 0xFFFFFFFFu) ov = text_override(w, bw, bh);
+                if (ov != 0xFFFFFFFFu) {
+                    w[24] = ov;
+                    // the replacement is read, not the upscaled picture the GS drew
+                    if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(bw) - 1, static_cast<int>(bh) - 1)))
+                        for (std::uint32_t k = 0; k < prims; ++k)
+                            if (std::uint32_t *rec = b.prims.data() + k * kPrimWords; rec[0] == i) rec[1] &= ~kUpscaledSource;
                 }
             }
         }
     }
+}
+
+void plan_decodes(std::uint32_t prims) {
+    Batch &b = g_batch;
+    g_decodes.clear();
+    g_assigned.clear();
+    const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
     if (!g_decode) return;
     const bool big = prims > kDecodePrims, cache = g_dec_on && !hw::enabled();
     if (!big && !(cache && g_dec_small)) return;  // a small batch decodes nothing, but may read what is kept
@@ -2946,10 +2981,7 @@ void plan_decodes(std::uint32_t prims) {
         std::uint32_t *w = b.setups.data() + i * kSetupWords;
         if (!(w[0] & 2u) || w[24] != 0xFFFFFFFFu) continue;
         const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
-        const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
-        const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
-        // every set-up checks its own clamp or repeat region against the texture, also one that would share a decode (it reads past it otherwise)
-        if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
+        if (!replacement::region_fits(w)) continue;
         bool shared = false;
         for (const Decode &d : g_assigned) {
             const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
@@ -2968,7 +3000,7 @@ void plan_decodes(std::uint32_t prims) {
         // its 512 x 512 palette pages with a few pixels per set-up and many palettes, and decoded 6 to 8 million texels a frame for that.
         // The pixels are the shapes' boxes (more than they cover), four taps each when filtered, and decoding wins from an eighth of the texels on.
         const auto worth = [&] {
-            ensure_setup_taps();
+            ensure_setup_taps(prims, setups);
             const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0) * g_scale * g_scale;
             return taps * 8.0 >= static_cast<double>(words);
         };
@@ -3012,7 +3044,6 @@ void plan_card_decodes(std::uint32_t prims) {
     g_picture_marked.clear();
     g_decodes.clear();
     g_assigned.clear();
-    g_setup_taps.clear();
     if (!g_card_decode || !g_decode || !g_dec_on || g_bench.capturing) return;
     const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
     ++g_dec_batch;
@@ -3033,9 +3064,7 @@ void plan_card_decodes(std::uint32_t prims) {
         if (!(w[0] & 2u) || w[24] != 0xFFFFFFFFu) continue;
         const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
         if (tw > 10 || th > 10) { note(i, 1); continue; }
-        const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
-        const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
-        if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) { note(i, 2); continue; }
+        if (!replacement::region_fits(w)) { note(i, 2); continue; }
         bool shared = false;
         for (const Decode &d : g_assigned) {
             const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
@@ -3074,14 +3103,7 @@ void plan_card_decodes(std::uint32_t prims) {
         const std::size_t decodes_before = g_decodes.size();
         const std::uint32_t words = 1u << (tw + th);
         const Kept_ got = kept_assign(w, i, ident, [&] {
-            if (g_setup_taps.empty()) {
-                g_setup_taps.assign(setups, 0.0);
-                for (std::uint32_t q = 0; q < prims; ++q) {
-                    const std::uint32_t *rec = b.prims.data() + q * kPrimWords;
-                    if (rec[0] < setups)
-                        g_setup_taps[rec[0]] += static_cast<double>((rec[3] & 0xFFFFu) - (rec[2] & 0xFFFFu) + 1) * static_cast<double>((rec[3] >> 16) - (rec[2] >> 16) + 1);
-                }
-            }
+            ensure_setup_taps(prims, setups);
             const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0) * g_scale * g_scale;
             // a picture is drawn again before it is read again (mostly): decoding it is only worth it when its texels are read several times (PS2_GPU_HW_PICTURE_WORTH,
             // reads per decoded word, default 2); a full-screen copy reads each once, and decoding it cost a 155H at 3x 40 -> 34 fps
@@ -3311,6 +3333,8 @@ void flush_batch() {
         return;
     }
     const std::uint32_t prims = static_cast<std::uint32_t>(b.prims.size() / kPrimWords);
+    g_setup_taps.clear();
+    if (g_tex_dump_enabled || g_tex_overrides_enabled) plan_replacements(prims);
     if (g_live) {  // the card takes the batch, or the painter does and the card's pictures are told what it reads and writes
         static_assert(sizeof(Range) == 16, "the card path reads the texture ranges as pairs of 64-bit numbers");
         g_picture_marked.clear();
@@ -3873,6 +3897,26 @@ void query_mapped(WGPUMapAsyncStatus status, WGPUStringView, void *, void *) {
 }
 
 namespace post {
+// A diagnostic that leaves asynchronous submission enabled. Reports returns from the
+// surface API, which can differ from both emulation ticks and physical display refreshes.
+void present_surface(std::uint32_t frame) {
+    const auto status = wgpuSurfacePresent(g_surface);
+    static auto *out = []() -> std::FILE * {
+        const auto path = os::env("PS2_PRESENT_TIMES");
+        if (path.empty()) return nullptr;
+        auto *f = os::open(path, "w");
+        if (f) std::fprintf(f, "frame interval_ms\n");
+        return f;
+    }();
+    if (!out || status != WGPUStatus_Success) return;
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point last{};
+    const auto now = Clock::now();
+    if (last != Clock::time_point{})
+        std::fprintf(out, "%u %.4f\n", frame, std::chrono::duration<double, std::milli>(now - last).count());
+    last = now;
+}
+
 // The calls submit() makes after recording, in the same order (upload_data, the parameter records, finish, submit, the timestamps' map,
 // the poll; then present()'s present and releases).
 void run(Job &j) {
@@ -3899,7 +3943,7 @@ void run(Job &j) {
     }
     wgpuDevicePoll(g_device, false, nullptr);
     if (j.view) {
-        wgpuSurfacePresent(g_surface);
+        present_surface(j.frame);
         wgpuTextureViewRelease(j.view);
         wgpuTextureRelease(j.texture);
     }
@@ -4443,7 +4487,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         j.measure = measure;
         j.data = g_data;
         j.params = g_params;
-        if (present_view) j.view = present_view, j.texture = post::g_present_texture;
+        if (present_view) j.frame = present_frame(), j.view = present_view, j.texture = post::g_present_texture;
         j.writes = post_writes;
         j.blit = post_blit;
         if (post_blit) std::memcpy(j.blit_words, post::g_blit, sizeof post::g_blit), post::g_blit_pending = false;
@@ -5639,7 +5683,7 @@ bool init(Mode m) {
         hw::Context hc{g_device, g_queue, g_vram, g_tables, g_clut, g_scratch, g_cache, g_layout, std::vector<WGPUComputePipeline>(g_pipelines, g_pipelines + kPipelines),  // (the decode: hwdraw.cpp LOp::Decode)
                        kUpload, kLoadClut, kRaster, kDecode, kSnapshot, g_scale, nullptr, bytes_of_vram(), kGsShader};
         g_card_decode = os::env("PS2_GPU_HW_DECODE") != "0";
-        if (g_card_decode) hc.decoded = g_decoded;
+        if (g_card_decode || g_tex_overrides_enabled) hc.decoded = g_decoded;
         hc.id_decode_scaled = kDecodeScaled;
         g_live = hw::live_init(hc);
         if (g_live && g_dec_on && os::env("PS2_GPU_CPU_CLUT") == "1") {  // memory and palettes start as zeros on both sides
@@ -7261,7 +7305,7 @@ bool present(const DisplaySource &src) {
         ps2::hitch::enter_present_stage("presenting the picture (wgpuSurfacePresent)");
         {
             wt::Scope s(wt::kPresent);
-            { StallTimer stall("present"); wgpuSurfacePresent(g_surface); }
+            { StallTimer stall("present"); post::present_surface(present_frame()); }
         }
 #endif
         ps2::hitch::enter_present_stage(nullptr);

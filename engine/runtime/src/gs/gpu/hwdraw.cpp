@@ -46,6 +46,7 @@
 // hwcache:: functions, each behind a test of the switch).
 // ============================================================================================================================================================
 #include "hwdraw.hpp"
+#include "replacement.hpp"
 #ifndef __EMSCRIPTEN__
 
 #include "ps2/os.hpp"
@@ -3265,8 +3266,8 @@ void purge_src(std::uint64_t id) {
 
 void retire(Tgt &t) {
     if (!t.g) return;
-    if (t.g->shadow) LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * 4;
-    LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * 8;
+    const auto scale = g_gpu.ctx->scale;
+    LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * scale * scale * (t.g->shadow ? 12 : 8);
     LV.retired.push_back(std::move(t.g));
 }
 
@@ -3721,7 +3722,7 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
     Tgt *S = nullptr;
     for (std::uint32_t i = 0; i < nset && !S; ++i) {
         const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
-        if (!(s[0] & 2u)) continue;
+        if (!(s[0] & 2u) || replacement::active(s)) continue;
         // PS2_GPU_HW_FEED_CLEAN=1: a picture written back and not stale since (memory holds what the card holds) is sampled from the card as well. Off: exact
         // either way, but slower (155H, 4x light preset, alternating: draw 10.18 / 10.14 ms on, 9.84 / 9.86 off; FIFA Street 2's copy of the frame to the display buffer)
         static const bool clean = os::env("PS2_GPU_HW_FEED_CLEAN") == "1";
@@ -3750,7 +3751,7 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
                 if (!t->g || t->drawn.empty() || !(t->dpages & rp).any()) continue;
                 for (std::uint32_t i = 0; i < nset; ++i) {
                     const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
-                    if (!(s[0] & 2u)) continue;
+                    if (!(s[0] & 2u) || replacement::active(s)) continue;
                     char key[200];
                     std::snprintf(key, sizeof key, "feedback not possible: texture %u/%u/%02X %ux%u over picture %u/%u/%02X%s", s[12], s[13], s[14], 1u << (s[15] & 0xFFu), 1u << (s[15] >> 8), t->fbp, t->fbw, t->fpsm, t.get() == &T ? " (self)" : "");
                     ++LV.st.kinds[key].first;
@@ -3766,7 +3767,7 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
     for (std::uint32_t i = 0; i < b.prim_count; ++i) {  // the texture coordinates of every shape (the interpolated s/q lies between the corners' when q > 0)
         const std::uint32_t *r = b.prims + static_cast<std::size_t>(i) * kPrimWords;
         const std::uint32_t *s = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
-        if (!(s[0] & 2u)) continue;
+        if (!(s[0] & 2u) || replacement::active(s)) continue;
         UsedTex &u = used[r[0]];
         u.any = true;
         const bool fst = (s[0] & 16u) != 0;
@@ -3886,7 +3887,7 @@ Tgt *pick_layout_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &f
     Pg read;
     for (std::uint32_t i = 0; i < nset; ++i) {
         const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
-        if (!(s[0] & 2u)) continue;
+        if (!(s[0] & 2u) || replacement::active(s)) continue;
         const std::uint32_t tw = s[15] & 0xFFu, th = s[15] >> 8, mu = (s[7] >> 24) & 3u, mv = (s[7] >> 26) & 3u;
         Pg tp;
         pages_of(s[12], s[13], s[14], 0, 0, static_cast<int>(1u << tw) - 1, static_cast<int>(1u << th) - 1, tp);
@@ -3962,7 +3963,8 @@ bool batch(const LiveBatch &b) {
     looks.resize(nset), alts.resize(nset), rngs.resize(nset), has_alt.resize(nset);
     for (std::uint32_t i = 0; i < nset; ++i) {
         const LookEntry &e = entry_of(b.setups + static_cast<std::size_t>(i) * kSetupWords);
-        looks[i] = e.look, has_alt[i] = e.has_alt ? 1 : 0;
+        // A replacement can change alpha, invalidating a proof based on the original palette.
+        looks[i] = e.look, has_alt[i] = e.has_alt && !replacement::active(e.words);
         if (e.has_alt) alts[i] = e.alt, rngs[i] = e.rng;
     }
     const auto look_for = [&](const std::uint32_t *r) -> const Look & {  // the look of this shape: its setup's, or the setup's without the alpha test when the test is proved to pass
@@ -4069,7 +4071,7 @@ bool batch(const LiveBatch &b) {
         Pg plain, upper;
         for (std::uint32_t i = 0; i < nset; ++i) {
             const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
-            if (!(s[0] & 2u) || fed[i]) continue;
+            if (!(s[0] & 2u) || fed[i] || replacement::active(s)) continue;
             const bool top = s[14] == 0x1B || s[14] == 0x24 || s[14] == 0x2C;
             pages_of(s[12], s[13], s[14], 0, 0, static_cast<int>(1u << (s[15] & 0xFFu)) - 1, static_cast<int>(1u << (s[15] >> 8)) - 1, top ? upper : plain);
         }
@@ -4162,10 +4164,12 @@ bool batch(const LiveBatch &b) {
             }
         }
         if (kscaled && w[24] != 0xFFFFFFFFu) w[24] &= 0x3FFFFFFFu;
-        if (!g_gpu.ctx->decoded || w[24] >= (1u << 23)) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
-        w[43] = atlas_loc(w[24]);  // its place in the texture array (live::Atlas), or none
+        const bool replaced = replacement::active(w);
+        if (!replaced && (!g_gpu.ctx->decoded || w[24] >= (1u << 23))) w[24] = 0xFFFFFFFFu;  // a kept decoded copy of the texture (gpu.cpp plan_card_decodes), or none: read from memory
+        w[43] = replaced ? ~0u : atlas_loc(w[24]);  // its place in the texture array (live::Atlas), or none
         w[40] = looks[i].alpha_out ? 1u : 0u;
         w[41] = (fed[i] == 1 ? 3u | (edge_wraps(*S) ? 32u : 0u) : 0u) | (upscaled_src[i] ? 4u : 0u) | (kscaled && w[24] != 0xFFFFFFFFu ? 8u : 0u) | (fed[i] == 4 ? 16u : 0u);  // bit 4: read through the layout of the picture (pick_layout_source)
+        if (replaced) replacement::prepare(w);
         if (fed[i] == 4) w[45] = S->fbp, w[46] = S->fbw | static_cast<std::uint32_t>(S->g->h) << 16;  // the picture: base, width, height
         w[42] = b.mips ? b.mips[static_cast<std::size_t>(i) * 8u] : 0u;
         w[44] = w[3] == 0 && (w[4] >> 24) != 0xFFu ? w[4] >> 24 : 0u;  // the alpha bits a partial mask keeps (Look::amask), read by the shader  // TEX1's fields: the shader picks MMAG's or MMIN's filter per pixel (gs.wgsl mip_pick)

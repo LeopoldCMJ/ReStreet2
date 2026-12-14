@@ -19,6 +19,19 @@ register, the same float operations lane by lane, so the results are the same bi
 finishes the last vertex itself. `PS2_VU_KERNELS=0` turns it off. Checks: `ninja ps2vukernelstest` (no game data) and
 `tools/vu1_native.py` on calls captured with `PS2_VU1_DUMP` (400 of 400 the same; 2.06 against 2.72 us per call on a Core Ultra 7 155H on battery).
 
+## Frame timing and resolution
+
+In threaded play the clock waits before handing the frame to the window. Drawing can continue during the wait.
+Use `--env PS2_PACE_BEFORE_PRESENT=0` to compare the previous order. Audio pacing keeps its original order.
+On Linux the clock sleeps until about a quarter millisecond before the deadline, then yields.
+
+`./restreet bench` measures emulation intervals and the gaps between successful WebGPU present calls returning.
+The JSON has a separate `present` section with its own frame count. A frame can be skipped or still queued at exit.
+Set `RESTREET_BENCH_FRAMES=/tmp/{renderer}.log` to keep both logs, with surface intervals in the adjacent `.present` file.
+
+Texture replacement runs before the renderer chooses between the card and the compute shader. The card samples replacements directly
+from the decoded buffer. It scales fixed UVs and clamp bounds for HD images and skips the original picture's write-back for those reads.
+
 ## Picture effects
 
 Before the score is drawn the game tints the finished 3D picture with one full-screen sprite that reads the frame onto itself. That sprite gets its own draw program
