@@ -57,6 +57,11 @@ When two mods change the same thing, the higher `priority` wins (then the later 
   the game's (`"replaces"` instead of `"like"` takes that venue's place); up to 32. The model is a GLB in metres, y up, with UVs and one texture per material (cut-out where the texture is see-through; sides up to 1024, 256 colours), vertex
   colours as light; the pitch is x -16.83 to 16.83 and z -9.35 to 9.35, goals 5.16 wide and 1.37 high at both x ends. About 10,000 quads work.
   Walls the ball bounces off, light and cameras stay the venue's; `"files": {"lit.dat": "light.txt"}` replaces its text files.
+  Several packs can use the same base stadium. An addition keeps its own slot even if another pack replaces the base.
+  Each stadium needs a unique key across enabled packs. The venue picker can show a placeholder image for added venues.
+- Older packs with the original 18-joint block rig can still load their models. For legacy outfits containing both `top` and
+  `bottom` model objects, the loader warns and uses the inherited appearance for unsupported outfit, face, hair and skin fields.
+  The players, teams and stadiums remain available.
 - `tables` changes existing rows of any game table. `./restreet sdk show xdbrulesets` prints a table;
   most columns are still unnamed (`f1`...). `look_columns` (xdbplayer) and `stat_columns` (xdbplayerstat) of a player,
   and `columns` (xdbteams) of a team do the same for what they add.

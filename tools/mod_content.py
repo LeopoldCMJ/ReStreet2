@@ -13,7 +13,6 @@ A new player or team starts as a copy of an existing one (`like`) and changes wh
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import disc_layer
@@ -119,6 +118,8 @@ class Content:
         self.flags: dict[int, object] = {}
         self.shirts: dict[Path, dict[str, int]] = {}
         self.stadiums: dict[str, int] = {}
+        self.venue_bases = None
+        self.warnings: list[str] = []
         self.venues: dict[int, int] = {}
         self.memory: list[str] = []
         self.folder = Path()
@@ -153,6 +154,12 @@ class Content:
 
     def add_player(self, pack: str, name: str, p: dict) -> None:
         where, db = f"player {name}", self.db
+        # Older mixed packs supplied outfit and face overrides together. Keep the
+        # player's inherited appearance when those assets cannot be imported.
+        if {"top", "bottom"} <= p.keys() and all(isinstance(p[k], dict) and "model" in p[k] for k in ("top", "bottom")):
+            legacy = {"top", "bottom", "face", "hair", "skin"} & p.keys()
+            self.warnings.append(f"{pack}: {where} uses the base player's appearance for unsupported fields {', '.join(sorted(legacy))}")
+            p = {k: v for k, v in p.items() if k not in legacy}
         known(where, p, PLAYER_KEYS)
         if name in self.players:
             raise ValueError(f"{where}: another pack already adds it")
@@ -328,11 +335,15 @@ class Content:
             raise ValueError(f"{where}: give either like (adds a stadium) or replaces")
         table = db.table("xdbvenues")
         file_of = lambda r: db.get("xdbvenues", r, "file").removeprefix("stadium/").removesuffix(".big")
-        venues = {file_of(r): r for r in table.rows if r[15] and r[1] < 100 and not file_of(r).startswith("custom")}
+        # A replacement changes the file column. Keep the original template for
+        # subsequent additions and the live row for higher-priority replacements.
+        if self.venue_bases is None:
+            self.venue_bases = {file_of(r): (r.copy(), r) for r in table.rows if r[15] and r[1] < 100 and not file_of(r).startswith("custom")}
         kind = "like" if "like" in t else "replaces"
-        row = venues.get(t[kind])
-        if row is None:
-            raise ValueError(f"{where}: {kind} must be one of {', '.join(sorted(venues))}")
+        if t[kind] not in self.venue_bases:
+            raise ValueError(f"{where}: {kind} must be one of {', '.join(sorted(self.venue_bases))}")
+        template, target = self.venue_bases[t[kind]]
+        row = template if kind == "like" else target
         base = f"DATA/STADIUM/{t[kind].upper()}"
         big, bh = self.layer.read(f"{base}.BIG"), self.layer.read(f"{base}.BH")
         (member, at, size), = disc_layer.big_index(big)
@@ -367,9 +378,6 @@ class Content:
                 raise ValueError(f"{where}: name and country must be 1 to 24 letters")
             put(column, text)
         put("file", f"stadium/custom{number}.big")
-        if os.environ.get("RESTREET_ONLY_STADIUM") == name:  # sdk shot: every venue shows this one
-            for other in table.rows:
-                db.set("xdbvenues", other, "file", f"stadium/custom{number}.big")
         for column, value in t.get("columns", {}).items():
             put(column, value)
         self.stadiums[name] = number
@@ -391,8 +399,14 @@ class Content:
                 for column, value in edits.items():
                     self.db.set(table, row, column, value)
 
-    def finish(self) -> list[str]:
+    def finish(self, only_stadium: str | None = None) -> list[str]:
         """Store the tables in the layer; returns executable edits ("place address bytes value", the runtime's --patches format)."""
+        # SDK shots redirect the whole table only after every pack has resolved its base.
+        if only_stadium:
+            if only_stadium not in self.stadiums:
+                raise ValueError(f"{only_stadium} is not a stadium of these mods ({', '.join(self.stadiums)})")
+            for row in self.db.table("xdbvenues").rows:
+                self.db.set("xdbvenues", row, "file", f"stadium/custom{self.stadiums[only_stadium]}.big")
         self.db.save()
         if self.flags and all(archive in self.layer.rows for archive, _, _ in FLAGS):
             self.add_flags()

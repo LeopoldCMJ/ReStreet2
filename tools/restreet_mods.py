@@ -260,7 +260,7 @@ def load_packs(mods: Path, rows: dict | None, base: Path | None, skip=frozenset(
     return good, errors, warnings
 
 
-def apply_content(base: Path, packs: list[dict]) -> tuple[disc_layer.Layer | None, list[str], list[str]]:
+def apply_content(base: Path, packs: list[dict], *, only_stadium=None, warnings=None) -> tuple[disc_layer.Layer | None, list[str], list[str]]:
     """The layer with every pack's teams, players and table edits; its executable edits; what is wrong."""
     if not any(p["content"] for p in packs):
         return None, [], []
@@ -275,7 +275,9 @@ def apply_content(base: Path, packs: list[dict]) -> tuple[disc_layer.Layer | Non
     if errors:
         return None, [], errors
     try:
-        patches = content.finish()
+        patches = content.finish(only_stadium)
+        if warnings is not None:
+            warnings.extend(content.warnings)
     except ValueError as e:
         return None, [], [f"content.json: {e}"]
     for p in packs:
@@ -308,7 +310,7 @@ def check(mods: Path, base: Path | None) -> dict:
         rows = base_rows(base)[1]
     packs, errors, warnings = load_packs(mods.expanduser(), rows, base)
     if base:
-        errors += apply_content(base, packs)[2]
+        errors += apply_content(base, packs, warnings=warnings)[2]
     return {"packs": [{"folder": p["folder"], "name": p["name"], "version": p["version"], "files": len(p["files"]),
                        "textures": len(p["rows"]),
                        "players": len((p["content"] or {}).get("players", {})), "teams": len((p["content"] or {}).get("teams", {})), "stadiums": len((p["content"] or {}).get("stadiums", {}))} for p in packs], "errors": errors, "warnings": warnings}
@@ -320,14 +322,14 @@ class PackErrors(ValueError):
         self.errors = errors
 
 
-def build(base: Path, mods: Path, output: Path, skip=frozenset()) -> dict:
+def build(base: Path, mods: Path, output: Path, skip=frozenset(), *, only_stadium=None) -> dict:
     base = base.resolve(); output = output.expanduser().absolute()
     if output.resolve() == base:
         raise ValueError("output must not be the base layer")
     lines, rows = base_rows(base)
     packs, errors, warnings = load_packs(mods, rows, base, skip)
     if not errors:
-        layer, patches, errors = apply_content(base, packs)
+        layer, patches, errors = apply_content(base, packs, only_stadium=only_stadium or os.environ.get("RESTREET_ONLY_STADIUM"), warnings=warnings)
     if errors:
         raise PackErrors(errors)
     winners = {}

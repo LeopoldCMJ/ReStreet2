@@ -117,6 +117,16 @@ class Content(unittest.TestCase):
         self.pack(self.TEAM); self.pack(self.TEAM, "second")
         self.assertIn("already adds", restreet_mods.check(self.mods, self.base)["errors"][0])
 
+    def test_legacy_outfit_keeps_player_and_reports_fallback(self):
+        outfit = {"like": "ALPHA", "top": {"model": 1}, "bottom": {"model": 2}, "face": "face.png"}
+        self.pack({"players": {"zed": outfit}})
+        report = restreet_mods.build(self.base, self.mods, self.out)
+        self.assertIn("player zed", report["warnings"][0])
+        db = game_db.GameDB(disc_layer.Layer(self.out))
+        self.assertEqual(db.find("xdbplayer", 616)[1:], db.find("xdbplayer", 1)[1:])
+        self.pack({"players": {"zed": {**outfit, "typo": 7}}})
+        self.assertIn("unknown typo", restreet_mods.check(self.mods, self.base)["errors"][0])
+
     def test_added_and_replacing_stadiums(self):
         from unittest import mock
         import stadium_model
@@ -136,14 +146,24 @@ class Content(unittest.TestCase):
         with mock.patch.object(layer, "read", lambda n: (big if n.endswith(".BIG") else bh) if "STADIUM" in n else real(n)), \
                 mock.patch.object(stadium_model, "package", lambda *a: b"new scene"), mock.patch.object(layer, "hole", lambda size: 5000):
             content.apply("p", {"stadiums": {"one": {"like": "bb", "name": "ONE", "model": "m.glb"}, "two": {"replaces": "bb", "name": "TWO", "model": "m.glb"}}}, self.root)
+            content.apply("q", {"stadiums": {"three": {"like": "bb", "name": "THREE", "model": "m.glb"}}}, self.root)
             for bad, word in (({"model": "m.glb"}, "either like"), ({"like": "zz", "model": "m.glb"}, "like must be one of aa"), ({"like": "aa", "model": "no.glb"}, "no file")):
                 with self.assertRaisesRegex(ValueError, word):
                     content.add_stadium("p", "bad", bad)
         names = [(r[1], content.db.get("xdbvenues", r, "city_key"), content.db.get("xdbvenues", r, "file"), r[17]) for r in table.rows]
         self.assertEqual(names[1:3], [(2, "TWO", "stadium/custom2.big", 500), (101, "ONE", "stadium/custom1.big", 0)])  # visible ones stay first
-        self.assertEqual(content.venues, {101: 2})
+        self.assertEqual(names[3], (102, "THREE", "stadium/custom3.big", 0))
+        self.assertEqual(content.venues, {101: 2, 102: 2})
         again = xdb_codec.parse(content.db.image("xdbvenues"), "xdbvenues")
-        self.assertEqual(len(again.mid), 12); self.assertEqual(len(again.rows), 4)
+        self.assertEqual(len(again.mid), 16)
+        self.assertEqual(len(again.rows), 5)
+        with mock.patch.object(content.db, "save"), mock.patch.object(layer, "patches", return_value=[]):
+            patches = content.finish(only_stadium="one")
+            self.assertEqual({content.db.get("xdbvenues", r, "file") for r in table.rows}, {"stadium/custom1.big"})
+            self.assertIn("1 8f010 4 2", patches)
+            self.assertIn("1 8f01c 4 66", patches)
+            with self.assertRaisesRegex(ValueError, "is not a stadium"):
+                content.finish(only_stadium="missing")
 
     def test_moved_file_and_memory_table(self):
         lines = (self.base / "disc_manifest.tsv").read_text() + "FILE\t0\t900\t4\tDATA/FAR.BIN\td/DB.BH\n"
@@ -247,6 +267,18 @@ class Models(unittest.TestCase):
         for e, (size, colour) in zip(ssh_decode.images(ssh), (((16, 16), (255, 0, 0, 255)), ((32, 8), (0, 0, 255, 128)), ((16, 16), (255, 0, 0, 255)))):
             w, h, pixels = ssh_decode.decode_indexed8(ssh, e)
             self.assertEqual(((w, h), tuple(pixels[:4])), (size, colour))
+
+    def test_legacy_rigid_blocks(self):
+        import numpy as np, mod_model as M
+        def block(joint, low, high):
+            pos = np.array([[0, low, 0], [1, high, 0], [0, high, 1]], float)
+            return pos, np.ones((3, 3)), np.zeros((3, 2)), [[joint]] * 3, np.ones((3, 1)), [[0, 1, 2]]
+        parts = [block("head", 1.5, 2), block("chest", .75, 1.5), block("thigh.R", 0, .75), block("upper_arm.L", .75, 1.5)]
+        mesh = M.block_mesh(parts)
+        self.assertEqual([strip[0].weights[0][0] for strip in mesh.strips], [6, 1, 48, 17])
+        self.assertEqual(mesh.strips[2][1].weights, ((1, 1.0),))
+        with self.assertRaisesRegex(ValueError, "single joint"):
+            M.block_mesh([(*parts[0][:3], [["head"], ["chest"], ["head"]], *parts[0][4:])])
 
     def test_rigged_model_in_game_axes(self):
         import numpy as np, mod_model as M, rig

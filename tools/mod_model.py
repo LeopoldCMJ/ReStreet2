@@ -159,6 +159,66 @@ def to_mesh(parts, bones) -> eagl_model.Mesh:
     return mesh
 
 
+# The first SDK shipped an 18-joint block rig. Its vertices were authored
+# with the arms down, and each primitive follows one of six rigid joints.
+BLOCK_RIG = {"root", "hips", "spine", "chest", "neck", "head"} | {
+    f"{bone}.{side}" for side in ("L", "R") for bone in ("upper_arm", "forearm", "hand", "thigh", "shin", "foot")
+}
+
+
+def block_mesh(parts) -> eagl_model.Mesh:
+    """Convert the original SDK's rigid blocks to the game's T pose."""
+    blocks = []
+    for pos, nrm, uvs, joints, weights, tris in parts:
+        names = {j for js, ws in zip(joints, weights) for j, w in zip(js, ws) if w >= MIN_WEIGHT}
+        if len(names) != 1:
+            raise ValueError("each legacy block must follow a single joint")
+        blocks.append((names.pop(), pos, nrm, uvs, tris))
+    # Bone records and attachment points in the game's units. Keep the
+    # leg tops on the pelvis and the soles on the shins when the knees bend.
+    PELVIS, CHEST, HEAD = 1, 4, 6
+    SHOULDER, SHIN = {"R": 29, "L": 17}, {"R": 48, "L": 42}
+    HIP_Y, NECK_Y = 43.25, 60.0
+    SHOULDER_X, SHOULDER_Y = 7.61, 62.62
+    ys = lambda prefix, pick: [pick(p[1][:, 1]) for p in blocks if p[0].startswith(prefix)]
+    if not ys("thigh", np.max) or not ys("head", np.min) or not ys("chest", np.max):
+        raise ValueError("the model needs blocks on head, chest and thigh bones")
+    hip = float(max(ys("thigh", np.max)))
+    neck = float(max(ys("chest", np.max)))
+    if not 0 < hip < neck:
+        raise ValueError("legacy blocks need hips above the feet and below the neck")
+    scale = min(NECK_Y / neck, HIP_Y / hip)  # uniform scale in game units per metre
+    mesh = eagl_model.Mesh()
+    for joint, pos, nrm, uvs, tris in blocks:
+        side = joint[-1] if joint[-2:] in (".L", ".R") else ""
+        top = float(pos[:, 1].max())
+        rows = []
+        for (x, y, z), (nx, ny, nz), uv in zip(pos, nrm, uvs):
+            x, y, z, nx, ny, nz = map(float, (x, y, z, nx, ny, nz))
+            if joint == "head":
+                at, normal, weights = (-x * scale, y * scale, z * scale), (-nx, ny, nz), ((HEAD, 1.0),)
+            elif joint == "chest":
+                t = (y - hip) / (neck - hip)
+                at, normal = (-x * scale, y * scale, z * scale), (-nx, ny, nz)
+                weights = ((PELVIS if t < 0.25 else CHEST, 1.0),)
+            elif joint in ("thigh.L", "thigh.R"):
+                at, normal = (-x * scale, y * scale, z * scale), (-nx, ny, nz)
+                up = min(max(y / top, 0.0), 1.0) if top > 0 else 1.0
+                weights = tuple((bone, w) for bone, w in ((PELVIS, up), (SHIN[side], 1.0 - up)) if w > 0)
+            elif joint in ("upper_arm.L", "upper_arm.R"):
+                sign = 1.0 if side == "R" else -1.0
+                along = SHOULDER_X + SHOULDER_Y - y * scale
+                at = (sign * along, SHOULDER_Y - sign * x * scale - SHOULDER_X, z * scale)
+                normal, weights = (-sign * ny, -sign * nx, nz), ((SHOULDER[side], 1.0),)
+            else:
+                raise ValueError(f"no place for a block on bone {joint!r}. Use head, chest, upper_arm.L/R or thigh.L/R")
+            rows.append(eagl_model.Vertex(at, normal, (float(uv[0]), float(uv[1])), weights))
+        for f in faces(tris):
+            strip = [rows[i] for i in f]
+            mesh.strips.append(strip)
+    return mesh
+
+
 def texture_into(ssh: bytes, name: bytes, image, resample=0) -> bytes:
     """An 8-bit, 256-colour image of an SHPS file replaced at its size (resample: PIL filter, nearest pixels by default)."""
     out = bytearray(ssh)
@@ -184,10 +244,14 @@ def package(glb: Path, number: int, member, bones) -> dict[str, bytes]:
     import disc_layer
     import refpack
     parts, texture, bind = read_glb(glb)
-    check_bind(bind, bones, used_joints(parts))
+    if bind.keys() == BLOCK_RIG:
+        mesh = block_mesh(parts)
+    else:
+        check_bind(bind, bones, used_joints(parts))
+        mesh = to_mesh(parts, bones)
     star = member(f"{FRAME_STAR}.big")
     files = {n: star[o:o + s] for n, o, s in disc_layer.big_index(star)}
-    data, rest = eagl_model.rebuild(eagl_model.Piece(files[f"{FRAME_PIECE}.ord"], files[f"{FRAME_PIECE}.orl"]), to_mesh(parts, bones))
+    data, rest = eagl_model.rebuild(eagl_model.Piece(files[f"{FRAME_PIECE}.ord"], files[f"{FRAME_PIECE}.orl"]), mesh)
     # The frame draws hair; as a shirt its texture is the shirt's.
     for old, new in ((b"UV\0hair\0", b"UV\0tops\0"), (b"SHAPENAME=hair,1", b"SHAPENAME=tops,1")):
         if data.count(old) + rest.count(old) != 1:

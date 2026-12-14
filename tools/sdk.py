@@ -285,8 +285,9 @@ def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extr
         have = [n for m in (tmp / "mods").iterdir() if (m / "content.json").is_file() for n in json.loads((m / "content.json").read_text()).get("stadiums", {})]
         if stadium and stadium not in have: sys.exit(f"{stadium} is not a stadium of these mods ({', '.join(have)})")
         added = [n for m in sorted((tmp / "mods").iterdir()) for n in (json.loads((m / "content.json").read_text()).get("teams", {}) if (m / "content.json").is_file() else {})]
-        if stadium: os.environ["RESTREET_ONLY_STADIUM"] = stadium
-        report = restreet_mods.build(base, tmp / "mods", tmp / "layer") if mods else {}
+        report = restreet_mods.build(base, tmp / "mods", tmp / "layer", only_stadium=stadium) if mods else {}
+        for warning in report.get("warnings", []):
+            print(f"warning  {warning}", file=sys.stderr)
         layer = tmp / "layer" if mods else base
         presses, f = ["4200:start:30", "4600:cross:30", "5000:cross:30", "5400:cross:30", "5900:cross:20"], 6300
         if team:
