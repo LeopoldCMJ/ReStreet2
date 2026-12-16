@@ -1,0 +1,89 @@
+{
+  "players": {
+    "harbour_1": {
+      "like": "BECKHAM",
+      "last_name": "PLAYER 1",
+      "number": 7,
+      "position": "midfielder",
+      "height": 72,
+      "stats": {
+        "pace": 75,
+        "shooting": 75,
+        "skill": 75,
+        "defence": 75,
+        "strength": 75
+      }
+    },
+    "harbour_2": {
+      "like": "RONALDO",
+      "last_name": "PLAYER 2",
+      "number": 9,
+      "position": "forward",
+      "height": 72,
+      "stats": {
+        "pace": 75,
+        "shooting": 75,
+        "skill": 75,
+        "defence": 75,
+        "strength": 75
+      }
+    },
+    "harbour_3": {
+      "like": "FERDINAND",
+      "last_name": "PLAYER 3",
+      "number": 5,
+      "position": "defender",
+      "height": 72,
+      "stats": {
+        "pace": 75,
+        "shooting": 75,
+        "skill": 75,
+        "defence": 75,
+        "strength": 75
+      }
+    },
+    "harbour_4": {
+      "like": "DIDA",
+      "last_name": "PLAYER 4",
+      "number": 1,
+      "position": "goalkeeper",
+      "height": 72,
+      "stats": {
+        "pace": 75,
+        "shooting": 75,
+        "skill": 75,
+        "defence": 75,
+        "strength": 75
+      }
+    },
+    "harbour_5": {
+      "like": "VIEIRA",
+      "last_name": "PLAYER 5",
+      "number": 8,
+      "position": "midfielder",
+      "height": 72,
+      "stats": {
+        "pace": 75,
+        "shooting": 75,
+        "skill": 75,
+        "defence": 75,
+        "strength": 75
+      }
+    }
+  },
+  "teams": {
+    "harbour": {
+      "like": "Brazil",
+      "name": "HARBOUR",
+      "rating": 80,
+      "players": [
+        "harbour_1",
+        "harbour_2",
+        "harbour_3",
+        "harbour_4",
+        "harbour_5"
+      ],
+      "flag": "flag.png"
+    }
+  }
+}

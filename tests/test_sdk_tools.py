@@ -1,0 +1,252 @@
+"""Public mod creation workflows using only generated data."""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import mod_cache
+import mod_model
+import paths
+import restreet_mods
+import rig
+import sdk
+import sdk_pack
+import sdk_player
+import sdk_stadium
+import ssh_decode
+import ssh_pack
+import stadium_model
+from tests import fake_skeleton
+
+
+class DevTools(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for key, path in (("HOME", self.root), ("DISC", self.root / "disc")):
+            patch = mock.patch.object(paths, key, path)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def cli(self, *args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertFalse(sdk.main(list(map(str, args))))
+        return json.loads(buf.getvalue())
+
+    def test_import_fit_roundtrip(self):
+        body = self.root / "in.glb"
+        target = self.root / "out.glb"
+        atlas = self.root / "atlas.png"
+        bones = fake_skeleton.bones()
+        with mock.patch.object(rig, "load", return_value=bones):
+            sdk.block_player(body)
+            mapping = self.cli("import", "player", body, "--bones")
+            self.assertEqual(mapping["bones"]["upper_arm.L"], "upper_arm.L")
+            config = self.root / "fit.json"
+            config.write_text(json.dumps({**mapping, "real_height": 1.65}))
+            report = self.cli("import", "player", body, target, "--atlas", atlas, "--config", config)
+        self.assertTrue(30 <= report["height"] <= 120)
+        self.assertLessEqual(report["bones"], 14)
+        self.assertLessEqual(report["weightings"], 30)
+        parts, texture, bind = mod_model.read_glb(target)
+        mod_model.check_bind(bind, bones, mod_model.used_joints(parts))
+        with Image.open(atlas) as image:
+            self.assertEqual(image.size, (256, 256))
+            self.assertEqual(image.tobytes(), texture.tobytes())
+        with self.assertRaisesRegex(ValueError, "joint mapping"):
+            sdk_player.Character(body, {"bones": {"unknown": "spine"}})
+        with self.assertRaisesRegex(ValueError, "different"):
+            sdk.main(["import", "player", str(body), str(body)])
+
+    def test_gltf_local_assets_and_cycles(self):
+        path = self.root / "source.gltf"
+        path.write_text(json.dumps({"buffers": [{"uri": "../outside.bin"}]}))
+        with self.assertRaisesRegex(ValueError, "inside"):
+            sdk_stadium.load(path)
+        path.write_text(json.dumps({"nodes": [{"children": [0]}]}))
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            sdk_stadium.load(path)
+
+    def test_stadium_mesh_lighting_movers_and_camera(self):
+        s = sdk_stadium.Scene()
+        mat = s.material("brick", Image.new("RGB", (16, 16), "white"))
+        s.mesh(mat, [(-1, -1, 0), (1, -1, 0), (0, 1, 0)], [(0, 0), (0, 1), (1, 0)], [(0, 1, 2)], (1, 0.25, 0.5))
+        s.mover("sign").quad(mat, (3, 0, 0), (1, 0, 0), (0, 1, 0), div=(2, 1))
+        self.assertEqual(s.path([(3, 0, 0)]), [[-3, 0, 0]])
+        f = self.root / "scene.glb"
+        s.save(f)
+        groups = stadium_model.read_groups(f)
+        self.assertEqual(set(groups), {None, "sign"})
+        pos, _, col, idx = next(iter(groups[None].values()))[1][0]
+        np.testing.assert_allclose(col[0, :3], [128, 32, 64])
+        self.assertEqual(idx.tolist(), [[0, 2, 1]])
+        self.assertLess(pos[0, 0], 0)
+        out = self.root / "converted.glb"
+        metrics = self.cli("import", "stadium", f, out, "--scale", "2", "--mirror-x")
+        self.assertEqual(metrics["triangles"], 5)
+        self.assertEqual(metrics["movers"], ["sign"])
+        self.assertEqual(
+            self.cli("preview", out, "--out", self.root / "out.png", "--eye", "0", "0", "4", "--target", "0", "0", "0")[
+                "triangles"
+            ],
+            5,
+        )
+        with Image.open(self.root / "out.png") as im:
+            self.assertEqual(im.getpixel((480, 270)), (255, 63, 127))
+        world = sdk_stadium.World(lights=[sdk_stadium.Light((0, 3, 0), (1, 1, 1), 10)])
+
+        def bake():
+            return sdk_stadium.bake(world, np.ones((4, 4, 3)), (-1, 0, 1), (2, 0, 0), (0, 0, -2))
+
+        lit = bake()
+        world.occluder((-2, 1, -2), (2, 2, 2))
+        self.assertTrue(np.all(bake() < lit))
+
+    def test_indexed_faces_preserve_match_order_and_winding(self):
+        self.assertEqual(
+            mod_model.faces([[1, 2, 3], [6, 7, 8], [3, 2, 4], [3, 2, 5]]), [[1, 2, 3, 4], [6, 7, 8], [3, 2, 5]]
+        )
+        self.assertEqual(mod_model.faces([[2, 3, 4], [2, 3, 5]]), [[4, 2, 3, 5]])
+
+    def test_cache_changes_and_corruption(self):
+        cache = mod_cache.Cache((paths.HOME / "layers/play").resolve())
+        cache.root = self.root / "cache"
+        make = mock.Mock(return_value=({"body": b"data", "ssh": b"texture"}, {"n": 4}))
+        self.assertEqual(cache.convert([b"a", b"b"], make), cache.convert([b"a", b"b"], make))
+        make.assert_called_once()
+        next(p for p in cache.root.iterdir() if p.name != mod_cache.STAMP).write_bytes(b"partial")
+        cache.convert([b"a", b"b"], make)
+        cache.convert([b"a", b"c"], make)
+        self.assertEqual((cache.hits, cache.misses), (1, 3))
+
+    def test_preview_replacement_preserves_names_and_order(self):
+        red = Image.new("RGB", (16, 16), "red")
+        blue = Image.new("RGB", (32, 32), "blue")
+        data = ssh_pack.build({"venue_99": red, "venue_3": red})
+        updated = ssh_pack.add(data, {"venue_99": blue, "venue_101": red})
+        self.assertEqual(ssh_pack.names(updated), ["venue_99", "venue_3", "venue_101"])
+        self.assertEqual([e["width"] for e in ssh_decode.images(updated)], [32, 16, 16])
+
+    def test_pack_is_explicit_and_checks_the_staged_files(self):
+        base = self.root / "base"
+        base.mkdir()
+        (base / "disc_manifest.tsv").write_text("# test\n")
+        folder = self.root / "demo"
+        folder.mkdir()
+        (folder / "mod.json").write_text(json.dumps({"name": "Example", "version": "1", "priority": 0}))
+        (folder / "setup.py").write_text("raise RuntimeError('never run')\n")
+        (folder / "local.glb").write_bytes(b"private")
+        manifest = folder / "distribution.json"
+        out = self.root / "demo.zip"
+
+        def pack(mode="source", dry=False):
+            return sdk_pack.pack(folder, mode=mode, output=out, dry_run=dry, base=base)
+
+        with self.assertRaisesRegex(ValueError, "distribution"):
+            pack()
+        for bad in ["local.glb", "../outside", ".secret", "sub/../../file", "mod.json", "MOD.JSON"]:
+            manifest.write_text(json.dumps({"source": ["mod.json", bad]}))
+            with self.assertRaises(ValueError):
+                pack()
+        spec = {"source": ["mod.json", "setup.py"], "ready": ["mod.json"]}
+        manifest.write_text(json.dumps(spec))
+        self.assertEqual(pack(dry=True)["files"], spec["source"])
+        self.assertFalse(out.exists())
+        pack()
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(z.namelist(), ["demo/mod.json", "demo/setup.py"])
+        with self.assertRaisesRegex(ValueError, "no files"):
+            pack("ready")
+        (folder / "content.json").write_text("{}")
+        spec["ready"].append("content.json")
+        manifest.write_text(json.dumps(spec))
+        pack("ready")
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(z.namelist(), ["demo/content.json", "demo/mod.json"])
+        img = folder / "starter.png"
+        Image.new("RGB", (8, 8), "blue").save(img)
+        sdk_pack.mark_original(folder, img)
+        spec["ready"].append("starter.png")
+        manifest.write_text(json.dumps(spec))
+        with self.assertRaisesRegex(ValueError, "repaint"):
+            pack("ready")
+
+    def test_tidy_protects_active_pictures_and_unrelated_art(self):
+        pack = self.root / "hd"
+        textures = pack / "textures"
+        textures.mkdir(parents=True)
+        active = "a" * 16 + "-2x.png"
+        old = "b" * 16 + "-4x-a.png"
+        for name in (old, active, "painting.png"):
+            (textures / name).write_bytes(b"test")
+        (textures / "textures_index.tsv").write_text(f"{'a' * 16}\t4\t4\t0\t4\t{active}\n")
+        record = textures / "sources.json"
+        record.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            self.cli("tidy-textures", pack, "--apply")
+        record.write_text(json.dumps({active: "hash"}))
+        self.assertEqual(self.cli("tidy-textures", pack), {"files": [old], "backup": None})
+        self.assertTrue((textures / old).exists())
+        result = self.cli("tidy-textures", pack, "--apply")
+        self.assertEqual((Path(result["backup"]) / old).read_bytes(), b"test")
+        self.assertFalse((textures / old).exists())
+        self.assertTrue((textures / active).exists() and (textures / "painting.png").exists())
+
+    def test_schema_matches_runtime_constraints(self):
+        props = self.cli("schema")["properties"]
+        team = props["teams"]["additionalProperties"]["properties"]
+        self.assertEqual(team["rating"]["minimum"], 1)
+        self.assertEqual(team["bench"]["type"], "array")
+        self.assertEqual(props["players"]["additionalProperties"]["not"]["required"], ["model", "shirt"])
+        self.assertEqual(len(props["stadiums"]["additionalProperties"]["oneOf"]), 2)
+
+    def test_scenario_verification(self):
+        log = """[peek] 00537C90: 00000001
+[venue] 2E3368: pack venue 101 chosen, stored as 1
+[discread] frame 7700 sector 900 count 32
+[ee] stopped after 9200 frames, 123 cycles: frame limit reached"""
+        self.assertTrue(all(sdk.evidence(log, 9200, {"id": 101}, 905, True).values()))
+        self.assertFalse(sdk.evidence(log, 9200, {"id": 102}, 905, True)["venue_selected"])
+        self.assertFalse(sdk.evidence(log, 9200, {"id": 101}, 932)["archive_read"])
+        self.assertFalse(sdk.evidence(log, 9201)["complete"])
+        self.assertFalse(sdk.evidence(log.replace("00000001", "00000002"), 9200)["match"])
+        self.assertFalse(sdk.evidence("", 9200)["match"])
+        plan = self.root / "scenario.json"
+        presses, start, _, fast = sdk.route(["one", "two"], "one", None)
+        self.assertTrue(fast)
+        friendly, first, menu, fast = sdk.route(["one", "two"], "one", None, venue_steps=4)
+        self.assertEqual(sum(":right:" in p for p in friendly), 4)
+        self.assertTrue(fast and menu[-1] < first)
+        plan.write_text(json.dumps({"press": friendly, "start": first, "skip_intro": fast}))
+        self.assertEqual(sdk.route([], None, plan), (friendly, first, [], True))
+        plan.write_text(json.dumps({"press": presses, "start": start}))
+        self.assertEqual(sdk.route([], None, plan), (presses, start, [], False))
+        plan.write_text('{"press": ["x"], "start": 10}')
+        with self.assertRaisesRegex(ValueError, "scenario"):
+            sdk.route([], None, plan)
+
+    def test_selected_pack_order_and_version(self):
+        mods = []
+        for name, priority in (("alpha", 2), ("beta", 1)):
+            path = self.root / name
+            path.mkdir()
+            (path / "content.json").write_text("{}")
+            (path / "mod.json").write_text(json.dumps({"name": name, "priority": priority, "version": "1", "sdk": 2}))
+            mods.append(path)
+        report = restreet_mods.check(self.root, None, selected=mods)
+        self.assertEqual([p["name"] for p in report["packs"]], ["beta", "alpha"])
+        self.assertTrue(restreet_mods.check(self.root, None, selected=[self.root / "missing"])["errors"])
+        (mods[0] / "mod.json").write_text('{"name":"old","priority":1,"version":"1","sdk":999}')
+        self.assertIn("sdk", restreet_mods.check(self.root, None, selected=mods)["errors"][0])

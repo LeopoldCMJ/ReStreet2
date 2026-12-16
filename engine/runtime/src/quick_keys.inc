@@ -645,6 +645,10 @@ void load() {
     try {
         state::Reader r(data.data(), data.size());
         machine_state(r);
+    } catch (const StateRefused &e) {  // made with another game integration or other mods: nothing was changed
+        std::fprintf(stderr, "[state] quick load of %s refused: %s\n", os::utf8(file.filename()).c_str(), e.what());
+        notice(4, std::string("Not loaded: ") + e.what());
+        return;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[state] quick load failed: %s\n", e.what());
         try {

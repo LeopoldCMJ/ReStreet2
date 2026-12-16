@@ -7091,23 +7091,48 @@ void set_scale(std::uint32_t new_scale) {
         ps2::set_video_scale(g_scale);
         return;
     }
-    // the card path (PS2_GPU_HW=1) holds its own handles to the graphics memory and draws at scale 1 only, and the bench keeps a copy of it:
-    // both keep the scale they started with
-    if (hw::enabled() || g_live || hwcache::g_on || g_bench.configured) {
-        std::fprintf(stderr, "[gpu] the resolution stays %ux: it cannot change while the card path (PS2_GPU_HW) or the bench runs\n", g_scale);
+    if ((hw::enabled() && !g_live) || hwcache::g_on || g_bench.configured || (g_live && !os::env("PS2_GS_SHADER").empty())) {
+        std::fprintf(stderr, "[gpu] resolution changes unavailable with replay, cache experiments or a custom shader\n");
         ps2::set_video_scale(g_scale);
         return;
     }
     if (g_pending.busy) finish_download(g_pending.serial);
-    std::vector<std::uint32_t> base_vram(kMemorySize / 4);
-    download(reinterpret_cast<std::uint8_t *>(base_vram.data()), 0, kMemorySize);
+    std::vector<std::uint32_t> base_vram;
+    WGPUBuffer next = nullptr;
+    if (g_live) {
+        flush_all();
+        hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
+        hw::live_reader(0, kMemorySize);
+        submit();
+        next = make_buffer(static_cast<std::uint64_t>(kMemorySize) * new_scale * new_scale,
+                           WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+        // No host readback. The resolve runs with the old scale and writes into the new buffer.
+        std::swap(g_scratch, next);
+        rebuild_group();
+        dispatch_linear(kResolve, kMemorySize / 4, push_params({0, new_scale}));
+        submit();
+        std::swap(g_scratch, next);
+        if (!hw::live_prepare_scale(new_scale)) {
+            wait_idle();
+            rebuild_group();
+            wgpuBufferRelease(next);
+            std::fprintf(stderr, "[gpu] could not switch to %ux, keeping %ux\n", new_scale, g_scale);
+            ps2::set_video_scale(g_scale);
+            scale_limit.store(4, std::memory_order_relaxed);
+            return;
+        }
+    } else {
+        base_vram.resize(kMemorySize / 4);
+        download(reinterpret_cast<std::uint8_t *>(base_vram.data()), 0, kMemorySize);
+    }
     wait_idle();
     finish_tiles(false);
     drop_stream();
     // the depth round trip's copies stay: each knows its scale, so a read still gives the game its bytes and a put-back at the new scale is refused
 
     g_scale = new_scale;
-    ps2::set_video_scale(g_scale);
+    g_text_dec.clear();
+    g_text_used = 0;
     g_copy_words = (1u << 20) * g_scale * g_scale;
     g_field_words = (1u << 19) * g_scale * g_scale;
     tiles::configure(static_cast<int>(g_scale), g_tile, g_strips, g_strip_ratio);
@@ -7116,7 +7141,7 @@ void set_scale(std::uint32_t new_scale) {
     if (g_vram) wgpuBufferRelease(g_vram);
     if (g_scratch) wgpuBufferRelease(g_scratch);
     if (g_readback) wgpuBufferRelease(g_readback);
-    g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+    g_vram = next ? next : make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
 
@@ -7140,7 +7165,13 @@ void set_scale(std::uint32_t new_scale) {
     compile_pipelines();
 
     g_have_previous = false;
-    write_state(base_vram, 1, {});
+    if (g_live) {
+        dec_reset();  // kept pictures can contain scale-dependent samples
+        hw::live_rescale(g_vram, g_scratch, g_scale);
+        hw::live_pipelines(g_pipelines);
+        ++g_picture_epoch;
+        ++g_rendered_gen;
+    } else write_state(base_vram, 1, {});
     if (g_last_src.width > 0 && g_last_src.height > 0 && g_blit_params) {
         const std::uint32_t current = field_base(g_field), previous = field_base(g_field + 1);
         const std::uint32_t param = display_params(g_last_src, current);
@@ -7171,13 +7202,15 @@ void apply_pending_effects() {
     submit();
     wait_idle();
     compile_pipelines();
+    if (g_live) hw::live_pipelines(g_pipelines);
     std::fprintf(stderr, "[gpu] effects %u, distant detail %s\n", wanted & 7u, wanted & 16u ? "on" : "off");
 }
 
 void apply_pending_scale() {
     apply_pending_effects();
     const std::uint32_t wanted = std::clamp<std::uint32_t>(ps2::video_scale(), 1u, 4u);
-    if (wanted != g_scale) set_scale(wanted);
+    const auto effective = g_live ? std::min(wanted, scale_limit.load(std::memory_order_relaxed)) : wanted;
+    if (effective != g_scale) set_scale(effective);
 }
 
 // A picture the game has not changed since the last present (nothing drawn, uploaded or copied, the same read circuits, the same

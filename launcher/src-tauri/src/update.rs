@@ -1,12 +1,13 @@
-//! Update offer (goal 8): the latest GitHub release of antpln/ReStreet2, compared with this launcher's version.
+//! Updates for the launcher installer from launcher-v tags.
 //! The launcher never installs anything itself: it shows the release and opens its download link.
 
+use crate::semver;
 use serde::Serialize;
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::time::Duration;
 
-pub const LATEST: &str = "https://api.github.com/repos/antpln/ReStreet2/releases/latest";
+const RELEASES: &str = "https://api.github.com/repos/antpln/ReStreet2/releases";
 pub const RELEASES_PAGE: &str = "https://github.com/antpln/ReStreet2/releases";
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -21,55 +22,17 @@ pub struct UpdateInfo {
     pub notes: Option<String>,
 }
 
+#[cfg(test)]
 /// (major, minor, patch, pre-release) from "v1.2.3", "1.2", "v1.2.3-beta.1" or "1.2.3+build". None when it is no version.
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64, Option<String>)> {
-    let t = text.trim().trim_start_matches(['v', 'V']);
-    let t = t.split('+').next()?;
-    let (core, pre) = match t.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string()).filter(|p| !p.is_empty())),
-        None => (t, None),
-    };
-    let nums: Vec<&str> = core.split('.').collect();
-    if nums.is_empty() || nums.len() > 3 || nums[0].is_empty() {
-        return None;
-    }
-    let part = |i: usize| -> Option<u64> { nums.get(i).map_or(Some(0), |p| p.parse().ok()) };
-    let (major, minor, patch) = (part(0)?, part(1)?, part(2)?);
-    Some((major, minor, patch, pre))
+    let v = semver::lenient(text)?;
+    Some((v.major, v.minor, v.patch, Some(v.pre.join(".")).filter(|p| !p.is_empty())))
 }
 
-/// Semantic-version order; a release sorts after its pre-releases. None when either is no version.
+/// Semantic-version order (semver.rs), tags read leniently ("v0.2.0"); a release sorts after its pre-releases.
+/// None when either is no version.
 pub fn compare(a: &str, b: &str) -> Option<Ordering> {
-    let (a, b) = (parse_version(a)?, parse_version(b)?);
-    let core = (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2));
-    Some(core.then_with(|| match (&a.3, &b.3) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(x), Some(y)) => compare_pre(x, y),
-    }))
-}
-
-fn compare_pre(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.split('.'), b.split('.'));
-    loop {
-        match (x.next(), y.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(p), Some(q)) => {
-                let o = match (p.parse::<u64>(), q.parse::<u64>()) {
-                    (Ok(m), Ok(n)) => m.cmp(&n),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    _ => p.cmp(q),
-                };
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-        }
-    }
+    Some(semver::cmp(&semver::lenient(a)?, &semver::lenient(b)?))
 }
 
 /// The release file for this system: kinds in order of preference, and for Linux and Windows the right processor
@@ -103,10 +66,24 @@ pub fn pick_asset(assets: &[(String, String)], os: &str, arch: &str) -> Option<S
     })
 }
 
-/// Reads the release JSON (GitHub REST "get the latest release").
-pub fn from_release(current: &str, release: &Value) -> UpdateInfo {
+fn launcher_version(release: &Value, prereleases: bool) -> Option<&str> {
+    let v = release.get("tag_name")?.as_str()?.strip_prefix("launcher-v")?;
+    let parsed = semver::parse(v)?;
+    let draft = release.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    let pre = release.get("prerelease").and_then(Value::as_bool).unwrap_or(false) || !parsed.pre.is_empty();
+    (!draft && (prereleases || !pre)).then_some(v)
+}
+
+fn latest_launcher(releases: &[Value], prereleases: bool) -> Option<&Value> {
+    releases.iter()
+        .filter_map(|r| launcher_version(r, prereleases).map(|v| (v, r)))
+        .max_by(|a, b| compare(a.0, b.0).unwrap_or(Ordering::Equal))
+        .map(|(_, r)| r)
+}
+
+fn from_release(current: &str, release: &Value) -> UpdateInfo {
     let latest = release.get("tag_name").and_then(Value::as_str).map(str::to_string);
-    let newer = latest.as_deref().and_then(|l| compare(l, current)) == Some(Ordering::Greater);
+    let newer = launcher_version(release, true).and_then(|v| compare(v, current)) == Some(Ordering::Greater);
     let url = release
         .get("html_url")
         .and_then(Value::as_str)
@@ -132,26 +109,110 @@ pub fn from_release(current: &str, release: &Value) -> UpdateInfo {
     UpdateInfo { current: current.to_string(), latest, newer, url, download_url, notes }
 }
 
-pub async fn check(current: &str) -> Result<UpdateInfo, String> {
+fn hex_bytes<const N: usize>(text: &str) -> Result<[u8; N], String> {
+    let text = text.trim();
+    if text.len() != 2 * N || !text.is_ascii() {
+        return Err("Missing or malformed release key or signature".into());
+    }
+    let mut bytes = [0; N];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "Invalid hexadecimal release data")?;
+    }
+    Ok(bytes)
+}
+
+fn verify_metadata(key: &[u8], body: &[u8], signature: &[u8], tag: &str) -> Result<Value, String> {
+    use ring::signature::{UnparsedPublicKey, ED25519};
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(body, signature)
+        .map_err(|_| "Invalid launcher release signature")?;
+    let manifest: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if manifest["schema"] != 1 || manifest["launcher"].as_str() != Some(tag)
+        || manifest["versions"]["components"]["launcher"].as_str() != tag.strip_prefix("launcher-v")
+    {
+        return Err("Launcher release metadata does not match the requested tag".into());
+    }
+    Ok(manifest)
+}
+
+// The browser handles the installer download. Only offer the official URL for a file
+// whose GitHub asset digest agrees with the signed manifest for this exact tag.
+fn verify_asset(release: &Value, manifest: &Value, url: &str) -> Result<(), String> {
+    let asset = release["assets"].as_array().and_then(|assets| {
+        assets.iter().find(|a| a["browser_download_url"].as_str() == Some(url))
+    }).ok_or("Missing launcher installer")?;
+    let name = asset["name"].as_str().ok_or("Missing installer name")?;
+    let tag = manifest["launcher"].as_str().ok_or("Missing launcher tag")?;
+    let digest = manifest["assets"][name].as_str().ok_or("Unsigned installer")?;
+    hex_bytes::<32>(digest)?;
+    if url != format!("{RELEASES_PAGE}/download/{tag}/{name}")
+        || asset["digest"] != format!("sha256:{digest}")
+    {
+        return Err("Installer URL or SHA-256 disagrees with the signed release".into());
+    }
+    Ok(())
+}
+
+async fn verify_update(client: &reqwest::Client, release: &Value, info: &UpdateInfo) -> Result<(), String> {
+    let tag = info.latest.as_deref().ok_or("Missing launcher release tag")?;
+    let key = hex_bytes::<32>(include_str!("../../../release-key.pub"))?;
+    let url = format!("{RELEASES_PAGE}/download/{tag}/restreet-release.json");
+    let payload = |url: String| async move {
+        client.get(url).send().await.map_err(|e| e.to_string())?
+            .error_for_status().map_err(|e| e.to_string())?
+            .bytes().await.map_err(|e| e.to_string())
+    };
+    let body = payload(url.clone()).await?;
+    let sig = payload(format!("{url}.sig")).await?;
+    let signature = hex_bytes::<64>(std::str::from_utf8(&sig).map_err(|e| e.to_string())?)?;
+    let manifest = verify_metadata(&key, &body, &signature, tag)?;
+    if let Some(download) = &info.download_url {
+        verify_asset(release, &manifest, download)?;
+    }
+    Ok(())
+}
+
+pub async fn check(current: &str, prereleases: bool) -> Result<UpdateInfo, String> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("ReStreet-Launcher/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        // No release published yet.
-        return Ok(UpdateInfo { current: current.to_string(), url: RELEASES_PAGE.to_string(), ..Default::default() });
+    let mut best: Option<Value> = None;
+    for page in 1..=20 {
+        let response = client
+            .get(RELEASES)
+            .query(&[("per_page", 100), ("page", page)])
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            break;
+        }
+        let batch: Vec<Value> = response
+            .error_for_status().map_err(|e| format!("GitHub answered: {e}"))?
+            .json().await.map_err(|e| e.to_string())?;
+        if let Some(release) = latest_launcher(&batch, prereleases) {
+            let new = launcher_version(release, prereleases).unwrap();
+            let old = best.as_ref().and_then(|r| launcher_version(r, prereleases));
+            if old.map_or(true, |v| compare(new, v) == Some(Ordering::Greater)) {
+                best = Some(release.clone());
+            }
+        }
+        if batch.len() < 100 { break; }
     }
-    let resp = resp.error_for_status().map_err(|e| format!("GitHub answered: {e}"))?;
-    let release: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(from_release(current, &release))
+    if let Some(release) = best {
+        let mut info = from_release(current, &release);
+        if info.newer {
+            verify_update(&client, &release, &info).await?;
+            info.url = format!("{RELEASES_PAGE}/tag/{}", info.latest.as_deref().unwrap());
+        }
+        Ok(info)
+    } else {
+        Ok(UpdateInfo { current: current.to_string(), url: RELEASES_PAGE.to_string(), ..Default::default() })
+    }
 }
 
 #[cfg(test)]
@@ -204,15 +265,54 @@ mod tests {
     }
 
     #[test]
+    fn launcher_channels_ignore_runtime_releases_and_drafts() {
+        let batch = vec![
+            json!({"tag_name": "v5.0.0"}),
+            json!({"tag_name": "launcher-v0.5.0", "draft": true}),
+            json!({"tag_name": "launcher-v0.4.0-beta.1", "prerelease": true}),
+            json!({"tag_name": "launcher-v0.3.2"}),
+            json!({"tag_name": "launcher-v0.3.10"}),
+        ];
+        for (prereleases, expected) in [(false, "0.3.10"), (true, "0.4.0-beta.1")] {
+            let release = latest_launcher(&batch, prereleases).unwrap();
+            assert_eq!(launcher_version(release, prereleases), Some(expected));
+        }
+    }
+
+    #[test]
+    fn signatures_bind_tag_and_installer() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let key = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+        let tag = "launcher-v0.1.0";
+        let url = format!("{RELEASES_PAGE}/download/{tag}/setup.exe");
+        let body = serde_json::to_vec(&json!({
+            "schema": 1, "launcher": tag, "versions": {"components": {"launcher": "0.1.0"}},
+            "assets": {"setup.exe": "a".repeat(64)}
+        })).unwrap();
+        let sig = key.sign(&body);
+        let verify = |data: &[u8], name: &str| verify_metadata(key.public_key().as_ref(), data, sig.as_ref(), name);
+        let manifest = verify(&body, tag).unwrap();
+        assert!(verify(b"{}", tag).is_err());
+        assert!(verify(&body, "launcher-v2.0.0").is_err());
+        let mut release = json!({"assets": [{"name": "setup.exe", "browser_download_url": url,
+            "digest": format!("sha256:{}", "a".repeat(64))}]});
+        verify_asset(&release, &manifest, &url).unwrap();
+        release["assets"][0]["digest"] = json!("sha256:bad");
+        assert!(verify_asset(&release, &manifest, &url).is_err());
+        assert!(hex_bytes::<32>("UNCONFIGURED").is_err());
+    }
+
+    #[test]
     fn release_json() {
         let r = json!({
-            "tag_name": "v0.2.0", "html_url": "https://github.com/antpln/ReStreet2/releases/tag/v0.2.0", "body": "notes",
+            "tag_name": "launcher-v0.2.0", "html_url": "https://github.com/antpln/ReStreet2/releases/tag/launcher-v0.2.0", "body": "notes",
             "assets": [{"name": "src.zip", "browser_download_url": "https://github.com/x/src.zip"},
                        {"name": "ReStreet-0.2.0.dmg", "browser_download_url": "https://github.com/antpln/ReStreet2/releases/download/v0.2.0/ReStreet-0.2.0.dmg"}]
         });
         let u = from_release("0.1.0", &r);
         assert!(u.newer);
-        assert_eq!(u.latest.as_deref(), Some("v0.2.0"));
+        assert_eq!(u.latest.as_deref(), Some("launcher-v0.2.0"));
         if cfg!(target_os = "macos") {
             assert!(u.download_url.unwrap().ends_with(".dmg"));
         }

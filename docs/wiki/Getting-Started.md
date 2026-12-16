@@ -1,0 +1,58 @@
+# Getting Started
+
+You need an ISO of your own PAL disc (SLES-53797, six languages). Setup takes about 10 minutes the first time and about 5 GB of disk space.
+
+## Install the launcher
+
+Download the file for your system from the GitHub releases page.
+
+- **Windows x64:** run the setup file (`ReStreet_<version>_x64-setup.exe`). It installs for the current user.
+- **Linux x64:** make the `.AppImage` executable and open it (a `.deb` is also built).
+- **macOS, Apple Silicon:** open the DMG and drag **ReStreet** onto **Applications**. The app is not signed with a paid Apple certificate, so macOS blocks it once:
+  1. Double-click ReStreet in Applications, then click **Done** (not "Move to Trash").
+  2. Open **System Settings > Privacy & Security**, scroll to **Security**, and click **Open Anyway** next to the ReStreet line. Enter your password or use Touch ID.
+  3. Double-click ReStreet again and click **Open**. From then on it opens normally.
+  
+  Full guide with screenshots: [open-anyway.md](https://github.com/antpln/ReStreet2/blob/main/launcher/docs/open-anyway.md). If Apple's developer tools are missing, the launcher shows an **Install** button; Apple's installer takes 10 to 30 minutes, once.
+
+## First run
+
+1. The launcher checks your computer.
+2. Choose **Browse** or paste the path to your ISO.
+3. Optionally add mods (from a folder, a ZIP or the list) and switch off any you do not want.
+4. Click **Start**. ReStreet checks the ISO, downloads the build tools it needs, builds the game locally and opens it.
+
+During setup, **Pause** saves the finished steps; reopen the launcher and choose **Resume & play**. After setup, use **Play**. Once extraction has finished, the ISO can be moved.
+
+## Where your data lives
+
+Your disc files, save card, mods and logs are in the data folder:
+
+| OS | Data folder |
+|---|---|
+| Linux | `~/.local/share/restreet` |
+| macOS | `~/Library/Application Support/ReStreet` (an older `~/.local/share/restreet` is moved there once) |
+| Windows | `%LOCALAPPDATA%\ReStreetData` (the installed app is in `%LOCALAPPDATA%\ReStreet`) |
+
+Set `RESTREET_DATA` to use another folder. Never upload this folder anywhere: it holds the game's own data.
+
+## Command-line alternative
+
+Install what the build needs: clang, cmake, ninja, curl, unzip, SDL2 development files, Python 3.11+ with numpy and Pillow. Then, from a checkout:
+
+```sh
+./restreet doctor               # what is missing, and settings that slow the game here
+./restreet setup YOUR_GAME.iso  # once; about 10 minutes, 5 GB
+./restreet play
+```
+
+- Arch: `clang cmake ninja curl unzip sdl2-compat python-numpy python-pillow`
+- Debian / Ubuntu: `clang cmake ninja-build curl unzip libsdl2-dev python3-numpy python3-pil`
+- macOS: `xcode-select --install`, `brew install cmake ninja sdl2 pkg-config python`, then create a virtual environment (`python3 -m venv .venv && . .venv/bin/activate && pip install numpy pillow`) and activate it in each new terminal.
+- Windows: install Python 3.11+ and Git for Windows, then in PowerShell `py -m pip install --user cmake ninja numpy pillow`, `python restreet setup YOUR_GAME.iso`, `python restreet play`. Setup downloads the compiler, SDL2 and wgpu-native and checks each against a pinned SHA-256.
+
+A graphics chip with Vulkan (Metal on a Mac) is required. For an integrated GPU, start at 2x resolution with the GPU renderer (**Options > Graphics**). `./restreet check-disc YOUR_GAME.iso` tells you whether an ISO is the supported disc.
+
+## In the game
+
+F1 (or Select + Start) opens the pause menu: graphics, controllers, mods, online, quick saves. F10 shows frame rate and resolution. Keyboard keys are in `keys.ini` in the data folder and can be changed in the pause menu.

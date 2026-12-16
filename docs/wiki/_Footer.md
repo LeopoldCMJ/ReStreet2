@@ -1,0 +1,1 @@
+ReStreet 2 is not made by or connected with EA, FIFA, Sony or Mojang. You need your own disc. No game content is distributed here. MIT licence. [Repository](https://github.com/antpln/ReStreet2) | [Issues](https://github.com/antpln/ReStreet2/issues)

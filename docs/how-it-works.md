@@ -31,6 +31,9 @@ Set `RESTREET_BENCH_FRAMES=/tmp/{renderer}.log` to keep both logs, with surface 
 
 Texture replacement runs before the renderer chooses between the card and the compute shader. The card samples replacements directly
 from the decoded buffer. It scales fixed UVs and clamp bounds for HD images and skips the original picture's write-back for those reads.
+Changing resolution moves graphics memory on the GPU and preserves the sample the game reads. It also rebuilds the scale-dependent
+pipelines, which can stall a frame. Optional adaptive scaling checks two seconds' worth of frames at a time, caps each sample at
+two frame periods and keeps any reduction until the match ends or the requested scale changes.
 
 ## Picture effects
 
@@ -82,3 +85,15 @@ MTAPMAN drives a multitap in port 2: device 0x21 on SIO2 ports 2 and 3, `12` ask
   The venue count's 13 rows (0x135bb8) is a patched constant.
 - Minecraft stadium: 10,097 quads, 52 textures.
 
+
+## Checking custom squads and venues in game
+
+On a fresh card, Play Now reached a match with one fitted player and four players borrowed from the game.
+The original players keep their teams. Each borrowed squad member has separate rows in `xdbplayer` and
+`xdbplayerstat`. In Friendly, the Starting Four screen showed the keeper first, followed by the other
+three starters for a team of five equal-rated players. With mixed ratings the lineup can differ from Play Now.
+
+The SDK's Friendly route reached Select Venue through Game Modes. From Marseille, four right presses passed
+Amsterdam, Mexico City and London to reach the first added venue. With a custom Westway-based stadium,
+the venue log recorded ID 101 stored as 2 and the disc trace showed the corresponding CUSTOM1.BIG read.
+The match was visible in the final capture. See [the reproduction commands](sdk-tools.md#first-run).

@@ -1,0 +1,49 @@
+name: Check a ReStreet mod
+on:
+  workflow_call:
+    inputs:
+      runtime:
+        description: ReStreet release tag or exact commit to check against
+        type: string
+        required: true
+      folder:
+        description: Mod folder relative to the calling repository
+        type: string
+        default: .
+      source_package:
+        description: Validate the text-only source release declared in distribution.json
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: antpln/ReStreet2
+          ref: ${{ inputs.runtime }}
+          path: sdk
+          persist-credentials: false
+      - name: Install SDK dependencies
+        run: sudo apt-get update && sudo apt-get install -y python3-numpy python3-pil
+      - name: Check declarations without a disc
+        env:
+          MOD_FOLDER: ${{ inputs.folder }}
+          CHECK_SOURCE: ${{ inputs.source_package }}
+        run: |
+          set -eu
+          pack="$(realpath -e "project/$MOD_FOLDER")"
+          case "$pack/" in "$GITHUB_WORKSPACE/project/"*) ;; *) exit 1 ;; esac
+          ./sdk/restreet sdk version
+          ./sdk/restreet sdk compatibility "$pack" --json
+          if [ "$CHECK_SOURCE" = true ]; then
+            ./sdk/restreet sdk pack "$pack" --source --release --dry-run --out "$RUNNER_TEMP/mod.zip"
+          fi

@@ -97,8 +97,8 @@ sh scripts/make_dmg.sh                       # resources, tauri build, ad-hoc si
 RESTREET_TAG=HEAD sh scripts/make_dmg.sh     # bundle the current commit instead of the pinned tag (testing)
 ```
 
-To release: tag the repository (`vX.Y.Z`), write that tag in `restreet-tag.txt`, set the same version in
-`src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, build, and attach the `.dmg` to the GitHub release: the
+To release: tag the repository (`vX.Y.Z`), write that tag in `restreet-tag.txt`, set the launcher's version
+with `python3 tools/release.py bump launcher X.Y.Z` (all its files at once, docs/versioning.md), build, and attach the `.dmg` to the GitHub release: the
 launcher's update check looks for a `.dmg` asset on `releases/latest` and compares its tag with its own version.
 Replace the placeholder icons with `npx tauri icon artwork.png` and add the screenshots of `docs/images/README.md`.
 

@@ -997,7 +997,13 @@ int main(int argc, char **argv) {
             load_path = ps2::quick_newest_state();
             if (load_path.empty()) std::fprintf(stderr, "[state] there is no quick save yet: starting from the beginning\n");
         }
-        if (!load_path.empty() && !ps2::load_state(load_path)) return 1;
+        if (bool refused = false; !load_path.empty() && !ps2::load_state(load_path, &refused)) {
+            if (!refused) return 1;  // unreadable or damaged: the machine may be half loaded
+            // made with another game integration or other mods ([state] not loaded: says which): the machine is untouched, so the game
+            // starts from the beginning instead of not at all
+            std::fprintf(stderr, "[state] %s cannot be loaded with this game and these mods: starting from the beginning\n", load_path.c_str());
+            load_path.clear();
+        }
         ps2::g_options.load_state_path = load_path;
         // A window run records the pad (docs/replay.md) unless PS2_RECORD=0 or --no-record; a replay never records.
         const bool replaying = !ps2::g_options.replay_path.empty();

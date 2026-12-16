@@ -38,6 +38,8 @@ import restreet_mods  # noqa: E402
 import restreet_online  # noqa: E402
 import restreet_games  # noqa: E402
 import restreet_warm_up  # noqa: E402
+import data_layout  # noqa: E402
+import snapshot_identity  # noqa: E402
 
 TOOLS = Path(__file__).resolve().parent
 EDITS = TOOLS / "apt" / "edits"
@@ -130,11 +132,13 @@ def log(**kw):
     print(json.dumps(kw), flush=True)
 
 
-def stamp(disc: Path, screens) -> str:
+def stamp(disc: Path, screens, tools: Path = TOOLS) -> str:
+    """A layer's inputs (tools/install_state.py compares them too): the disc, its screens' edit scripts and the code that runs them."""
     h = hashlib.sha256((disc / "disc_manifest.tsv").read_bytes())
+    edits = tools / "apt" / "edits"
     for name, script in screens:
-        h.update(name.encode()); h.update(script.read_bytes())
-    for code in [*sorted(EDITS.glob("*.py")), TOOLS / "apt" / "make_fe_override_layer.py", TOOLS / "apt" / "movie.py", TOOLS / "title_art.py"]:  # (edits run one another)
+        h.update(name.encode()); h.update((edits / script.name).read_bytes())
+    for code in [*sorted(edits.glob("*.py")), tools / "apt" / "make_fe_override_layer.py", tools / "apt" / "movie.py", tools / "title_art.py"]:  # (edits run one another)
         h.update(code.read_bytes())
     return h.hexdigest()
 
@@ -306,12 +310,18 @@ def main(argv=None) -> int:
     elif not a.dry_run and default_scale_in_keys(keys):
         log(step="keys", scale=DEFAULT_SCALE)
     game_layer, mods = play, data / "mods"
+    merged = []  # the packs in play: a quick save records them (tools/snapshot_identity.py)
     if not a.no_mods and mods.is_dir() and any(mods.iterdir()):
         try:
             log(step="mods", status="applying selected mods")
             off = restreet_mods.switches(mods, data / "mods.list")
             env["PS2_MODS_FILE"] = str(data / "mods.list")
-            report = restreet_mods.build(play, mods, data / "layers" / "modded", off)
+            report = restreet_mods.build(play, mods, data / "layers" / "modded", off, packs_out=merged, record=data_layout.recorded_ids(data))
+            ids, folders = report.pop("ids", {}), report.pop("id_folders", {})
+            if not a.card and not a.dry_run:  # the card names mods' players, teams and stadiums by id: copied first when one changed
+                changes, backup = data_layout.guard_card(data, ids, card, folders)
+                if changes:
+                    log(step="mods", id_changes=changes, card_backup=backup and str(backup), text=data_layout.describe(changes, backup))
             game_layer = data / "layers" / "modded"
             if report["texture_overrides"] and not a.dump_textures:
                 env["PS2_TEX_OVERRIDE_DIR"] = str(game_layer / "textures")
@@ -320,6 +330,7 @@ def main(argv=None) -> int:
             log(step="mods", errors=getattr(e, "errors", [str(e)]),
                 hint="fix the pack (docs/modding.md), add .off to its folder name, or use --no-mods")
             return 2
+    env["PS2_STATE_IDENTITY"] = snapshot_identity.env_value(snapshot_identity.describe(merged, data / "cache" / "pack-hashes.json"))
     if a.dump_textures:
         (data / "texture-dump").mkdir(exist_ok=True)
         env["PS2_TEX_DUMP"] = str(data / "texture-dump")

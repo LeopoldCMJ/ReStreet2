@@ -30,6 +30,9 @@ class Vertex:
 @dataclass
 class Mesh:
     strips: list = field(default_factory=list)  # each a list of Vertex (3 or more, strip order)
+    # The game lights a player with its normals after the skin matrices, which carry the player's height / 72 and are not
+    # renormalised: 72 / height here keeps the light of a short or tall player the same as at 72.
+    normal_scale: float = 1.0
 
     def quad(self, a, b, c, d):
         """A four-cornered face, corners in order around it."""
@@ -118,7 +121,7 @@ def weight_word(weight: float, place: int) -> int:
     return (w & ~63) | place * 4
 
 
-def rebuild(piece: Piece, mesh: Mesh) -> tuple[bytes, bytes]:
+def rebuild(piece: Piece, mesh: Mesh, *, metrics=None) -> tuple[bytes, bytes]:
     """The piece with its drawing replaced by the mesh. The piece must have one material (hair and split pieces do)."""
     anim = next(i for i, s in enumerate(piece.symbols) if "EAGLAnimationBuffer" in s[0])
     sites = [at for at, info in piece.relocs.items() if info >> 8 == anim]
@@ -140,6 +143,8 @@ def rebuild(piece: Piece, mesh: Mesh) -> tuple[bytes, bytes]:
         matrices.setdefault(key(v), len(matrices))
     if len(matrices) > MAX_MATRICES:
         raise ValueError(f"the model uses {len(matrices)} different weightings; {MAX_MATRICES} are possible")
+    if metrics is not None:
+        metrics.update(bones=len(bones), weightings=len(matrices))
 
     table = b""
     for combo in matrices:
@@ -156,7 +161,7 @@ def rebuild(piece: Piece, mesh: Mesh) -> tuple[bytes, bytes]:
         normal = b""
         for v in verts:
             length = math.sqrt(sum(c * c for c in v.normal)) or 1.0
-            normal += struct.pack("<3f", *(c / length / (512 * size[a]) for a, c in enumerate(v.normal)))
+            normal += struct.pack("<3f", *(c * mesh.normal_scale / length / (512 * size[a]) for a, c in enumerate(v.normal)))
         data = struct.pack("<6I", 0x30000000, *([0x3F800000] * 4), 0x05000001) + struct.pack("<I", 0x6D00C004 | k << 16) + position
         data += struct.pack("<II", 0x05000000, 0x6D00803C | k << 16) + uv
         data += struct.pack("<III", 0x20000000, 0x40404040, 0x7800C074 | k << 16) + normal

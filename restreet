@@ -9,14 +9,21 @@
   ./restreet bench [--scale 3]   how smoothly a match plays here, with the classic and the GPU renderer (about 4 minutes)
   ./restreet mods                check the installed mods
   ./restreet mod-add NAME|GIT-URL|FOLDER|ZIP   install a mod (names: game/mods.json)
+  ./restreet mod-releases list OWNER/REPO [prereleases]   show GitHub versions and compatibility
+  ./restreet mod-releases install OWNER/REPO TAG SHA256   install that exact mod release
   ./restreet mod-switch FOLDER on|off          turn an installed mod on or off (as the game's Mods page does)
+  ./restreet mod-remove FOLDER                 uninstall a mod: its folder goes, and the ids of its players, teams and stadiums are free again
   ./restreet sdk ...             make mods (./restreet sdk --help, docs/sdk.md)
   ./restreet remaster --model REALESRGAN.pth   upscaled textures from your disc
   ./restreet check-disc GAME.iso is it the supported disc
   ./restreet version             this version, Python and system
+  ./restreet status              what this install was built from, and what a change since needs (a build, a new disc, nothing)
+  ./restreet repair              make again what status finds broken (build/, menu layers); never your card, saves or mods
+  ./restreet lock export [FILE]  the exact runtime and mods of this install, to share (DATA/restreet.lock.json)
+  ./restreet lock import FILE    turn mods on and off as FILE says; says which ones are missing or another version
   ./restreet test                the tests that need no game
 
---json (doctor, setup, build, mods, mod-add, mod-switch, check-disc, version, play): one JSON object per line on stdout, for the
+--json (doctor, setup, build, mods, mod-add, mod-releases, mod-switch, check-disc, version, play, status, repair, lock): one JSON object per line on stdout, for the
 launcher (docs/json-protocol.md).
 
 Your files live in the data folder: RESTREET_DATA, else RESTREET_HOME, else ~/Library/Application Support/ReStreet on macOS,
@@ -26,7 +33,7 @@ import hashlib, json, os, platform, re, shutil, signal, subprocess, sys, threadi
 from collections import deque
 from pathlib import Path
 
-JSON_COMMANDS = {"doctor", "setup", "build", "mods", "mod-add", "mod-switch", "check-disc", "version", "play"}
+JSON_COMMANDS = {"mod-validate", "mod-releases", "prepare-runtime", "doctor", "setup", "build", "mods", "mod-add", "mod-switch", "mod-remove", "check-disc", "version", "play", "status", "repair", "lock"}
 JSON = len(sys.argv) > 2 and sys.argv[1] in JSON_COMMANDS and "--json" in sys.argv[2:]
 if JSON or os.environ.get("RESTREET_DATA"):  # the source may be a read-only app bundle: no __pycache__ in it
     sys.dont_write_bytecode = True; os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -294,7 +301,7 @@ def elf():
 
 
 def cmake_configure(out, *extra):
-    import toolchain  # the compiler and SDL2 it downloaded, else clang++ from PATH
+    import install_state  # the options, listed once: install_state's toolchain fingerprint hashes them
     # An AppImage mounts at a different path each time. CMake rejects a
     # cached source directory from the previous mount even on Resume.
     cache = out / "CMakeCache.txt"
@@ -303,22 +310,20 @@ def cmake_configure(out, *extra):
             if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL=") and Path(line.split("=", 1)[1]) != ROOT / "engine":
                 cache.unlink()
                 break
-    run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", f"-DPS2_WGPU_DIR={paths.WGPU}",
-        *toolchain.cmake_args(), *extra, quiet=True)
+    run("cmake", "-S", ROOT / "engine", "-B", out, *install_state.configure_args(), *extra, quiet=True)
 
 
-def build(stages=BUILD_STAGES):
+def build(stages=BUILD_STAGES, *, report=True):
     """The game's program becomes C++ (build/generated, never shared), which is compiled together with the engine."""
     game, jobs = elf(), os.environ.get("JOBS", str(os.cpu_count() or 4))
     stage("tools", stages)
     tools = paths.BUILD / "tools"
     cmake_configure(tools)
     run("cmake", "--build", tools, "--target", "eerecomp", "-j", jobs)
-    h = hashlib.sha256((tools / f"eerecomp{EXE}").read_bytes() + game.read_bytes())
-    for name in ("entries.txt", "code-edits.json", "hooks.inc"): h.update((ROOT / "game" / name).read_bytes())
-    h.update((ROOT / "tools/game_edits.py").read_bytes())
+    import install_state  # the stamp's inputs: install_state.TRANSLATION_INPUTS, with the translator and the game's program
+    want = install_state.translation_fingerprint(tools / f"eerecomp{EXE}", game, ROOT)
     stamp = paths.GENERATED / "stamp"
-    cached = stamp.is_file() and stamp.read_text() == h.hexdigest()
+    cached = stamp.is_file() and stamp.read_text() == want
     stage("translate", stages, cached)
     if not cached:
         fresh = paths.BUILD / "generated.new"; shutil.rmtree(fresh, ignore_errors=True)
@@ -333,22 +338,21 @@ def build(stages=BUILD_STAGES):
             at = paths.GENERATED / p.name
             if not at.is_file() or at.read_bytes() != p.read_bytes(): os.replace(p, at)
         shutil.rmtree(fresh)
-        stamp.write_text(h.hexdigest())
+        stamp.write_text(want)
     stage("compile", stages)
-    flags, profile = cpu_flags(), paths.BUILD / "game.profdata"
-    if profile.is_file():  # the profile's hash in the flags: a new profile (./restreet tune again) compiles everything again with it
-        stamp = hashlib.sha256(profile.read_bytes()).hexdigest()[:12]
-        flags += f" -fprofile-use={profile} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -DPS2_PGO_STAMP=0x{stamp}"
-    compile_game(paths.EXE.parent, flags, jobs)
-    emit("result", exe=str(paths.EXE))
+    compile_game(paths.EXE.parent, install_state.game_flags(paths.BUILD), jobs)
+    # last: what this build was made from (DATA/install.json, restreet status) and the exact runtime and mods (DATA/restreet.lock.json)
+    install = install_state.Install.here(ROOT)
+    install.record(install.fingerprints())
+    if not os.environ.get("RESTREET_PREPARE_RUNTIME"):
+        install_state.write_lock(ROOT, paths.HOME)
+    if report: emit("result", exe=str(paths.EXE))
     return 0
 
 
 def compile_game(out, flags, jobs):
-    import toolchain
-    # Zig wraps clang with its own cache and does not implement all PCH flags.
-    pch = "OFF" if sys.platform.startswith("linux") and toolchain.wanted() else "ON"
-    cmake_configure(out, f"-DPS2_GENERATED={paths.GENERATED}", f"-DCMAKE_CXX_FLAGS={flags}", f"-DPS2_GAME_PCH={pch}")
+    import install_state  # the flags and options install_state's toolchain fingerprint names
+    cmake_configure(out, *install_state.game_args(flags, paths.GENERATED))
     run("cmake", "--build", out, "--target", "ps2run", "-j", jobs)
 
 
@@ -379,6 +383,9 @@ def play_event(line, level):
     except ValueError: step = None
     if isinstance(step, dict) and step.get("step") == "prepare-progress" and isinstance(step.get("done"), int) and isinstance(step.get("total"), int):
         progress(step["done"], step["total"])
+    elif isinstance(step, dict) and isinstance(step.get("id_changes"), list) and isinstance(step.get("text"), str):  # tools/data_layout.py guard_card
+        if JSON: emit("log", level="warning", text=step["text"], id_changes=step["id_changes"], card_backup=step.get("card_backup"))
+        else: print(step["text"], file=sys.stderr, flush=True)
     elif isinstance(step, dict) and step.get("step") == "play":  # the game window opens now
         emit("stage", name="game", label="Playing. Close the game window to come back here")
     elif isinstance(step, dict) and isinstance(step.get("step"), str) and isinstance(step.get("status"), str):
@@ -400,7 +407,7 @@ def play(args):
             for line in stream:
                 with lock:
                     log.write(line); log.flush()
-                    if JSON or line.startswith('{"step": "prepare-progress"'): play_event(line.rstrip("\n"), level)
+                    if JSON or line.startswith('{"step": "prepare-progress"') or '"id_changes"' in line: play_event(line.rstrip("\n"), level)
                     else: to.write(line); to.flush()
         threads = [threading.Thread(target=copy, args=(p.stdout, sys.stdout, "info")), threading.Thread(target=copy, args=(p.stderr, sys.stderr, "warning"))]
         for t in threads: t.start()
@@ -441,7 +448,9 @@ def mods_json():
         import contextlib, restreet_play
         with contextlib.redirect_stdout(sys.stderr):  # its progress lines are not ours
             base = restreet_play.ensure_layer("play", paths.DISC, paths.HOME)
-    r = restreet_mods.check(folder, base if (base / "disc_manifest.tsv").is_file() else None, skip=off) if active else {"packs": [], "errors": [], "warnings": []}
+    import data_layout
+    r = restreet_mods.check(folder, base if (base / "disc_manifest.tsv").is_file() else None, skip=off, record=data_layout.recorded_ids(paths.HOME)) \
+        if active else {"packs": [], "errors": [], "warnings": [], "overlaps": []}
     mods, by_folder, rest = [], {}, {"errors": [], "warnings": []}
     for d in dirs:
         try: meta = json.loads((d / "mod.json").read_text(encoding="utf-8-sig")); meta = meta if isinstance(meta, dict) else {}
@@ -454,8 +463,24 @@ def mods_json():
             head = re.split(r": | replaces ", text, maxsplit=1)[0]
             if head in by_folder: by_folder[head][kind].append(text)
             else: rest[kind].append(text)
-    for m in mods: m["ok"] = not m["errors"]
-    return {"mods": mods, "errors": rest["errors"], "warnings": rest["warnings"], "checked_with_disc": (base / "disc_manifest.tsv").is_file()}
+    from mod_releases import compatibility, receipt, target_info
+    import install_state
+    target = target_info(ROOT)
+    checked = (base / "disc_manifest.tsv").is_file()
+    for m in mods:
+        m["ok"] = not m["errors"]
+        path = Path(m["path"])
+        release = receipt(path)
+        if release:
+            m["release"] = release
+        if release and install_state.pack_hash(path) != release["content_sha256"]:
+            release = None
+        m["compatibility"], reason = compatibility(data_layout.read_json(path / "mod.json"), target,
+            release=release, errors=m["errors"], validated=m["enabled"] and checked and not r["errors"])
+        m["compatibility_reason"] = reason
+
+    return {"mods": mods, "errors": rest["errors"], "warnings": rest["warnings"], "overlaps": r.get("overlaps", []),
+            "checked_with_disc": (base / "disc_manifest.tsv").is_file()}
 
 
 def mods_command():
@@ -474,35 +499,19 @@ def unpack_mod(archive, tmp, name):
     raise Failure("mod_error", f"{name}: no mod.json at the top of the zip or in its one folder")
 
 
-def download_mod(repo, tmp):
-    """The packaged launcher includes Python, but a fresh PC may have no Git."""
-    import tempfile, toolchain, urllib.request
-    url = f"https://codeload.github.com/{repo}/zip/HEAD"
-    say(f"Downloading {repo}")
-    try:
-        with tempfile.TemporaryFile(dir=tmp.parent) as archive:
-            with urllib.request.urlopen(url, timeout=60, context=toolchain.tls()) as r:
-                shutil.copyfileobj(r, archive, 1 << 20)
-            return unpack_mod(archive, tmp, repo)
-    except (OSError, zipfile.BadZipFile) as e:
-        raise Failure("download_failed", f"Could not download {repo}. Try again or add a local ZIP. {e}") from e
-
-
 def mod_add(source):
-    """A folder, a .zip, a name of game/mods.json or a Git address; made aside, then renamed, so a failed copy leaves nothing."""
+    """Install a local pack or a pinned compatible release from the catalog."""
     mods = paths.HOME / "mods"; mods.mkdir(parents=True, exist_ok=True)
     known = json.loads((ROOT / "game/mods.json").read_text()).get(source)
-    github = re.fullmatch(r"https://github.com/([\w.-]+/[\w.-]+)\.git", known or "")
-    source = known or source
+    if known:
+        if isinstance(known, dict) and {"repo", "tag", "sha256"} <= set(known):
+            return mod_release_command(["install", known["repo"], known["tag"], known["sha256"]])
+        raise Failure("mod_error", f"{source} has no pinned release in this catalog. Choose a published version from GitHub in the launcher.")
     local = Path(source).expanduser()
     if not local.exists() and not re.match(r"^([a-z+]+://|git@)", source): raise Failure("not_found", f"{source}: no such folder or file, and not a known mod name or Git address")
     tmp = mods / ".adding"; shutil.rmtree(tmp, ignore_errors=True)
     try:
-        if github:
-            name = github[1].split("/")[1]
-            if (mods / name).exists(): raise Failure("mod_exists", f"{name} is already installed.")
-            root = download_mod(github[1], tmp)
-        elif local.is_file() and zipfile.is_zipfile(local):
+        if local.is_file() and zipfile.is_zipfile(local):
             root = unpack_mod(local, tmp, local.name)
             name = local.stem if root == tmp else root.name
         elif local.is_dir():
@@ -517,31 +526,214 @@ def mod_add(source):
         at = mods / name
         if at.exists(): raise Failure("mod_exists", f"{at} exists already")
         os.replace(root, at)
+        refuse_conflicts([name], undo=lambda: shutil.rmtree(at))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    import install_state
+    install_state.write_lock(ROOT, paths.HOME, {name: source if not local.exists() else "local"})
     script = at / "setup.py"
     emit("result", folder=name, path=str(at), setup_script=str(script) if script.is_file() else None)
     if script.is_file(): say(f"This mod makes some of its files on your computer. Read {script}, then run:\n  python3 {script} --restreet {ROOT} --help")
     return 0
 
 
-def mod_switch(folder, state):
-    """On or off in DATA/mods.list, the list the game's Mods page keeps (counts from the next start); a .off folder is renamed when turned on."""
+def mod_release_command(args):
+    import install_state, mod_releases, runtimes
+    event = lambda m: say(m["text"], m.get("level", "info"))
+    gh, target = runtimes.GitHub(), mod_releases.target_info(ROOT)
+    try:
+        if len(args) in (2, 3) and args[0] == "list" and (len(args) == 2 or args[2] == "prereleases"):
+            result = mod_releases.discover(gh, args[1], target, len(args) == 3)
+        elif len(args) == 4 and args[0] == "install":
+            release = mod_releases.get_release(gh, *args[1:], target)
+            name = release["manifest"]["id"]
+            active = install_state.mod_states(paths.HOME).get(name)
+            env = {**os.environ, "RESTREET_DATA": str(paths.HOME)}
+            if active:
+                existing = active.get("release")
+                if not existing or existing["repo"] != release["repo"]:
+                    raise ValueError(f"{name}: already used by another mod")
+                choices, new = {name: release}, None
+            else:
+                choices, new = {}, (name, release)
+            with mod_releases.apply_plan(paths.HOME, choices, gh, ROOT, env, event, new=new):
+                install_state.write_lock(ROOT, paths.HOME)
+            folder = active["folder"] if active else name
+            script = paths.HOME / "mods" / folder / "setup.py"
+            result = {"folder": folder, "path": str(script.parent), "version": release["manifest"]["version"],
+                      "setup_script": str(script) if script.is_file() else None}
+        else:
+            raise Failure("usage", "mod-releases list OWNER/REPO [prereleases] | mod-releases install OWNER/REPO TAG SHA256")
+    except runtimes.Refused as e:
+        raise Failure(e.code, str(e)) from e
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        raise Failure("mod_error", str(e)) from e
+    emit("result", **result)
+    if not JSON:
+        print(json.dumps(result, indent=2))
+    return 0
+
+
+def refuse_conflicts(folders, undo=None, on=None):
+    """Turning folders on would make two mods change the same thing (restreet_mods.conflicts): undo, then a mod_conflict failure.
+    on: the folders on afterwards (default: those on now and folders)."""
     import restreet_mods
-    if state not in ("on", "off"): raise Failure("usage", "on or off")
+    mods = paths.HOME / "mods"
+    on = set(restreet_mods.enabled(mods, paths.HOME / "mods.list")) | set(folders) if on is None else set(on)
+    if problems := restreet_mods.conflicts(mods, on, folders):
+        if undo: undo()
+        raise Failure("mod_conflict", "These mods cannot be on together: " + "; ".join(problems))
+
+
+def mod_remove(folder):
+    """Uninstall: the folder goes, then its record in DATA/mod-ids.json, so its ids are free for other mods (the card is copied first).
+    A folder deleted by hand keeps its ids until this is run with its name."""
+    import data_layout, install_state, restreet_mods
+    if not restreet_mods.safe_rel(folder) or "/" in folder or ":" in folder:
+        raise Failure("usage", "choose an installed mod folder")
+    at = paths.HOME / "mods" / folder
+    meta = data_layout.read_json(at / "mod.json") if at.is_dir() else None
+    key = restreet_mods.identity(folder, meta or {})
+    recorded = data_layout.recorded_ids(paths.HOME)
+    if not at.is_dir() and key not in recorded: raise Failure("not_found", f"{at}: no such mod, and no ids kept for {key}")
+    if at.is_dir(): shutil.rmtree(at)
+    freed, backup = data_layout.forget_mod(paths.HOME, key, paths.HOME / "card.ps2")
+    if folder != key: freed = {**freed, **data_layout.forget_mod(paths.HOME, folder, paths.HOME / "card.ps2")[0]}
+    install_state.write_lock(ROOT, paths.HOME)
+    emit("result", folder=folder, mod=key, freed_ids=freed, card_backup=backup and str(backup))
+    if not JSON: print(f"{folder}: removed; {len(freed)} id(s) free again" + (f" (your card was copied to {backup})" if backup else ""))
+    return 0
+
+
+def validate_mod_selection(path):
+    import contextlib, data_layout, restreet_mods, restreet_play
+    spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    packs = [Path(p) for p in spec["packs"]]
+    if packs and (paths.DISC / "disc_manifest.tsv").is_file():
+        with contextlib.redirect_stdout(sys.stderr):
+            base = restreet_play.ensure_layer("play", paths.DISC, Path(path).parent)
+            report = restreet_mods.build(base, paths.HOME / "mods", Path(spec["layer"]), selected=packs, record=data_layout.recorded_ids(paths.HOME))
+    else:
+        report = restreet_mods.check(paths.HOME / "mods", None, selected=packs)
+        if report["errors"]:
+            raise Failure("mod_error", "\n".join(report["errors"]))
+    emit("result", **report)
+    return 0
+
+
+def switch_mod(folder, on, check=True):
+    """On or off in DATA/mods.list, the list the game's Mods page keeps (counts from the next start); a .off folder is renamed when
+    turned on. Returns the folder's name now."""
+    import restreet_mods
+    if not restreet_mods.safe_rel(folder) or "/" in folder or ":" in folder:
+        raise Failure("usage", "choose an installed mod folder")
     mods = paths.HOME / "mods"; at = mods / folder
     if not (at / "mod.json").is_file(): raise Failure("not_found", f"{at}: no such mod")
+    if on and check: refuse_conflicts([folder[:-4] if folder.casefold().endswith(".off") else folder])
     if folder.casefold().endswith(".off"):
-        if state == "off": emit("result", folder=folder, enabled=False); return 0
+        if not on: return folder
         if (mods / folder[:-4]).exists(): raise Failure("mod_exists", f"{mods / folder[:-4]} exists already")
         at = at.rename(mods / folder[:-4]); folder = at.name
     listing = paths.HOME / "mods.list"
     restreet_mods.switches(mods, listing)  # the list of every mod, as play writes it
     rows = [l.split("\t") for l in listing.read_text(encoding="utf-8").splitlines()]
-    listing.write_text("".join("\t".join([("1" if state == "on" else "0") if r[1] == folder else r[0], *r[1:]]) + "\n" for r in rows), encoding="utf-8")
+    listing.write_text("".join("\t".join([("1" if on else "0") if r[1] == folder else r[0], *r[1:]]) + "\n" for r in rows), encoding="utf-8")
+    return folder
+
+
+def mod_switch(folder, state):
+    if state not in ("on", "off"): raise Failure("usage", "on or off")
+    import install_state, mod_releases
+    mod = install_state.mod_states(paths.HOME).get(folder)
+    if mod and mod["release"] and mod["enabled"] != (state == "on"):
+        choices = {folder: "disable"} if state == "off" else {}
+        env = {**os.environ, "RESTREET_DATA": str(paths.HOME)}
+        try:
+            with mod_releases.apply_plan(paths.HOME, choices, None, ROOT, env, lambda m: say(m["text"], m.get("level", "info")),
+                                         enable_mod=folder if state == "on" else None):
+                install_state.write_lock(ROOT, paths.HOME)
+        except ValueError as e:
+            raise Failure("mod_error", str(e)) from e
+    else:
+        folder = switch_mod(folder, state == "on")
+        install_state.write_lock(ROOT, paths.HOME)
     emit("result", folder=folder, enabled=state == "on")
     if not JSON: print(f"{folder}: {state}")
     return 0
+
+
+# --- install state: status, repair, lockfile (tools/install_state.py, tools/data_layout.py) ---
+
+def prepare_runtime():
+    """Prepare a separate build directory under the runtime manager."""
+    import install_state
+    target = install_state.Install.here(ROOT)
+    data = paths.HOME.resolve()
+    prior_root = os.environ.get("RESTREET_PRIOR_SOURCE")
+    prior_build = os.environ.get("RESTREET_PRIOR_BUILD")
+    if prior_root and prior_build:
+        source_root, source_build = Path(prior_root), Path(prior_build)
+        prior = install_state.Install(source_root, data, source_build, paths.DISC, source_build / "game" / ("ps2run" + EXE))
+        if target.reuse(prior):
+            emit("result", exe=str(target.exe), reused=True)
+            return 0
+    return build()
+
+
+def status_command():
+    import install_state
+    r = {**install_state.Install.here(ROOT).status(), "runtime": os.environ.get("RESTREET_RUNTIME_ID")}
+    emit("result", **r)
+    if JSON: return 0
+    if r["runtime"]: print(f"Runtime: {r['runtime']} (chosen in the launcher)")
+    comps = lambda c: ", ".join(f"{k} {v}" for k, v in c["components"].items()) + (f" (commit {c['commit'][:12]})" if c.get("commit") else "")
+    print(f"Installed: {comps(r['installed']) if r['installed'] else 'no install record' + (' (made before install records)' if r['legacy'] else '')}")
+    print(f"This ReStreet: {comps(r['bundled'])}")
+    words = {"setup": "./restreet setup GAME.iso", "build": "./restreet build", "play": "done on its own at the next start"}
+    for o in r["operations"]: print(f"  - {o['op'].replace('_', ' ')} ({o['component']}): {o['reason']}. {words[o['when']]}")
+    if not r["operations"]: print("Nothing to do: the game is built from this source.")
+    print("Ready to play." if r["playable"] else "Not ready to play yet.")
+    return 0
+
+
+def repair_command():
+    import install_state
+    install = install_state.Install.here(ROOT)
+    ops = install.status()["operations"]
+    if any(o["op"] == "extract_disc" for o in ops): raise Failure("not_set_up", NOT_SET_UP())
+    try: removed = install.repair(ops, lambda: build(report=False))
+    except ValueError as e: raise Failure("failed", str(e))
+    after = install.status()
+    emit("result", removed=removed, operations=after["operations"], playable=after["playable"])
+    if not JSON: print("Removed and made again: " + ", ".join(removed) if removed else "Nothing was broken." if not ops else "Built again.")
+    return 0
+
+
+def lock_command(args):
+    import install_state
+    if args[:1] == ["export"] and len(args) <= 2:
+        lock = install_state.make_lock(ROOT, paths.HOME)
+        if len(args) == 2:
+            import data_layout
+            data_layout.write_json(Path(args[1]).expanduser(), lock)
+        emit("result", lock=lock, file=args[1] if len(args) == 2 else None)
+        if not JSON: print(json.dumps(lock, indent=2, sort_keys=True) if len(args) == 1 else f"Written: {args[1]}")
+        return 0
+    if args[:1] == ["import"] and len(args) == 2:
+        try: lock = json.loads(Path(args[1]).expanduser().read_text(encoding="utf-8"))
+        except OSError as e: raise Failure("no_file", f"{args[1]}: {e.strerror or e}")
+        except ValueError as e: raise Failure("usage", f"{args[1]}: not JSON ({e})")
+        try: r = install_state.import_lock(ROOT, paths.HOME, lock, lambda f, on: switch_mod(f, on, check=False),
+                                           check=lambda on: refuse_conflicts(on, on=on))
+        except ValueError as e: raise Failure("usage", f"{args[1]}: {e}")
+        install_state.write_lock(ROOT, paths.HOME)
+        emit("result", **r)
+        for m in r["missing"]: say(f"{m['mod']} {m['version'] or ''} is not installed (from {m['source']}): add it with ./restreet mod-add", "warning")
+        for m in r["mismatched"]: say(f"{m['mod']}: the lockfile has {m['want']}, this install {m['have']} ({m['why']})", "warning")
+        if not r["runtime"]["same"]: say(f"The lockfile was made with ReStreet {r['runtime']['want']}; this is {r['runtime']['have']}", "warning")
+        if not JSON: print("Mods on: " + (", ".join(a["mod"] for a in r["applied"] if a["enabled"]) or "none"))
+        return 0
+    raise Failure("usage", "restreet lock export [FILE] | lock import FILE")
 
 
 # --- version ---
@@ -553,9 +745,15 @@ def version():
         v, commit = git("describe", "--tags", "--always", "--dirty") or "dev", git("rev-parse", "HEAD") or None
     elif (ROOT / "VERSION").is_file():
         v = (ROOT / "VERSION").read_text().strip() or "dev"
-    r = {"version": v, "commit": commit, "python": platform.python_version(), "platform": sys.platform, "machine": platform.machine()}
+    import versions  # versions.json: components and formats (docs/versioning.md)
+    known = versions.load()
+    r = {"version": v, "commit": commit, "python": platform.python_version(), "platform": sys.platform, "machine": platform.machine(),
+         "components": known["components"], "formats": known["formats"], "protocol": known["formats"]["launcher_protocol"],
+         "runtime": os.environ.get("RESTREET_RUNTIME_ID")}  # the launcher's runtime (tools/runtimes.py): a release, main-<sha> or bundled
     emit("result", **r)
-    if not JSON: print(f"ReStreet 2 {v} (Python {r['python']}, {r['platform']} {r['machine']})")
+    if not JSON:
+        print(f"ReStreet 2 {v} (Python {r['python']}, {r['platform']} {r['machine']})")
+        print(", ".join(f"{k} {c}" for k, c in r["components"].items()))
     return 0
 
 
@@ -564,22 +762,41 @@ def main(argv):
         print(__doc__); return 0
     cmd, args = argv[0], argv[1:]
     if cmd in JSON_COMMANDS: args = [a for a in args if a != "--json"]
+    writes_install = (cmd in ("play", "setup", "build", "repair", "mod-add", "mod-switch", "mod-remove", "mods")
+                      or (cmd == "lock" and args[:1] == ["import"])
+                      or (cmd == "mod-releases" and args[:1] == ["install"]))
+    if writes_install and not os.environ.get("RESTREET_PREPARE_RUNTIME"):
+        import data_layout, mod_releases
+        with data_layout.install_operation(paths.HOME):
+            mod_releases.recover(paths.HOME)
+            return dispatch(cmd, args)
+    return dispatch(cmd, args)
+
+
+def dispatch(cmd, args):
     script = lambda name, *extra: subprocess.run([*PY, str(ROOT / "tools" / name), *map(str, extra), *args]).returncode
     if cmd == "doctor": return doctor()
     if cmd == "setup" and len(args) == 1: return setup(args[0])
     if cmd == "build": return build()
+    if cmd == "prepare-runtime" and not args: return prepare_runtime()
     if cmd == "tune": return tune()
     if cmd == "play": return play(args)
     if cmd == "bench": return bench(args)
     if cmd == "mods": return mods_command() if JSON else script("sdk.py", "check")
     if cmd == "mod-add" and len(args) == 1: return mod_add(args[0])
+    if cmd == "mod-releases": return mod_release_command(args)
+    if cmd == "mod-validate" and len(args) == 1: return validate_mod_selection(args[0])
     if cmd == "mod-switch" and len(args) == 2: return mod_switch(*args)
+    if cmd == "mod-remove" and len(args) == 1: return mod_remove(args[0])
     if cmd == "check-disc" and len(args) == 1: return check_disc_command(args[0])
     if cmd == "version": return version()
+    if cmd == "status" and not args: return status_command()
+    if cmd == "repair" and not args: return repair_command()
+    if cmd == "lock": return lock_command(args)
     if cmd == "sdk": return script("sdk.py")
     if cmd == "remaster": return script("restreet_remaster.py", "--disc", paths.DISC / "layer0", "--data-dir", paths.HOME)
-    if cmd == "test": return subprocess.run([*PY, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), *args], cwd=ROOT).returncode
-    if JSON: raise Failure("usage", f"unknown command or arguments: {' '.join(argv)}")
+    if cmd == "test": return subprocess.run([*PY, "-B", "-m", "unittest", "discover", "-s", str(ROOT / "tests"), *args], cwd=ROOT).returncode
+    if JSON: raise Failure("usage", f"unknown command or arguments: {' '.join([cmd, *args])}")
     print(__doc__); return 2
 
 
@@ -607,4 +824,4 @@ if __name__ == "__main__":
     if JSON: sys.exit(json_main(sys.argv[1:]))
     try: sys.exit(main(sys.argv[1:]))
     except Failure as e: sys.exit(str(e))
-    except subprocess.CalledProcessError as e: sys.exit(f"failed: {e}")
+    except (ValueError, subprocess.CalledProcessError) as e: sys.exit(f"failed: {e}")

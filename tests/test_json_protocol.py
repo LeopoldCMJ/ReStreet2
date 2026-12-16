@@ -70,6 +70,10 @@ class Protocol(unittest.TestCase):
         r = self.result(self.run_json("version", ok=True))
         for field in ("version", "python", "platform", "machine"): self.assertIsInstance(r[field], str)
         self.assertEqual(r["platform"], sys.platform)
+        self.assertTrue(r["commit"] is None or isinstance(r["commit"], str))
+        import versions
+        self.assertEqual((r["components"], r["formats"]), (versions.components(), versions.formats()))
+        self.assertEqual(r["protocol"], 1); self.assertEqual(r["protocol"], r["formats"]["launcher_protocol"])
 
     def test_check_disc(self):
         iso = self.tmp / "fake.iso"; iso.write_bytes(os.urandom(3 << 20))
@@ -109,7 +113,7 @@ class Protocol(unittest.TestCase):
         r = self.result(events); mods = {m["folder"]: m for m in r["mods"]}
         self.assertEqual(set(mods), {"broken", "flat", "good"})
         for m in mods.values():
-            self.assertEqual(set(m), {"folder", "name", "version", "path", "enabled", "ok", "errors", "warnings"})
+            self.assertEqual(set(m), {"folder", "name", "version", "path", "enabled", "ok", "errors", "warnings", "compatibility", "compatibility_reason"})
             self.assertTrue(m["enabled"])
         self.assertFalse(mods["broken"]["ok"]); self.assertTrue(mods["broken"]["errors"])
         self.assertTrue(all(e.startswith("broken: ") for e in mods["broken"]["errors"]))

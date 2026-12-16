@@ -119,6 +119,9 @@ void live_defer(const std::vector<Foot> &foot);
 void live_writer(std::uint64_t lo, std::uint64_t hi, const std::bitset<512> *whole = nullptr);  // someone overwrites graphics memory [lo, hi) here; `whole`: the pages
                                                                                                 // it overwrites every byte of (a picture whose newer part lies only there is dropped, not written back)
 bool live_display(const LiveDisplay &d, const std::uint32_t *params, std::uint32_t count);  // the picture comes from a target (the display op is queued); false: the old way
+bool live_prepare_scale(std::uint32_t scale);
+void live_rescale(WGPUBuffer vram, WGPUBuffer scratch, std::uint32_t scale);
+void live_pipelines(const WGPUComputePipeline *pipelines);
 void live_state_loaded();                      // memory was replaced by a saved state: every target is dropped, nothing is written back
 // the processor-side record of palette alpha, fed in the order of the game's writes.
 void pal_upload(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dpsm, std::uint32_t dsax, std::uint32_t dsay, std::uint32_t rrw, std::uint32_t done, std::uint32_t pixels, std::uint32_t lead_bits,

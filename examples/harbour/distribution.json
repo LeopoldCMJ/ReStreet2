@@ -1,0 +1,14 @@
+{
+  "source": [
+    "mod.json",
+    "content.json",
+    "README.md",
+    "setup.py"
+  ],
+  "ready": [
+    "README.md",
+    "content.json",
+    "flag.png",
+    "mod.json"
+  ]
+}

@@ -30,7 +30,7 @@ class _Buffer:
 
     def array(self, rows, fmt, component, kind, limits=False) -> int:
         a = {"bufferView": self.view(b"".join(struct.pack("<" + fmt * len(r), *r) for r in rows)), "componentType": component, "count": len(rows), "type": kind}
-        if limits: a["min"], a["max"] = [min(c) for c in zip(*rows)], [max(c) for c in zip(*rows)]
+        if limits: a["min"], a["max"] = [float(min(c)) for c in zip(*rows)], [float(max(c)) for c in zip(*rows)]
         self.accessors.append(a)
         return len(self.accessors) - 1
 

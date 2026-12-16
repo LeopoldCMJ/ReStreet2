@@ -135,8 +135,27 @@ void halt(const std::string &reason);
 void fail(const std::string &reason);
 constexpr int kFailedExit = 70;
 bool save_state(const std::string &path);
-bool load_state(const std::string &path);
-bool load_state(const std::uint8_t *data, std::size_t size);
+// Tests only: save_state writes this older version's layout (10: no identity, no pads 3 and 4, as engines before 11 and runs without a
+// multitap until 12 wrote it; 11: no identity), so the readers of those versions are checked with real files. 0: the current version.
+void write_states_as(std::uint32_t version);
+// `refused`, when given, is set when the state was refused for what it was made with (StateIdentity below): the machine is untouched
+bool load_state(const std::string &path, bool *refused = nullptr);
+// `why`, when given, gets the reason a load failed or was refused (StateIdentity below); `refused` as above
+bool load_state(const std::uint8_t *data, std::size_t size, std::string *why = nullptr, bool *refused = nullptr);
+
+// What a save state was made with (state version 12 on, docs/versioning.md): the engine and game integration versions, the set of mods
+// (an opaque id; tools/snapshot_identity.py makes it) and a label for people (the mods' names). A run gets its own from
+// PS2_STATE_IDENTITY, "engine=0.1.0;game=0.1.0;mods=<id>;label=<text>" (label last: the rest of the text is the label). A state made
+// with another game integration or other mods is refused; another engine alone is only noted, the state version being the contract.
+// A field one side does not know (a run started without the variable, a state from such a run) is not compared.
+struct StateIdentity {
+    std::string engine, game, mods, label;
+};
+StateIdentity parse_state_identity(const std::string &text);
+const StateIdentity &state_identity();             // this run's
+void set_state_identity(const StateIdentity &id);  // tests; a run reads PS2_STATE_IDENTITY
+// Why a state made with `saved` cannot be loaded by a run with `running`; empty when it can
+std::string state_identity_refusal(const StateIdentity &saved, const StateIdentity &running);
 bool halted();
 const std::string &halt_reason();
 std::uint64_t frame_count();

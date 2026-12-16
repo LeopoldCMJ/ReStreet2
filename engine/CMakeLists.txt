@@ -186,6 +186,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2savetest PRIVATE synchronization)
     endif()
+    # what a save state was made with, and the loads it refuses (other mods, another game integration), no game needed: ninja ps2stateidtest
+    add_executable(ps2stateidtest EXCLUDE_FROM_ALL tests/state_identity.cpp)
+    target_include_directories(ps2stateidtest PRIVATE runtime/src)
+    target_link_libraries(ps2stateidtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2stateidtest PRIVATE synchronization)
+    endif()
     # which graphics chips get the draw program without wgpu's run-time checks by default (no game, no graphics): ninja ps2trustedtest
     add_executable(ps2trustedtest EXCLUDE_FROM_ALL tests/trusted_shader.cpp)
     target_include_directories(ps2trustedtest PRIVATE runtime/src)

@@ -32,10 +32,13 @@ mods/my-mod/
 `mod.json`:
 
 ```json
-{"name": "My mod", "version": "1.0", "priority": 50}
+{"name": "My mod", "version": "1.0", "priority": 50, "sdk": 2}
 ```
 
-When two mods change the same thing, the higher `priority` wins (then the later folder name). The check lists such overlaps.
+The optional `sdk` integer declares the pack format. Older packs default to 1. Run `./restreet sdk version` to check support.
+Packs apply in order of `priority`, lowest first (then folder name). Two mods may not change the same disc file, table cell, memory or
+stadium place unless the later one names the earlier in `"overrides": ["other.mod"]` (or in `dependencies`). Shared pictures only warn.
+Rules, and what `DATA/mod-ids.json` is: [sdk.md, How mods stay apart](sdk.md#how-mods-stay-apart).
 
 ## Players, teams, tables
 
@@ -51,21 +54,26 @@ When two mods change the same thing, the higher `priority` wins (then the later 
 
 - `like` is the player or team it starts as a copy of: looks, clothes and everything not named. Players are named by last name,
   first and last name, or id; a team by its English name or id.
-- A team has exactly five players; the fourth keeps goal. They may be new players or the game's own.
-- Positions: goalkeeper, defender, midfielder, forward. Stats go from 0 to 99, height is in inches.
+- List exactly five players under `players`. The fourth keeps goal. Borrowed players get their own squad entries so the original team keeps its lineup.
+  Add `"bench": ["spare", "RIVALDO"]` for explicit substitutes or `"bench": []` for none. By default the first team also gets any new players
+  in that pack who are absent from every lineup and bench.
+- Positions: goalkeeper, defender, midfielder, forward. Stats go from 0 to 99, team ratings from 1 to 99 and height from 30 to 120 inches.
 - `"stadiums": {"blocks": {"like": "westway", "name": "OVERWORLD", "country": "MINECRAFT", "model": "models/stadium.glb"}}` adds a stadium to
   the game's (`"replaces"` instead of `"like"` takes that venue's place); up to 32. The model is a GLB in metres, y up, with UVs and one texture per material (cut-out where the texture is see-through; sides up to 1024, 256 colours), vertex
   colours as light; the pitch is x -16.83 to 16.83 and z -9.35 to 9.35, goals 5.16 wide and 1.37 high at both x ends. About 10,000 quads work.
   Walls the ball bounces off, light and cameras stay the venue's; `"files": {"lit.dat": "light.txt"}` replaces its text files.
   Several packs can use the same base stadium. An addition keeps its own slot even if another pack replaces the base.
-  Each stadium needs a unique key across enabled packs. The venue picker can show a placeholder image for added venues.
+  Each stadium needs a unique key across enabled packs. `"preview": "preview.png"` supplies its large picture in Select Venue,
+  cropped to 256×256 with a frayed edge. Without a preview the picker uses the base venue's picture.
+  The game can request a shared globe for custom venues. When any added venue supplies a preview, this slot shows a neutral globe.
 - Older packs with the original 18-joint block rig can still load their models. For legacy outfits containing both `top` and
   `bottom` model objects, the loader warns and uses the inherited appearance for unsupported outfit, face, hair and skin fields.
   The players, teams and stadiums remain available.
 - `tables` changes existing rows of any game table. `./restreet sdk show xdbrulesets` prints a table;
   most columns are still unnamed (`f1`...). `look_columns` (xdbplayer) and `stat_columns` (xdbplayerstat) of a player,
   and `columns` (xdbteams) of a team do the same for what they add.
-- A new team shows after Street Ballers in Select Team. `"flag": "flag.png"` gives it its own flag in menus and match; otherwise it
+- A new team shows after Street Ballers in Select Team. `"flag": "flag.png"` gives it its own flag in menus and match, worn like the game's flags (creases, faded colours and dark
+  edges taken from them, on the player's computer); otherwise it
   has the flag of the team it is like.
 - `"shirt": "shirt.png"` (player) is a picture laid out like the one `./restreet sdk new shirt NAME` writes. Change it, do not share the original.
 - `"model": "models/steve.glb"` (player) replaces the whole body by your own character: a GLB with one texture and one skin rigged to the
@@ -73,7 +81,8 @@ When two mods change the same thing, the higher `priority` wins (then the later 
   left at +x, in metres, and weight each vertex to up to four of the game's joints; leave the joints where they are. The game animates it
   with its own bones, so how it bends is your weighting. `height` scales the player (72 = as modelled). Up to 14 bones and 30 different
   weightings per character.
-- Ids are given out in order of priority, so a save made with one set of mods may name other players with another.
+- Ids are sticky: a player, team or stadium keeps the id it first got while its mod is installed, whatever else is on and in whatever
+  order (DATA/mod-ids.json). `./restreet mod-remove FOLDER` frees them.
 
 ## Pictures
 

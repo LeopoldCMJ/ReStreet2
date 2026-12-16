@@ -14,7 +14,7 @@
 use crate::platform::{Host, Restreet};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -177,6 +177,45 @@ pub struct Current {
     pub cancelled: Arc<AtomicBool>,
     /// For `play`: the game window is open (stage `game`). Before that (save card, warm-up) nothing is on screen.
     pub game_open: Arc<AtomicBool>,
+}
+
+/// The versions `version --json` reports (protocol 1, docs/json-protocol.md). Each is optional: an older `restreet` has
+/// none of `components`, `formats` and `protocol`, and a value of another type counts as missing.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct VersionInfo {
+    pub version: Option<String>,
+    pub commit: Option<String>,
+    pub components: Option<BTreeMap<String, String>>,
+    pub formats: Option<BTreeMap<String, u64>>,
+    pub protocol: Option<u64>,
+}
+
+impl VersionInfo {
+    pub fn from_result(v: &Value) -> Self {
+        let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let map = |k: &str| v.get(k).and_then(Value::as_object);
+        VersionInfo {
+            version: text("version"),
+            commit: text("commit"),
+            components: map("components")
+                .map(|m| m.iter().filter_map(|(k, x)| Some((k.clone(), x.as_str()?.to_string()))).collect()),
+            formats: map("formats").map(|m| m.iter().filter_map(|(k, x)| Some((k.clone(), x.as_u64()?))).collect()),
+            protocol: v.get("protocol").and_then(Value::as_u64),
+        }
+    }
+
+    /// One line for diagnostics: "runtime 0.1.0, launcher 0.1.0, ...; formats mod 2, ...; protocol 1".
+    pub fn summary(&self) -> String {
+        let Some(c) = &self.components else { return "not reported (an older restreet)".into() };
+        let mut t = c.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
+        if let Some(f) = &self.formats {
+            t += &format!("; formats {}", f.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(p) = self.protocol {
+            t += &format!("; protocol {p}");
+        }
+        t
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -394,6 +433,22 @@ pub fn cancel(host: &dyn Host, current: &Mutex<Option<Current>>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn version_fields() {
+        let old = json!({"version": "v0.1.0", "commit": null, "python": "3.12.8", "platform": "linux", "machine": "x86_64"});
+        let v = VersionInfo::from_result(&old);
+        assert_eq!((v.version.as_deref(), v.commit.clone(), v.components.is_none(), v.formats.clone(), v.protocol), (Some("v0.1.0"), None, true, None, None));
+        assert_eq!(v.summary(), "not reported (an older restreet)");
+        let new = json!({"version": "v0.2.0", "commit": "abc", "protocol": 1,
+            "components": {"runtime": "0.2.0", "engine": "0.2.0", "odd": 3}, "formats": {"mod": 2, "save_state": 11, "odd": "x"}});
+        let v = VersionInfo::from_result(&new);
+        assert_eq!(v.protocol, Some(1));
+        assert_eq!(v.components.as_ref().unwrap().get("runtime").map(String::as_str), Some("0.2.0"));
+        assert_eq!(v.formats.as_ref().unwrap().len(), 2);
+        assert_eq!(v.summary(), "engine 0.2.0, runtime 0.2.0; formats mod 2, save_state 11; protocol 1");
+        assert_eq!(VersionInfo::from_result(&json!({"protocol": "1", "components": []})), VersionInfo::default());
+    }
 
     #[test]
     fn stage() {

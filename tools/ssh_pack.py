@@ -59,19 +59,24 @@ def names(ssh: bytes) -> list[str]:
 
 
 def add(ssh: bytes, pictures: dict) -> bytes:
-    """The file with pictures (full name -> PIL image at its size) after the existing ones."""
+    """Append pictures, updating existing directory entries when a full name matches."""
     if ssh[:4] != b"SHPS":
         raise ValueError("not an SHPS file")
     count, = struct.unpack_from("<I", ssh, 8)
     old = [struct.unpack_from("<4sI", ssh, 16 + 8 * i) for i in range(count)]
     first = min((at for _, at in old), default=len(ssh))
-    end = 16 + 8 * (count + len(pictures))
+    existing = {name: i for i, name in enumerate(names(ssh)) if name in pictures}
+    end = 16 + 8 * (count + len(pictures) - len(existing))
     start = (end + 8 + 15) // 16 * 16
     body = bytearray(ssh[first:])
     entries = [(tag, at - first) for tag, at in old]
     for name, image in pictures.items():
         body += bytes(-len(body) % 16)
-        entries.append((name.encode("ascii")[:4].ljust(4, b"\0"), len(body)))
+        if name in existing:
+            i = existing[name]
+            entries[i] = (old[i][0], len(body))
+        else:
+            entries.append((name.encode("ascii")[:4].ljust(4, b"\0"), len(body)))
         body += chunk(name, image)
     head = b"SHPS" + struct.pack("<II", start + len(body), len(entries)) + ssh[12:16]
     head += b"".join(tag + struct.pack("<I", start + at) for tag, at in entries) + b"Buy ERTS"

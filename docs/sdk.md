@@ -1,13 +1,16 @@
 # SDK: changing the game
 
-Everything starts from `./restreet sdk`. The loop for every change:
+[SDK 0.1.0 release guide](sdk/0.1.0.md) covers exact runtime checks, compatibility reports, packaging and author CI.
+
+For a runnable first project, read [Mod development tools](sdk-tools.md). It covers fitting a rigged player,
+building and lighting stadiums, checking a pack from a script or agent, and verifying a match.
 
 ```sh
-./restreet sdk new KIND NAME      # a working example
-# edit ~/.local/share/restreet/mods/NAME
-./restreet sdk check NAME         # errors in words, seconds
-./restreet sdk shot NAME --out /tmp/out --team TEAM --stadium STADIUM    # one to three minutes, no window
-# look at /tmp/out/sheet.png
+./restreet sdk new team visitors
+# Edit the pack in the printed directory.
+./restreet sdk check visitors --json
+./restreet sdk shot visitors --out /tmp/visitors-run --team visitors --frames 1300
+# Read result.json and inspect sheet.png in the output directory.
 ./restreet play
 ```
 
@@ -17,9 +20,9 @@ Everything starts from `./restreet sdk`. The loop for every change:
 |---|---|---|
 | add a team, players, numbers, stats, flag | `content.json` players, teams | `new team` |
 | add one player to a team | same | `new player` |
-| a whole new body | `"model"`, a GLB rigged to the game's skeleton | `new model`, `sdk rig` |
+| a whole new body | [fit a rigged GLB or glTF](sdk-tools.md#fit-a-player) or use `sdk rig` | `new model`, `sdk import player` |
 | a new shirt on a human player | `"shirt"`, a picture | `new shirt` |
-| a new stadium | `stadiums`, a GLB scene | `new stadium` |
+| a new stadium | [editable pitch, lights and offline preview](sdk-tools.md#make-a-stadium) | `new stadium`, `sdk import stadium`, `sdk preview` |
 | repaint menus, kits, pitches, faces | `textures/` | `new texture` |
 | change a number in a game table (rules, stats, prices) | `tables` | `new rules` |
 | change a value the running game uses | `memory` | `new memory` |
@@ -132,8 +135,48 @@ Make new behaviour do nothing by default, and prove that: the same run before an
 A run from a script: `build/game/ps2run ELF --disc LAYER --frames N --press FRAME:BUTTON:LENGTH --frames-dir DIR` (players 2 to 4: `p3.cross`).
 Runs are deterministic: the same inputs give the same pictures and the same state checks (`h` lines of a recording).
 
+## How mods stay apart
+
+Mods never overlap silently. `./restreet sdk check MOD --installed` checks your pack together with the mods turned on in the data
+folder, with the ids they keep, which is what a player who adds it gets. Every way of turning mods on asks the same questions first
+(`mod-switch`, `mod-add`, `mod-releases install`, `lock import`, the launcher and the start of a game). A refusal names both mods and
+the thing they share.
+
+**Ids are sticky.** A new player, team or added stadium gets an id when the mods are put together. The save card names it by that id,
+so the id never moves. `DATA/mod-ids.json` records, for each mod (its `id`, or its folder without an `id`), the id of each entity
+(`player:KEY`, `team:KEY`, `stadium:KEY`, and `squad:TEAM:SOURCE` for a team's own copy of a borrowed player). An entity keeps its
+recorded id. A new one takes the lowest id of its range that no game row and no recorded entity holds. That includes mods that are
+turned off and folders deleted by hand. Turning mods on or off, changing priorities and upgrading a mod therefore change no id. An upgrade
+keeps the ids of entities with the same key, and the id of an entity the new version dropped stays reserved. Ranges: players 616 to 799,
+teams 320 to 499, added stadiums 101 to 132. A full range is an error that says how many ids installed mods keep. It never reuses an id.
+`./restreet mod-remove FOLDER` uninstalls a mod and frees its ids. The card is copied to `DATA/backups` first. To move a pack that had
+no `id` to an `id`, give it one in place: the next game moves its record to the id.
+
+**Resources.** Two packs that are on together may not change the same:
+
+| What | Two packs | Allowed when |
+|---|---|---|
+| disc file (`files/`, case does not matter) | refused | the later declares the earlier |
+| table cell (`tables`: table, row, column) | refused | the later declares the earlier |
+| `memory` bytes | refused | the later declares the earlier |
+| stadium place (`replaces`) | refused | the later declares the earlier |
+| picture (`textures/`, same key) | warning: the later is shown | declared: no warning |
+| key in content.json, or shown name of an added player, team or stadium | refused | never |
+
+"Later" is build order: higher `priority`, then folder name. To **declare** the earlier mod, the later one lists its id in
+`"overrides": ["other.mod"]` in mod.json, or in `dependencies` (a pack made to go on top of another). A declaration from the pack that
+comes first is refused with a request to raise its priority, because the declared pack would otherwise lose. Pictures only warn because they
+never reach a save and turning one pack off undoes them. Whole texture packs (HD packs, kits) often share a few keys.
+
+**What the game keeps.** Ids outside those ranges, a recorded id that the disc uses, names equal to one of the game's own teams or players,
+names starting with `~` (the game reads those as its own text keys), `tables` edits of rows a pack added (their ids are only known once
+the mods are put together; change them with `stat_columns`, `look_columns` or `columns`), and `memory` at 0x8f000 to 0x8f203 (ReStreet's
+own, `game/hooks.inc`) are refused. Two installed folders that are the same mod (same `id`, or `NAME` and `NAME.off`) are refused too.
+
 ## Sharing
 
-`./restreet sdk pack MOD` makes a zip and refuses game files. Better: a Git repository with `mod.json` at the top, so that
-`./restreet mod-add URL` installs it. If it needs files of somebody else, add a `setup.py` that fetches or makes them on the player's computer from the official
-source, checks a hash, and asks for consent. `mod-add` never runs it; it tells the player how.
+Review [the distribution file lists](sdk-tools.md#share-a-pack) before running `./restreet sdk pack MOD --dry-run`.
+Run without `--dry-run` to create the ZIP, or add `--source` to share text and rebuild scripts.
+A Git repository with `mod.json` at the top also works with `./restreet mod-add URL`. For version selection in the launcher, [publish a mod release](mod-releases.md).
+If the mod needs third-party files, document the official source and provide a local setup script that asks for consent
+and verifies hashes. Players run that step themselves.

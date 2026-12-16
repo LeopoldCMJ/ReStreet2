@@ -133,7 +133,7 @@ summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 }
 .pitch::before, .pitch::after { content: ""; position: absolute; inset: 24% -2px 24% auto; width: 14%; border: 2px solid; }
 .pitch::before { left: -2px; right: auto; }
-.launch-row { position: sticky; bottom: -1px; background: var(--bg); justify-content: space-between; gap: 25px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.launch-row { position: sticky; bottom: -24px; z-index: 1; border-top: 1px solid var(--line); background: var(--bg); justify-content: space-between; gap: 25px; padding: 16px 0; border-bottom: 1px solid var(--line); }
 .launch-row > div { flex: 1; }
 .play { font-size: 17px; font-weight: 750; padding: 13px 28px; min-width: 180px; border-radius: 9px; background: var(--accent); color: var(--accent-text); border: 0; }
 .play:not(:disabled)::before { content: ""; display: inline-block; border: 6px solid transparent; border-left: 9px solid; }
@@ -175,3 +175,20 @@ select { padding: 5px 8px; font-size: 12.5px; }
   .card { padding: 12px 15px; margin-top: 8px; }
   .launch-row { padding: 12px 0; }
 }
+
+.versions summary { font-size: 15px; font-weight: 650; cursor: pointer; }
+.versions summary span { font-weight: 400; margin-left: 6px; }
+.versions p, #runtime-changes { white-space: pre-line; overflow-wrap: anywhere; user-select: text; margin: 8px 0; }
+.versions p:empty { display: none; }
+.versions select { max-width: 100%; min-width: 0; }
+.version-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+#runtime-review, #releases, #runtime-mods > div { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+#runtime-mods > div { overflow-wrap: anywhere; }
+#releases summary { font-size: 13px; }
+#releases .file-row { margin: 10px 0; }
+.versions .failure { color: var(--bad); }
+#runtime-changes { line-height: 1.55; }
+#runtime-changes strong { display: block; font-size: 15px; }
+#runtime-changes code { display: block; font-size: 12px; color: var(--muted); margin: 3px 0; }
+#runtime-mods .blocked { color: var(--bad); }
+#runtime-review, #releases { scroll-margin-block: 10px 85px; }

@@ -4,6 +4,8 @@
 mod commands;
 mod platform;
 mod protocol;
+mod runtime;
+mod semver;
 mod settings;
 mod update;
 
@@ -40,9 +42,11 @@ pub fn run() {
             commands::run_setup,
             commands::rebuild_needed,
             commands::run_build,
+            commands::repair,
             commands::cancel,
             commands::play,
             commands::list_mods,
+            commands::mod_releases,
             commands::known_mods,
             commands::add_mod,
             commands::toggle_mod,
@@ -52,6 +56,7 @@ pub fn run() {
             commands::check_update,
             commands::skip_update,
             commands::open_download,
+            commands::runtimes,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the ReStreet launcher");

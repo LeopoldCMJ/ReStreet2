@@ -19,10 +19,15 @@ if ! git -C "$repo" rev-parse -q --verify "$tag^{commit}" >/dev/null; then
 fi
 commit="$(git -C "$repo" rev-parse "$tag^{commit}")"
 
+if [ -n "${RESTREET_EXPECT_COMMIT:-}" ] && [ "$RESTREET_EXPECT_COMMIT" != "$commit" ]; then
+    echo "Expected runtime $RESTREET_EXPECT_COMMIT, found $commit" >&2
+    exit 1
+fi
+
 rm -rf "$out"
 mkdir -p "$out"
 # Everything the restreet command uses; not the launcher itself, nor CI files.
-git -C "$repo" archive --format=tar "$commit" -- . ':(exclude)launcher' ':(exclude).github' | tar -x -C "$out"
+git -C "$repo" -c core.autocrlf=false archive --format=tar "$commit" -- . ':(exclude)launcher' ':(exclude).github' | tar -x -C "$out"
 [ -f "$out/restreet" ] || { echo "$tag has no restreet script" >&2; exit 1; }
 chmod 755 "$out/restreet"
 # A branch or HEAD is no release: name it after its commit so the launcher still sees a change and builds again.

@@ -5,7 +5,8 @@
 //! the `restreet` events to it in the command's own shape (`{"event": "stage", ...}`).
 
 use crate::platform::{Host, HostInfo, Restreet};
-use crate::protocol::{self, Current, Event, LogRing, Outcome, Runner};
+use crate::protocol::{self, Current, Event, LogRing, Outcome, Runner, VersionInfo};
+use crate::runtime;
 use crate::settings::Settings;
 use crate::update::{self, UpdateInfo};
 use serde::Serialize;
@@ -54,15 +55,30 @@ impl AppState {
         Runner { host: self.host.as_ref(), ring: &self.ring, current: &self.current, last_log: &self.last_log }
     }
 
+    /// The `restreet` to run: the active runtime (runtime.rs), else the bundled copy.
     fn restreet(&self) -> Result<Restreet, String> {
-        self.host.restreet()
+        Ok(runtime::select(self.host.restreet()?, &self.host.data_dir()))
+    }
+
+    /// Runs `tools/runtimes.py <args> --json` of the launcher's own copy (waiting for any other run to end first).
+    async fn run_manager(&self, args: &[&str], channel: Option<&Channel<Event>>) -> Result<Outcome, String> {
+        let manager = runtime::manager(self.host.restreet()?);
+        let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        args.push("--json".into());
+        let _turn = self.job.lock().await;
+        let sink = |e: Event| {
+            if let Some(c) = channel {
+                let _ = c.send(e);
+            }
+        };
+        self.runner().run(&manager, &args, &sink).await
     }
 
     /// Runs `restreet <args>` (waiting for any other run to end first).
     async fn run(&self, args: &[&str], channel: Option<&Channel<Event>>) -> Result<Outcome, String> {
+        let _turn = self.job.lock().await;
         let restreet = self.restreet()?;
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let _turn = self.job.lock().await;
         let sink = |e: Event| {
             if let Some(c) = channel {
                 let _ = c.send(e);
@@ -117,6 +133,7 @@ impl AppState {
             "restreet": restreet.as_ref().map_err(|e| e.clone()).map(|r| json!({"python": r.python, "script": r.script, "bundled": r.bundled})).unwrap_or_else(|e| json!({"error": e})),
             "tag": self.bundled_tag().await,
             "version": outcome(&version),
+            "versions": version.as_ref().ok().and_then(|o| o.result.as_ref()).map(VersionInfo::from_result),
             "doctor": outcome(&doctor),
         })
     }
@@ -153,6 +170,10 @@ pub struct AppInfo {
     bundled: bool,
     source: Option<String>,
     restreet_problem: Option<String>,
+    /// What `restreet version --json` reported (components, formats, protocol), once the launcher has asked it.
+    restreet_versions: Option<VersionInfo>,
+    /// The runtime that runs: "bundled", a release tag or main-<SHA> (docs/runtime-releases.md).
+    runtime: String,
     settings: Settings,
 }
 
@@ -164,8 +185,14 @@ pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     let mut settings = state.settings.lock().unwrap().clone();
     let data = state.host.data_dir();
     let exe = if cfg!(windows) { "ps2run.exe" } else { "ps2run" };
-    let build = std::env::var_os("RESTREET_BUILD").map(PathBuf::from).unwrap_or_else(|| data.join("build"));
-    let game = std::env::var_os("RESTREET_EXE").map(PathBuf::from).unwrap_or_else(|| build.join("game").join(exe));
+    let build = match &restreet {
+        Ok(r) => runtime::build_dir(r, &data),
+        Err(_) => std::env::var_os("RESTREET_BUILD").map(PathBuf::from).unwrap_or_else(|| data.join("build")),
+    };
+    let game = match (runtime::active(&data).as_str(), std::env::var_os("RESTREET_EXE")) {
+        (runtime::BUNDLED, Some(path)) => PathBuf::from(path),
+        _ => build.join("game").join(exe),
+    };
     settings.setup_done &= game.is_file() && data.join("disc/disc_manifest.tsv").is_file();
     AppInfo {
         launcher_version: app.package_info().version.to_string(),
@@ -174,6 +201,8 @@ pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
         bundled: restreet.as_ref().map(|r| r.bundled).unwrap_or(false),
         source: restreet.as_ref().ok().map(|r| r.source.display().to_string()),
         restreet_problem: restreet.err(),
+        restreet_versions: state.version.lock().unwrap().as_ref().map(VersionInfo::from_result),
+        runtime: runtime::active(&data),
         settings,
     }
 }
@@ -318,14 +347,45 @@ pub async fn run_setup(state: State<'_, AppState>, path: Option<String>, on_even
     Ok(out)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug, PartialEq)]
 pub struct RebuildInfo {
     needed: bool,
     built_with: Option<String>,
     bundled: Option<String>,
+    /// Why, in words (from `status`; empty when the tags decided).
+    reasons: Vec<String>,
+    /// `status` decided (false: an older `restreet` without it, so the tags were compared).
+    from_status: bool,
+    /// `status` asks for setup again (the extracted disc is gone): a build cannot do it, the player chooses the disc again.
+    setup_needed: bool,
 }
 
-/// After an update of the app: the game was built with another `restreet` release than the one inside.
+/// What `restreet status --json` says (docs/json-protocol.md): (build needed, setup needed, reasons). A build only for operations
+/// `when` "build"; "setup" ones need the disc image; "play" ones the game's start does on its own. None when this `restreet` has no
+/// `status` (older than install records: it answers with usage or no result).
+fn rebuild_from_status(out: &Outcome) -> Option<(bool, bool, Vec<String>)> {
+    let ops = out.result.as_ref().filter(|_| out.ok)?.get("operations")?.as_array()?;
+    let when = |o: &Value, w: &str| o.get("when").and_then(Value::as_str) == Some(w);
+    let setup = ops.iter().any(|o| when(o, "setup"));
+    let reasons: Vec<String> = ops
+        .iter()
+        .filter(|o| if setup { when(o, "setup") } else { when(o, "build") })
+        .map(|o| o.get("reason").and_then(Value::as_str).unwrap_or("the game needs building again").to_string())
+        .collect();
+    Some((!setup && !reasons.is_empty(), setup, reasons))
+}
+
+/// Before `status`: the game was built with another `restreet` release than the one inside.
+fn decide_rebuild(done: bool, built_with: Option<String>, bundled: Option<String>, status: Option<&Outcome>) -> RebuildInfo {
+    if let Some((needed, setup, reasons)) = status.and_then(rebuild_from_status) {
+        return RebuildInfo { needed: done && needed, built_with, bundled, reasons, from_status: true, setup_needed: done && setup };
+    }
+    let needed = done && bundled.is_some() && built_with != bundled;
+    RebuildInfo { needed, built_with, bundled, reasons: vec![], from_status: false, setup_needed: false }
+}
+
+/// After an update of the app, or a change of the source while developing: `restreet status` says whether the game must be built
+/// again (content fingerprints, so a launcher-only update needs nothing); an older `restreet` without it: the tags are compared.
 #[tauri::command]
 pub async fn rebuild_needed(state: State<'_, AppState>) -> Res<RebuildInfo> {
     let (done, built_with) = {
@@ -333,8 +393,8 @@ pub async fn rebuild_needed(state: State<'_, AppState>) -> Res<RebuildInfo> {
         (s.setup_done, s.restreet_tag.clone())
     };
     let bundled = state.bundled_tag().await;
-    let needed = done && bundled.is_some() && built_with != bundled;
-    Ok(RebuildInfo { needed, built_with, bundled })
+    let status = if done { state.run(&["status", "--json"], None).await.ok() } else { None };
+    Ok(decide_rebuild(done, built_with, bundled, status.as_ref()))
 }
 
 /// `restreet build --json` (after an update), with stages and progress like setup.
@@ -344,6 +404,20 @@ pub async fn run_build(state: State<'_, AppState>, on_event: Channel<Event>) -> 
     if out.ok {
         let tag = state.bundled_tag().await;
         state.update_settings(|s| s.restreet_tag = tag)?;
+    }
+    Ok(out)
+}
+
+/// Check the selected build and replace only regenerable outputs that need repair.
+#[tauri::command]
+pub async fn repair(state: State<'_, AppState>, on_event: Channel<Event>) -> Res<Outcome> {
+    let out = state.run(&["repair", "--json"], Some(&on_event)).await?;
+    if out.ok && out.result.as_ref().and_then(|v| v.get("playable")).and_then(Value::as_bool) == Some(true) {
+        let tag = state.bundled_tag().await;
+        state.update_settings(|s| {
+            s.setup_done = true;
+            s.restreet_tag = tag;
+        })?;
     }
     Ok(out)
 }
@@ -366,9 +440,20 @@ pub async fn play(state: State<'_, AppState>, on_event: Channel<Event>, without_
     if without_mods.unwrap_or(false) {
         args.push("--no-mods");
     }
-    let mut out = state.run(&args, Some(&on_event)).await?;
+    let (id, mut out) = {
+        let _turn = state.job.lock().await;
+        let runtime = state.restreet()?;
+        let id = runtime.env.iter().rev().find(|(k, _)| k == "RESTREET_RUNTIME_ID").ok_or("Missing runtime ID")?.1.clone();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let sink = |e: Event| { let _ = on_event.send(e); };
+        (id, state.runner().run(&runtime, &args, &sink).await?)
+    };
     if out.mentioned_log.is_none() {
         out.mentioned_log = out.log_path.clone();
+    }
+    if out.ok {
+        // the runtime's game started and ended well: the one before it is no longer needed to go back (runtimes.py gc)
+        let _ = state.run_manager(&["confirm-start", id.as_str()], None).await;
     }
     Ok(out)
 }
@@ -390,6 +475,7 @@ pub async fn list_mods(state: State<'_, AppState>) -> Res<Outcome> {
 pub struct KnownMod {
     name: String,
     source: String,
+    pinned: bool,
 }
 
 /// The names `mod-add` knows (`game/mods.json` of the bundled `restreet`).
@@ -404,7 +490,10 @@ fn read_known_mods(state: &AppState) -> Res<Vec<KnownMod>> {
     let map: serde_json::Map<String, Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(map
         .into_iter()
-        .filter_map(|(name, v)| v.as_str().map(|s| KnownMod { name, source: s.to_string() }))
+        .filter_map(|(name, v)| {
+            let source = v.as_str().or_else(|| v.get("repo")?.as_str())?.to_string();
+            Some(KnownMod { name, source, pinned: v.get("tag").is_some() && v.get("sha256").is_some() })
+        })
         .collect())
 }
 
@@ -473,11 +562,13 @@ pub async fn copy_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Res
     t += &format!("restreet: {}\n", tag.as_deref().unwrap_or("version unknown"));
     if let Some(v) = &version {
         t += &format!("restreet version: {}\n", serde_json::to_string(v).unwrap_or_default());
+        t += &format!("restreet components: {}\n", VersionInfo::from_result(v).summary());
     }
     match &restreet {
         Ok(r) => t += &format!("restreet files: {} (bundled: {})\n", home_relative(&r.source.display().to_string()), r.bundled),
         Err(e) => t += &format!("restreet files: {e}\n"),
     }
+    t += &format!("Runtime: {} (channel {})\n", runtime::active(&state.host.data_dir()), runtime::channel(&state.host.data_dir()));
     t += &format!("Data folder: {}\n", home_relative(&state.host.data_dir().display().to_string()));
     t += &format!("Setup done: {}, built with: {}\n", settings.setup_done, settings.restreet_tag.as_deref().unwrap_or("-"));
     t += &format!("Compiler: {}\n", if state.host.compiler_ready() { "ready" } else { "missing" });
@@ -539,7 +630,9 @@ pub fn show_data_folder(state: State<'_, AppState>, sub: Option<String>) -> Res<
 #[tauri::command]
 pub async fn check_update(app: AppHandle, state: State<'_, AppState>) -> Res<Value> {
     let current = app.package_info().version.to_string();
-    let info: UpdateInfo = update::check(&current).await?;
+    // pre-releases of the launcher too while the player follows betas or main
+    let pre = matches!(runtime::channel(&state.host.data_dir()).as_str(), "latest-beta" | "latest-commit");
+    let info: UpdateInfo = update::check(&current, pre).await?;
     let skipped = state.settings.lock().unwrap().skipped_update.clone();
     let mut v = serde_json::to_value(&info).map_err(|e| e.to_string())?;
     v["skipped"] = json!(info.latest.is_some() && info.latest == skipped);
@@ -560,9 +653,108 @@ pub fn open_download(state: State<'_, AppState>, url: String) -> Res<()> {
     state.host.open_url(&url)
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Version selection (docs/runtime-releases.md and docs/mod-releases.md)
+
+/// Discover published versions or install the exact tag and digest the player chose.
+#[tauri::command]
+pub async fn mod_releases(state: State<'_, AppState>, args: Vec<String>, on_event: Channel<Event>) -> Res<Outcome> {
+    let valid = match args.first().map(String::as_str) {
+        Some("list") => args.len() == 2 || (args.len() == 3 && args[2] == "prereleases"),
+        Some("install") => args.len() == 4,
+        _ => false,
+    };
+    if !valid || args.iter().any(|a| a == "--json") {
+        return Err("Invalid mod release request".into());
+    }
+    let mut refs = vec!["mod-releases"];
+    refs.extend(args.iter().map(String::as_str));
+    refs.push("--json");
+    state.run(&refs, Some(&on_event)).await
+}
+
+/// What `tools/runtimes.py` may be asked from the page. Nothing switches unless the page asks for `use` or `rollback`.
+const RUNTIME_COMMANDS: &[&str] = &["state", "list", "plan", "mod-list", "use", "rollback", "channel"];
+
+/// Invoke the bundled manager. Switching requires the confirmation token from a reviewed plan.
+#[tauri::command]
+pub async fn runtimes(state: State<'_, AppState>, args: Vec<String>, on_event: Channel<Event>) -> Res<Outcome> {
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    if !RUNTIME_COMMANDS.contains(&cmd) || args.iter().any(|a| a.starts_with('-')) {
+        return Err(format!("not a runtimes command: {}", args.join(" ")));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = state.run_manager(&refs, Some(&on_event)).await?;
+    if out.ok && matches!(cmd, "use" | "rollback") {
+        *state.version.lock().unwrap() = None; // another runtime answers `version` now
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outcome(lines: &[&str]) -> Outcome {
+        let mut out = Outcome::default();
+        for line in lines {
+            match protocol::parse_line(line) {
+                Some(Event::Result { data }) => out.result = Some(data),
+                Some(Event::Error { code, text }) => out.error = Some(protocol::ErrorInfo { code, text }),
+                Some(Event::Done { ok }) => out.ok = ok,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn status_decides_rebuild() {
+        let tags = (Some("v0.1.0".to_string()), Some("v0.2.0".to_string()));
+        let nothing = outcome(&[
+            r#"{"event": "result", "installed": {"components": {"runtime": "0.1.0"}, "commit": "a"}, "bundled": {"components": {"runtime": "0.2.0"}, "commit": "b"}, "operations": [], "playable": true, "legacy": false}"#,
+            r#"{"event": "done", "ok": true}"#,
+        ]);
+        // a launcher-only update: other tags, but nothing to build
+        let r = decide_rebuild(true, tags.0.clone(), tags.1.clone(), Some(&nothing));
+        assert!(!r.needed && r.from_status && r.reasons.is_empty());
+        let engine = outcome(&[
+            r#"{"event": "result", "installed": null, "bundled": {}, "operations": [{"op": "reconvert_mods", "component": "mod_converter", "reason": "the mod converters changed", "when": "play"}, {"op": "compile", "component": "engine", "reason": "the engine's sources changed", "when": "build"}], "playable": true, "legacy": true}"#,
+            r#"{"event": "done", "ok": true}"#,
+        ]);
+        let r = decide_rebuild(true, tags.1.clone(), tags.1.clone(), Some(&engine));
+        assert_eq!((r.needed, r.reasons), (true, vec!["the engine's sources changed".to_string()]));
+        let play_only = outcome(&[
+            r#"{"event": "result", "operations": [{"op": "regenerate_layers", "component": "menu_layers/play", "reason": "x", "when": "play"}]}"#,
+            r#"{"event": "done", "ok": true}"#,
+        ]);
+        assert!(!decide_rebuild(true, None, None, Some(&play_only)).needed);
+        // the extracted disc is gone: `build` cannot extract it, so no build; the player is sent to setup
+        let disc = outcome(&[
+            r#"{"event": "result", "operations": [{"op": "extract_disc", "component": "disc", "reason": "the game's files are not extracted yet", "when": "setup"}, {"op": "compile", "component": "engine", "reason": "x", "when": "build"}]}"#,
+            r#"{"event": "done", "ok": true}"#,
+        ]);
+        let r = decide_rebuild(true, None, None, Some(&disc));
+        assert!(!r.needed && r.setup_needed);
+        assert_eq!(r.reasons, vec!["the game's files are not extracted yet".to_string()]);
+        assert!(!decide_rebuild(true, None, None, Some(&engine)).setup_needed);
+        assert!(!decide_rebuild(false, None, None, Some(&engine)).needed); // not set up: setup, not a rebuild
+    }
+
+    #[test]
+    fn older_restreet_falls_back_to_tags() {
+        // an older `restreet` prints its help for an unknown command (no JSON), or a usage error
+        let old = [outcome(&["ReStreet 2: build and play", "  ./restreet doctor"]), outcome(&[
+            r#"{"event": "error", "code": "usage", "text": "unknown command or arguments: status"}"#,
+            r#"{"event": "done", "ok": false}"#,
+        ])];
+        for out in old.iter().map(Some).chain([None]) {
+            let r = decide_rebuild(true, Some("v0.1.0".into()), Some("v0.2.0".into()), out);
+            assert!(r.needed && !r.from_status && !r.setup_needed);
+            assert!(!decide_rebuild(true, Some("v0.2.0".into()), Some("v0.2.0".into()), out).needed);
+            assert!(!decide_rebuild(true, Some("v0.1.0".into()), None, out).needed);
+        }
+    }
 
     #[test]
     fn home_is_hidden() {

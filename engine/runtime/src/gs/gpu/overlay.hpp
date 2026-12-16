@@ -5,8 +5,12 @@
 // Called on the thread that presents (the window thread in a run with threads, the emulation thread in a run with one).
 
 #include <cstdint>
+#include <atomic>
 
 namespace ps2::gs::gpu {
+
+// Optional match-only ceiling from the emulation thread. The settings file keeps the requested scale.
+inline std::atomic<unsigned> scale_limit{4};
 
 // rgba: straight alpha, red in the low byte, `width` x `height`, its top left corner at x, y in window pixels. nullptr takes it away.
 void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y);

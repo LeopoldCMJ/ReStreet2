@@ -82,17 +82,18 @@ class Setup(unittest.TestCase):
         events = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual([e["name"] for e in events if e.get("skipped")], ["check_disc", "extract", "fetch_wgpu"])
 
-    def test_known_mod_needs_no_git_and_never_runs_setup_script(self):
-        stream = io.BytesIO()
-        with zipfile.ZipFile(stream, "w") as archive:
-            archive.writestr("pack-HEAD/mod.json", "{}")
-            archive.writestr("pack-HEAD/setup.py", "raise RuntimeError")
-        stream.seek(0)
-        with mock.patch.object(paths, "HOME", self.tmp), mock.patch.object(toolchain, "tls"), \
-             mock.patch("urllib.request.urlopen", return_value=stream), contextlib.redirect_stdout(io.StringIO()):
-            self.cli["mod_add"]("minecraft")
-        self.assertTrue((self.tmp / "mods/ReStreet2-Minecraft/setup.py").exists())
-        self.assertFalse((self.tmp / "mods/.adding").exists())
+    def test_known_mod_requires_pinned_release(self):
+        catalog = self.tmp / "game/mods.json"
+        catalog.parent.mkdir()
+        catalog.write_text('{"sample":"https://github.com/owner/sample.git"}')
+        with mock.patch.object(paths, "HOME", self.tmp), mock.patch.dict(self.cli["mod_add"].__globals__, ROOT=self.tmp):
+            with self.assertRaisesRegex(self.cli["Failure"], "no pinned release"):
+                self.cli["mod_add"]("sample")
+            catalog.write_text('{"sample":{"repo":"owner/sample","tag":"v1.0.0","sha256":"' + "a"*64 + '"}}')
+            install = mock.Mock()
+            with mock.patch.dict(self.cli["mod_add"].__globals__, mod_release_command=install):
+                self.cli["mod_add"]("sample")
+            install.assert_called_once_with(["install", "owner/sample", "v1.0.0", "a"*64])
 
     def test_pass_completion_and_old_runner_fallback(self):
         compiled = "[vu-live +5.1s] 2 new vector programs compiled"
