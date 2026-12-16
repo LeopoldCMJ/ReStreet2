@@ -561,8 +561,105 @@ std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxe
 
 namespace {
 
+constexpr std::size_t kIdentityMax = 1024;  // bytes of one identity field; a longer one is cut (saving) or a damaged file (loading)
+
+std::string identity_cut(std::string text) {
+    if (text.size() > kIdentityMax) text.resize(kIdentityMax);
+    return text;
+}
+
+StateIdentity g_identity;
+bool g_identity_known = false;
+
+// The mods of a message: by their label (their names), by a short id when there is no label.
+std::string mods_text(const StateIdentity &id) {
+    if (id.mods == "none") return "no mods";
+    std::string text = id.label.empty() ? "mod set " + id.mods.substr(0, 12) : id.label;
+    if (text.size() > 80) text = text.substr(0, 77) + "...";
+    return text;
+}
+
+}
+
+StateIdentity parse_state_identity(const std::string &text) {
+    StateIdentity id;
+    std::size_t at = 0;
+    while (at < text.size()) {
+        const std::size_t equal = text.find('=', at);
+        if (equal == std::string::npos) break;
+        const std::string key = text.substr(at, equal - at);
+        if (key == "label") {  // the rest of the text, ';' included
+            id.label = identity_cut(text.substr(equal + 1));
+            break;
+        }
+        std::size_t end = text.find(';', equal + 1);
+        if (end == std::string::npos) end = text.size();
+        std::string value = identity_cut(text.substr(equal + 1, end - equal - 1));
+        if (key == "engine") id.engine = std::move(value);
+        else if (key == "game") id.game = std::move(value);
+        else if (key == "mods") id.mods = std::move(value);  // other keys: from a newer launcher, ignored
+        at = end + 1;
+    }
+    return id;
+}
+
+const StateIdentity &state_identity() {
+    if (!g_identity_known) {
+        g_identity = parse_state_identity(os::env("PS2_STATE_IDENTITY"));
+        g_identity_known = true;
+    }
+    return g_identity;
+}
+
+void set_state_identity(const StateIdentity &id) {
+    g_identity = {identity_cut(id.engine), identity_cut(id.game), identity_cut(id.mods), identity_cut(id.label)};
+    g_identity_known = true;
+}
+
+std::string state_identity_refusal(const StateIdentity &saved, const StateIdentity &running) {
+    std::string why;
+    const auto add = [&why](const std::string &text) { why += (why.empty() ? "" : "; ") + text; };
+    if (!saved.game.empty() && !running.game.empty() && saved.game != running.game)
+        add("this quick save was made with game integration " + saved.game + ", this is " + running.game);
+    if (!saved.mods.empty() && !running.mods.empty() && saved.mods != running.mods)
+        add("this quick save was made with other mods: " + mods_text(saved) + " (now: " + mods_text(running) + ")");
+    return why;
+}
+
+namespace {
+
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
-constexpr std::uint32_t kStateVersion = 11;  // 11: the pads of players 3 and 4 (only written with a multitap)
+// 11: the pads of players 3 and 4; 12: what the state was made with (StateIdentity, system.hpp), after the version
+constexpr std::uint32_t kStateVersion = 12;
+
+// Thrown by a load that the identity refuses, before anything of the running machine was changed: the game goes on as it was.
+struct StateRefused : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void identity_field(state::Stream &s, std::string &text) {
+    const std::uint32_t n = s.count(text.size());
+    if (n > kIdentityMax) throw std::runtime_error("damaged identity in the state file");
+    if (s.loading()) text.resize(n);
+    s.bytes(text.data(), n);
+}
+
+void identity_state(state::Stream &s) {
+    s.tag("ident");
+    StateIdentity id = s.saving() ? state_identity() : StateIdentity{};
+    identity_field(s, id.engine);
+    identity_field(s, id.game);
+    identity_field(s, id.mods);
+    identity_field(s, id.label);
+    if (s.saving()) return;
+    const StateIdentity &running = state_identity();
+    if (const std::string why = state_identity_refusal(id, running); !why.empty()) throw StateRefused(why);
+    if (!id.engine.empty() && !running.engine.empty() && id.engine != running.engine)
+        std::fprintf(stderr, "[state] note: the state was made with engine %s, this is %s (the state version is the same)\n", id.engine.c_str(),
+                     running.engine.c_str());
+    if (running.game.empty() && running.mods.empty() && (!id.game.empty() || !id.mods.empty()))
+        std::fprintf(stderr, "[state] note: this run has no identity (PS2_STATE_IDENTITY); the state's game and mods were not checked\n");
+}
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
@@ -617,11 +714,15 @@ void path1_vblank_hand_on() {
     gif::deliver_path1_before(g_path1_fences[0]);
 }
 
+std::uint32_t g_write_version = 0;  // write_states_as (tests)
+
 void machine_state(state::Stream &s) {
     char magic[8];
     std::memcpy(magic, kStateMagic, sizeof magic);
     s.bytes(magic, sizeof magic);
-    std::uint32_t version = quick::multitap() ? kStateVersion : 10u;
+    // Up to 11 a state made without a multitap was written as 10, which engines that knew no 11 could read; every state is 12 now, since
+    // 12 holds what it was made with (an older engine refuses it as from another version). The pads of players 3 and 4 are always in it.
+    std::uint32_t version = !s.loading() && g_write_version ? g_write_version : kStateVersion;
     s.pod(version);
     if (std::memcmp(magic, kStateMagic, sizeof magic) != 0) throw std::runtime_error("not a state file");
     // A state has no room for PATH1 SIGNAL, FINISH and LABEL writes not yet handed on (gif.hpp): a save hands them on first, before anything
@@ -632,9 +733,12 @@ void machine_state(state::Stream &s) {
     // 7 adds the SIF RPC endpoints kept per server (guest servers, their order) and the IOP-to-EE request packet ring (SIF RPC rework, PR #27);
     // 8 adds the IOP's low-level hardware timers (AllocHardTimer, SetTimerCompare, SetTimerMode) that raise an interrupt;
     // 9 adds the count of GS FINISH events that wait until the game has cleared CSR.FINISH;
-    // 10 adds the picture pace's last picture and a hold that is due (kernel.cpp, ps2/pace.hpp).
+    // 10 adds the picture pace's last picture and a hold that is due (kernel.cpp, ps2/pace.hpp);
+    // 11 adds the pads of players 3 and 4 and the multitap's socket (sio2.cpp);
+    // 12 adds what the state was made with (identity_state): a load it refuses throws StateRefused before the machine is touched.
     if (version < 4 || version > kStateVersion) throw std::runtime_error("state file from another version");
     s.set_version(version);
+    if (version >= 12) identity_state(s);
     s.tag("ee");
     s.pod(g_cpu);
     s.bytes(g_ram, kRamSize);
@@ -671,6 +775,8 @@ void machine_state(state::Stream &s) {
 
 }
 
+void write_states_as(std::uint32_t version) { g_write_version = version >= 10 && version < kStateVersion ? version : 0; }
+
 bool save_state(const std::string &path) {
     try {
         state::Writer w;
@@ -686,27 +792,35 @@ bool save_state(const std::string &path) {
     }
 }
 
-bool load_state(const std::uint8_t *data, std::size_t size) {
+bool load_state(const std::uint8_t *data, std::size_t size, std::string *why, bool *refused) {
+    if (refused) *refused = false;
     try {
         state::Reader r(data, size);
         machine_state(r);
         g_resumed = true;
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
         return true;
+    } catch (const StateRefused &e) {
+        std::fprintf(stderr, "[state] not loaded: %s\n", e.what());
+        if (why) *why = e.what();
+        if (refused) *refused = true;
+        return false;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[state] cannot load: %s\n", e.what());
+        if (why) *why = e.what();
         return false;
     }
 }
 
-bool load_state(const std::string &path) {
+bool load_state(const std::string &path, bool *refused) {
+    if (refused) *refused = false;
     std::ifstream in(os::path(path), std::ios::binary);
     if (!in) {
         std::fprintf(stderr, "[state] cannot open %s\n", path.c_str());
         return false;
     }
     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(in), {}};
-    if (!load_state(data.data(), data.size())) return false;
+    if (!load_state(data.data(), data.size(), nullptr, refused)) return false;
     quick::card_note(os::path(path));  // a state made by a quick key has a copy of its memory card beside it; says so if the card differs
     return true;
 }
