@@ -201,7 +201,7 @@ class IsoFileSystem:
         raw = self.device.read_sectors(entry.sector, sectors)
         return raw[:entry.size]
 
-    def copy_file_to_disk(self, entry, dest_path, chunk_sectors=2048):
+    def copy_file_to_disk(self, entry, dest_path, chunk_sectors=2048, *, progress=None):
         os.makedirs(os.path.dirname(dest_path) or '.', exist_ok=True)
         remaining = entry.size
         cur_sector = entry.sector
@@ -214,6 +214,8 @@ class IsoFileSystem:
                 write_bytes = min(remaining, len(raw))
                 out.write(raw[:write_bytes])
                 remaining -= write_bytes
+                if progress:
+                    progress(write_bytes)
                 cur_sector += want_sectors
 
     def read_system_cnf(self):

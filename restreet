@@ -77,23 +77,45 @@ class Failure(Exception):
         super().__init__(text); self.code = code
 
 
+LABELS = {
+    "check_disc": "Checking your ISO", "extract": "Extracting game files",
+    "fetch_tools": "Downloading the compiler and libraries", "fetch_wgpu": "Downloading the graphics library",
+    "tools": "Building the translator", "translate": "Translating the game", "compile": "Compiling the game",
+}
+
+
 def stage(name, stages, skipped=False):
-    emit("stage", name=name, index=stages.index(name) + 1, count=len(stages), **({"skipped": True} if skipped else {}))
+    index, label = stages.index(name) + 1, LABELS[name]
+    if JSON:
+        emit("stage", name=name, label=label, index=index, count=len(stages), **({"skipped": True} if skipped else {}))
+    else:
+        say(f"[{index}/{len(stages)}] {label}" + (" (already done)" if skipped else ""))
+
+
+def progress(done, total):
+    if JSON: emit("progress", done=done, total=total)
+    elif total: say(f"  {done * 100 // total:3d}%  ({done:,} / {total:,})")
 
 
 def run(*argv, quiet=False, **kw):
     """A child process. With --json its output becomes log lines (ninja's [n/m] lines progress); quiet output is shown only if it fails."""
     argv = [*map(str, argv)]
+    if JSON and argv[0] == "cmake": kw["env"] = {**os.environ, "NINJA_STATUS": "[%f/%t] "}
     if not JSON:
         print("+", " ".join(argv), flush=True)
         subprocess.run(argv, check=True, stdout=subprocess.DEVNULL if quiet else None, **kw); return
     emit("log", level="info", text="+ " + " ".join(argv))
     tail = deque(maxlen=40)
+    last_build_step = None
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **kw)
     try:
         for line in p.stdout:
             line = line.rstrip("\n")
-            if m := NINJA.match(line): emit("progress", done=int(m[1]), total=int(m[2]))
+            if m := NINJA.match(line):
+                done, total = int(m[1]), int(m[2])
+                if done:
+                    progress(done, total)
+                    last_build_step = done, total
             elif quiet: tail.append(line)
             elif line.strip(): say(line)
     except BaseException:
@@ -101,6 +123,10 @@ def run(*argv, quiet=False, **kw):
     if p.wait():
         for line in tail: say(line, "error")
         raise subprocess.CalledProcessError(p.returncode, argv)
+    # Ninja can count its own generator check in the total without ever
+    # printing a final line for it. Complete only after a successful exit.
+    if last_build_step and last_build_step[0] < last_build_step[1]:
+        progress(last_build_step[1], last_build_step[1])
 
 
 def disc_kind():
@@ -169,15 +195,36 @@ def doctor():
 
 # --- disc ---
 
-def check_disc(iso):
+def byte_progress():
+    """Limit IPC and terminal output on fast disks, including downloads of unknown size."""
+    last = None
+
+    def report(done, total):
+        nonlocal last
+        bucket = done * 50 // total if total else done >> 22
+        if bucket == last and done != total: return
+        last = bucket
+        if total and done <= total: progress(done, total)
+        else: say(f"{done >> 20} MiB transferred")
+    return report
+
+
+def check_disc(iso, *, zero_ranges=None):
     """SHA-256 of the image, with progress every 2%; Failure wrong_disc unless it is the supported disc."""
     iso = Path(iso).expanduser()
     if not iso.is_file(): raise Failure("no_file", f"{iso}: no such file")
-    disc_id, kind = disc_kind(); h = hashlib.sha256(); size = iso.stat().st_size; done = shown = 0
+    disc_id, kind = disc_kind(); h = hashlib.sha256(); size = iso.stat().st_size; done = 0; report = byte_progress()
+    # More than half the supported raw ISO is padding. Remember whole zero
+    # blocks during verification, so extraction need not read them again to
+    # look for hidden data. File extents are always copied, even if all zero.
+    chunk = 1 << 22
+    zeros = bytes(chunk) if zero_ranges is not None else None
     with iso.open("rb") as f:
-        while block := f.read(1 << 22):
+        while block := f.read(chunk):
+            if zero_ranges is not None and block == zeros:
+                zero_ranges.append((done // 2048, (done + chunk) // 2048))
             h.update(block); done += len(block)
-            if done * 50 // max(size, 1) != shown or done == size: shown = done * 50 // max(size, 1); emit("progress", done=done, total=size)
+            report(done, size)
     if h.hexdigest() != kind["iso_sha256"]:
         raise Failure("wrong_disc", f"{iso.name}: not the supported disc image ({kind['name']}, SHA-256 {kind['iso_sha256'][:16]}...; this one is {h.hexdigest()[:16]}..., {size} bytes).\n"
                       "Only a plain 2048-byte .iso of the PAL disc works. Make it from your own disc.")
@@ -193,25 +240,28 @@ def check_disc_command(iso):
 
 # --- setup, build ---
 
-SETUP_STAGES = ("check_disc", "extract", "fetch_wgpu", "translate", "compile")
-SETUP_STAGES_DOWNLOADED = ("check_disc", "extract", "fetch_tools", "translate", "compile")  # tools/toolchain.py fetches compiler, SDL2, wgpu
-BUILD_STAGES = ("translate", "compile")
+BUILD_STAGES = ("tools", "translate", "compile")
+SETUP_STAGES = ("check_disc", "extract", "fetch_wgpu", *BUILD_STAGES)
+SETUP_STAGES_DOWNLOADED = ("check_disc", "extract", "fetch_tools", *BUILD_STAGES)
 
 
 def setup(iso):
     """Each stage is skipped when already done, and an interrupted one starts again cleanly (folders are made aside, then renamed)."""
     iso = Path(iso).expanduser()
-    if not iso.is_file(): raise Failure("no_file", f"{iso}: no such file")
+    taken = (paths.DISC / "disc_manifest.tsv").is_file()
+    if not taken and not iso.is_file(): raise Failure("no_file", f"{iso}: no such file")
     if JSON:
         if missing := [i["label"] for i in requirements() if not i["ok"]]: raise Failure("missing_requirements", "Missing: " + "; ".join(missing))
     elif doctor(): sys.exit(1)
-    taken = (paths.DISC / "disc_manifest.tsv").is_file()
     stage("check_disc", SETUP_STAGES, taken)
-    if not taken: check_disc(iso.resolve())
+    zero_ranges = []
+    if not taken: check_disc(iso.resolve(), zero_ranges=zero_ranges)
     stage("extract", SETUP_STAGES, taken)
     if not taken:
         tmp = paths.DISC.with_name("disc.new"); shutil.rmtree(tmp, ignore_errors=True); tmp.parent.mkdir(parents=True, exist_ok=True)
-        run(*PY, "-c", "from ps2_disc_toolkit.cli import main; import sys; sys.exit(main(sys.argv[1:]))", "extract", iso.resolve(), tmp, env={**os.environ, "PYTHONPATH": str(ROOT / "engine" / "tools")})
+        sys.path.insert(0, str(ROOT / "engine/tools"))
+        from ps2_disc_toolkit.cli import extract_disc
+        extract_disc(str(iso.resolve()), str(tmp), progress=byte_progress(), log=say, known_zero=zero_ranges)
         shutil.rmtree(paths.DISC, ignore_errors=True)  # a folder without manifest is not a finished one
         os.replace(tmp, paths.DISC)
     import toolchain
@@ -219,7 +269,7 @@ def setup(iso):
         fetched = all(toolchain.present(n) for n in toolchain.PINS)
         stage("fetch_tools", SETUP_STAGES_DOWNLOADED, fetched)
         if not fetched:
-            toolchain.fetch_all()
+            toolchain.fetch_all(log=say, progress=byte_progress())
             if sys.platform == "win32": windows_path()
         build(SETUP_STAGES_DOWNLOADED)
         say("Ready." if JSON else "Ready. Play with:  ./restreet play")
@@ -245,6 +295,14 @@ def elf():
 
 def cmake_configure(out, *extra):
     import toolchain  # the compiler and SDL2 it downloaded, else clang++ from PATH
+    # An AppImage mounts at a different path each time. CMake rejects a
+    # cached source directory from the previous mount even on Resume.
+    cache = out / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL=") and Path(line.split("=", 1)[1]) != ROOT / "engine":
+                cache.unlink()
+                break
     run("cmake", "-S", ROOT / "engine", "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", f"-DPS2_WGPU_DIR={paths.WGPU}",
         *toolchain.cmake_args(), *extra, quiet=True)
 
@@ -252,14 +310,17 @@ def cmake_configure(out, *extra):
 def build(stages=BUILD_STAGES):
     """The game's program becomes C++ (build/generated, never shared), which is compiled together with the engine."""
     game, jobs = elf(), os.environ.get("JOBS", str(os.cpu_count() or 4))
-    stage("translate", stages)
+    stage("tools", stages)
     tools = paths.BUILD / "tools"
     cmake_configure(tools)
     run("cmake", "--build", tools, "--target", "eerecomp", "-j", jobs)
     h = hashlib.sha256((tools / f"eerecomp{EXE}").read_bytes() + game.read_bytes())
     for name in ("entries.txt", "code-edits.json", "hooks.inc"): h.update((ROOT / "game" / name).read_bytes())
+    h.update((ROOT / "tools/game_edits.py").read_bytes())
     stamp = paths.GENERATED / "stamp"
-    if not stamp.is_file() or stamp.read_text() != h.hexdigest():
+    cached = stamp.is_file() and stamp.read_text() == h.hexdigest()
+    stage("translate", stages, cached)
+    if not cached:
         fresh = paths.BUILD / "generated.new"; shutil.rmtree(fresh, ignore_errors=True)
         run(tools / f"eerecomp{EXE}", game, "--entries", ROOT / "game/entries.txt", "--out", fresh, env={**os.environ, "PS2_TRANSLATED_FBRST_RETURN": "1"}, quiet=True)
         run(*PY, ROOT / "tools/game_edits.py", fresh)
@@ -270,9 +331,9 @@ def build(stages=BUILD_STAGES):
             if old.name not in new: old.unlink()
         for p in fresh.iterdir():  # unchanged files keep their time, so only what changed is compiled again
             at = paths.GENERATED / p.name
-            if not at.is_file() or at.read_bytes() != p.read_bytes(): shutil.copyfile(p, at)
+            if not at.is_file() or at.read_bytes() != p.read_bytes(): os.replace(p, at)
+        shutil.rmtree(fresh)
         stamp.write_text(h.hexdigest())
-    elif JSON: say("the game's program is translated already")
     stage("compile", stages)
     flags, profile = cpu_flags(), paths.BUILD / "game.profdata"
     if profile.is_file():  # the profile's hash in the flags: a new profile (./restreet tune again) compiles everything again with it
@@ -284,7 +345,10 @@ def build(stages=BUILD_STAGES):
 
 
 def compile_game(out, flags, jobs):
-    cmake_configure(out, f"-DPS2_GENERATED={paths.GENERATED}", f"-DCMAKE_CXX_FLAGS={flags}")
+    import toolchain
+    # Zig wraps clang with its own cache and does not implement all PCH flags.
+    pch = "OFF" if sys.platform.startswith("linux") and toolchain.wanted() else "ON"
+    cmake_configure(out, f"-DPS2_GENERATED={paths.GENERATED}", f"-DCMAKE_CXX_FLAGS={flags}", f"-DPS2_GAME_PCH={pch}")
     run("cmake", "--build", out, "--target", "ps2run", "-j", jobs)
 
 
@@ -313,7 +377,9 @@ def play_event(line, level):
     """restreet_play.py says what it is doing in lines of its own ({"step": "first-run", "status": "..."}): stages for the launcher."""
     try: step = json.loads(line) if line.startswith("{") else None
     except ValueError: step = None
-    if isinstance(step, dict) and step.get("step") == "play":  # the game window opens now
+    if isinstance(step, dict) and step.get("step") == "prepare-progress" and isinstance(step.get("done"), int) and isinstance(step.get("total"), int):
+        progress(step["done"], step["total"])
+    elif isinstance(step, dict) and step.get("step") == "play":  # the game window opens now
         emit("stage", name="game", label="Playing. Close the game window to come back here")
     elif isinstance(step, dict) and isinstance(step.get("step"), str) and isinstance(step.get("status"), str):
         emit("stage", name=step["step"], label=step["status"][:1].upper() + step["status"][1:])
@@ -334,7 +400,7 @@ def play(args):
             for line in stream:
                 with lock:
                     log.write(line); log.flush()
-                    if JSON: play_event(line.rstrip("\n"), level)
+                    if JSON or line.startswith('{"step": "prepare-progress"'): play_event(line.rstrip("\n"), level)
                     else: to.write(line); to.flush()
         threads = [threading.Thread(target=copy, args=(p.stdout, sys.stdout, "info")), threading.Thread(target=copy, args=(p.stderr, sys.stderr, "warning"))]
         for t in threads: t.start()
@@ -370,11 +436,12 @@ def mods_json():
         off = {p[1] for p in (l.split("\t") for l in listing.read_text(encoding="utf-8", errors="replace").splitlines()) if len(p) == 3 and p[0] == "0"}
     dirs = sorted(d for d in folder.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name.casefold() not in restreet_mods.OS_FILES) if folder.is_dir() else []
     base = paths.HOME / "layers" / "play"
-    if (paths.DISC / "disc_manifest.tsv").is_file():
+    active = any(d.name not in off and not d.name.casefold().endswith(".off") for d in dirs)
+    if active and (paths.DISC / "disc_manifest.tsv").is_file():
         import contextlib, restreet_play
         with contextlib.redirect_stdout(sys.stderr):  # its progress lines are not ours
             base = restreet_play.ensure_layer("play", paths.DISC, paths.HOME)
-    r = restreet_mods.check(folder, base if (base / "disc_manifest.tsv").is_file() else None) if dirs else {"packs": [], "errors": [], "warnings": []}
+    r = restreet_mods.check(folder, base if (base / "disc_manifest.tsv").is_file() else None, skip=off) if active else {"packs": [], "errors": [], "warnings": []}
     mods, by_folder, rest = [], {}, {"errors": [], "warnings": []}
     for d in dirs:
         try: meta = json.loads((d / "mod.json").read_text(encoding="utf-8-sig")); meta = meta if isinstance(meta, dict) else {}
@@ -399,19 +466,44 @@ def mods_command():
     return 0
 
 
+def unpack_mod(archive, tmp, name):
+    with zipfile.ZipFile(archive) as z: z.extractall(tmp)
+    if (tmp / "mod.json").is_file(): return tmp
+    top = [p for p in tmp.iterdir() if not p.name.startswith(".") and p.name != "__MACOSX"]
+    if len(top) == 1 and (top[0] / "mod.json").is_file(): return top[0]
+    raise Failure("mod_error", f"{name}: no mod.json at the top of the zip or in its one folder")
+
+
+def download_mod(repo, tmp):
+    """The packaged launcher includes Python, but a fresh PC may have no Git."""
+    import tempfile, toolchain, urllib.request
+    url = f"https://codeload.github.com/{repo}/zip/HEAD"
+    say(f"Downloading {repo}")
+    try:
+        with tempfile.TemporaryFile(dir=tmp.parent) as archive:
+            with urllib.request.urlopen(url, timeout=60, context=toolchain.tls()) as r:
+                shutil.copyfileobj(r, archive, 1 << 20)
+            return unpack_mod(archive, tmp, repo)
+    except (OSError, zipfile.BadZipFile) as e:
+        raise Failure("download_failed", f"Could not download {repo}. Try again or add a local ZIP. {e}") from e
+
+
 def mod_add(source):
     """A folder, a .zip, a name of game/mods.json or a Git address; made aside, then renamed, so a failed copy leaves nothing."""
     mods = paths.HOME / "mods"; mods.mkdir(parents=True, exist_ok=True)
-    source = json.loads((ROOT / "game/mods.json").read_text()).get(source, source)
+    known = json.loads((ROOT / "game/mods.json").read_text()).get(source)
+    github = re.fullmatch(r"https://github.com/([\w.-]+/[\w.-]+)\.git", known or "")
+    source = known or source
     local = Path(source).expanduser()
     if not local.exists() and not re.match(r"^([a-z+]+://|git@)", source): raise Failure("not_found", f"{source}: no such folder or file, and not a known mod name or Git address")
     tmp = mods / ".adding"; shutil.rmtree(tmp, ignore_errors=True)
     try:
-        if local.is_file() and zipfile.is_zipfile(local):
-            with zipfile.ZipFile(local) as z: z.extractall(tmp)  # extractall keeps every name inside tmp
-            top = [p for p in tmp.iterdir() if not p.name.startswith(".") and p.name != "__MACOSX"]
-            root = tmp if (tmp / "mod.json").is_file() else top[0] if len(top) == 1 and (top[0] / "mod.json").is_file() else None
-            if root is None: raise Failure("mod_error", f"{local.name}: no mod.json at the top of the zip or in its one folder")
+        if github:
+            name = github[1].split("/")[1]
+            if (mods / name).exists(): raise Failure("mod_exists", f"{name} is already installed.")
+            root = download_mod(github[1], tmp)
+        elif local.is_file() and zipfile.is_zipfile(local):
+            root = unpack_mod(local, tmp, local.name)
             name = local.stem if root == tmp else root.name
         elif local.is_dir():
             name, root = local.resolve().name, tmp
@@ -420,7 +512,7 @@ def mod_add(source):
         else:
             name, root = source.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"), tmp
             try: run("git", "clone", "--depth", "1", source, tmp, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-            except subprocess.CalledProcessError:
+            except (FileNotFoundError, subprocess.CalledProcessError):
                 raise Failure("download_failed", f"Could not download the mod from {source}: the address does not answer or the mod is not public.")
         at = mods / name
         if at.exists(): raise Failure("mod_exists", f"{at} exists already")

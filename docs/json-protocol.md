@@ -17,9 +17,9 @@ Commands: `doctor`, `setup ISO`, `build`, `mods`, `mod-add SOURCE`, `mod-switch 
 {"event": "done", "ok": true}
 ```
 
-- `stage`: a named step; `index` counts from 1 to `count`. `"skipped": true` is added when the step was done by an earlier run.
+- `stage`: a named step. Setup and build include `index` counting from 1 to `count`. The optional `label` is suitable for display. `"skipped": true` is added when the step was done by an earlier run.
 - `progress`: of the current stage (or of the whole command when it has no stages); `total` may change from one line to the next
-  (each ninja run has its own).
+  (each Ninja run and each downloaded file has its own). Checking, extraction and downloads use bytes, compilation uses build steps and game preparation uses frames.
 - `log`: `level` is `info`, `warning` or `error`. Lines of a child process that are not shown (cmake's configuration, eerecomp) come
   as `error` lines when it fails.
 - `error`: at most one per run, just before `done`. `code` is one of the codes below; `text` is for people.
@@ -55,18 +55,18 @@ Item ids: `python`, `compiler`, `cmake`, `ninja`, `curl`, `unzip`, `numpy`, `pil
 {"event": "result", "disc": "SLES-53797", "name": "PAL (En,Fr,De,Es,It,Nl)", "sha256": "955bdf0f...", "size": 4423680000}
 ```
 
-`setup ISO`: stages `check_disc`, `extract`, `fetch_wgpu`, `translate`, `compile` (count 5). The disc check and the extraction are
-skipped once the disc is taken, the download once wgpu-native is there; translation is skipped (a `log` says so) when nothing changed,
-and the compile only compiles what changed. A stopped run can be started again: the disc and wgpu-native are made in a folder beside
+`setup ISO` has six stages, `check_disc`, `extract`, `fetch_wgpu` (or `fetch_tools` for the downloadable toolchain), `tools`, `translate`, `compile`. The disc check and extraction are
+skipped once the disc manifest exists, even if the original ISO was moved. Setup skips installed tools and marks translation
+`skipped` when its inputs are unchanged. Ninja compiles only changed files. A stopped run can be started again: the disc and wgpu-native are made in a folder beside
 the final one and renamed when complete, and the translation's stamp is written last. Ends with the result of `build`.
 
-`build`: stages `translate`, `compile` (count 2), then
+`build` reports `tools`, `translate`, `compile` (count 3), then
 
 ```json
 {"event": "result", "exe": "/.../build/game/ps2run"}
 ```
 
-`mods`: every folder of DATA/mods. `enabled` is false for a folder ending in `.off` or a mod turned off in the game's Mods page
+`mods` lists every folder of DATA/mods and validates enabled packs together. Disabled packs are skipped during validation. `enabled` is false for a folder ending in `.off` or a mod turned off in the game's Mods page
 (DATA/mods.list, rows `on<TAB>folder<TAB>title`). `errors` and `warnings` are those of that mod; the top-level ones concern no single mod.
 `checked_with_disc` is false before setup (then the game files a mod replaces are not checked). An error in an enabled mod
 sends `mod_error` after the result (the game does not start with it).
@@ -77,7 +77,7 @@ sends `mod_error` after the result (the game does not start with it).
 ```
 
 `mod-add SOURCE`: a folder, a `.zip` (its top, or its one folder, holds `mod.json`), a name of `game/mods.json`, or a Git address.
-Errors: `not_found`, `mod_exists`, `mod_error` (a zip without `mod.json`), `download_failed` (git could not fetch it). `setup_script` is the mod's own
+Known GitHub mods use the repository ZIP without needing Git. Errors include `not_found`, `mod_exists`, `mod_error` (a ZIP without `mod.json`) and `download_failed`. `setup_script` is the mod's own
 `setup.py`, which the player is asked to read and run (a `log` line says how), or null.
 
 ```json
@@ -90,7 +90,11 @@ Errors: `not_found`, `mod_exists`, `mod_error` (a zip without `mod.json`), `down
 {"event": "result", "folder": "minecraft", "enabled": false}
 ```
 
-`play [options]`: what `tools/restreet_play.py` and the game print comes as `log` lines (stderr as `warning`) and goes to
+`play [options]` reports unnumbered stages as needed, including menu preparation, save card creation, warm-up, mod application and `game`.
+A second warm-up pass gets its own stage and restarts the frame counter. The runner reports whether live compilation finished,
+so a successful first pass can skip the replay. Use `--no-mods` for one launch without modifying saved switches.
+
+What `tools/restreet_play.py` and the game print comes as `log` lines (stderr as `warning`) and goes to
 DATA/logs/last-play.log; `game_log` is the game's own log of this run (DATA/logs/ps2run_DATE_TIME.log) or null. A non-zero exit
 also sends `game_failed`, and `./restreet play` exits with the game's code.
 

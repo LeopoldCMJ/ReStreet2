@@ -24,6 +24,9 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
 
 bool active();
 
+// At the end of a headless warm-up, did all requested builds finish successfully?
+bool cache_complete();
+
 // The main processor reached pc where nothing is translated. True when code for pc was translated, compiled and loaded (the caller
 // looks again); false when that is not possible (nothing is changed; the reason is in the log).
 bool translate_missing(std::uint32_t pc);

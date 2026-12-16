@@ -14,6 +14,7 @@
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
+#include "ps2/vu_live.hpp"
 #include "kernel.hpp"
 #include "load_stats.hpp"
 #include "ps2/generated.hpp"
@@ -326,6 +327,14 @@ void path1_vblank_hand_on();
 
 void vblank() {
     ++g_frames;
+    // The launcher runs bounded, headless passes before opening a window.
+    // Keep diagnostics on stderr so it can forward just these counters live.
+    static const bool progress = std::getenv("PS2_PREPARE_PROGRESS") != nullptr;
+    if (progress && g_options.max_frames && (g_frames % 100 == 0 || g_frames == g_options.max_frames)) {
+        std::printf("[prepare] %llu/%llu\n", static_cast<unsigned long long>(g_frames),
+                    static_cast<unsigned long long>(g_options.max_frames));
+        std::fflush(stdout);
+    }
     crash::test_poll(crash::Thread::Game);
     // Offline EE cache preparation: capture only explicitly requested frames.
     // Disabled for normal runs; the filenames retain the frame and address so
@@ -431,7 +440,13 @@ void vblank() {
     iop::vblank(true);
     schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
     kernel::on_vblank_start();
-    if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
+    if (g_options.max_frames && g_frames >= g_options.max_frames) {
+        if (std::getenv("PS2_PREPARE_CACHE")) {
+            const bool complete = ee::live::cache_complete() && vu::live::cache_complete();
+            std::fprintf(stderr, "[prepare] cache %s\n", complete ? "complete" : "incomplete");
+        }
+        halt("frame limit reached");
+    }
     if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
     if (quick::vblank_tick()) g_state_request = true;  // F5, F8 or F9 was pressed: served at the same safe point
     schedule(hw::kEventVblank, now() + frame_cycles(), vblank);

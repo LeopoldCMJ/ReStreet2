@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -180,6 +181,22 @@ def default_scale_in_keys(keys: Path) -> bool:
     return True
 
 
+def prepare(step, cmd):
+    """Stream headless frame counts while retaining the helper's final diagnostic."""
+    last = ""
+    with subprocess.Popen([*cmd, "--progress"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as child:
+        for line in child.stdout:
+            if m := re.fullmatch(r"\[prepare\] (\d+)/(\d+)", line.strip()):
+                log(step="prepare-progress", done=int(m[1]), total=int(m[2]))
+            elif m := re.fullmatch(r"\[pass\] (\d+)", line.strip()):
+                log(step=step, status=f"preparing game code (pass {m[1]})")
+            elif line.strip():
+                last = line.strip()
+    log(step=step, result=last)
+    return child.returncode
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exe", required=True); ap.add_argument("--elf", required=True)
@@ -240,21 +257,19 @@ def main(argv=None) -> int:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX)
 
-    setup = ensure_layer("setup", disc, data)
+    log(step="layer", status="preparing game menus")
     play = ensure_layer("play", disc, data)
     card = Path(a.card).expanduser().resolve() if a.card else data / "card.ps2"
     if not a.card and not card.exists():
+        setup = ensure_layer("setup", disc, data)
         log(step="first-run", status="creating save card (about a minute)")
         cmd = [sys.executable, str(TOOLS / "restreet_first_run.py"), "--card", str(card), "--exe", a.exe,
                "--elf", a.elf, "--disc", str(setup), "--patches", str(setup / "fe-table.patches"), "--cwd", a.cwd,
                "--live-cache", str(data / "live")]
         for k, v in RUNTIME_ENV.items():
             cmd += ["--env", f"{k}={v}"]
-        if not a.dry_run:
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            log(step="first-run", result=r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-300:])
-            if r.returncode != 0:
-                return 2
+        if not a.dry_run and prepare("first-run", cmd):
+            return 2
 
     if not a.no_warm_up and restreet_warm_up.needed(a.exe, data / "live"):
         log(step="warm-up", status="preparing game code, once after install or update (a few minutes)")
@@ -264,8 +279,7 @@ def main(argv=None) -> int:
         for k, v in RUNTIME_ENV.items():
             cmd += ["--env", f"{k}={v}"]
         if not a.dry_run:  # a failed warm-up only means stutter: play anyway
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            log(step="warm-up", result=r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-300:])
+            prepare("warm-up", cmd)
 
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS2_", "FS2_"))}
     env.update(RUNTIME_ENV)
@@ -294,6 +308,7 @@ def main(argv=None) -> int:
     game_layer, mods = play, data / "mods"
     if not a.no_mods and mods.is_dir() and any(mods.iterdir()):
         try:
+            log(step="mods", status="applying selected mods")
             off = restreet_mods.switches(mods, data / "mods.list")
             env["PS2_MODS_FILE"] = str(data / "mods.list")
             report = restreet_mods.build(play, mods, data / "layers" / "modded", off)

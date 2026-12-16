@@ -10,6 +10,7 @@ namespace ps2::vu::live {
 std::atomic<bool> g_ready{false};
 void start(const std::string &) {}
 bool active() { return false; }
+bool cache_complete() { return false; }
 void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {}
 void note_call(std::uint64_t) {}
 std::vector<Program> take() { return {}; }
@@ -64,6 +65,7 @@ struct State {
     std::mutex mutex;
     std::condition_variable wake;
     std::vector<Pending> pending;
+    std::size_t outstanding = 0;  // queued, in the compiler, or failed (under mutex)
     std::vector<Program> done;
     std::unordered_set<std::uint64_t> seen;
     std::unordered_map<std::uint64_t, std::uint32_t> calls;  // interpreted calls of programs waiting to be built
@@ -243,6 +245,7 @@ void worker() {
         {
             std::lock_guard lock(g->mutex);
             if (g->stopping) return;
+            if (ok && programs >= batch.size()) g->outstanding -= batch.size();
         }
         if (ok) {
             g->failures = 0;
@@ -333,6 +336,12 @@ void start(const std::string &cache) {
 
 bool active() { return g && g->worker; }
 
+bool cache_complete() {
+    if (!g) return false;
+    std::lock_guard lock(g->mutex);
+    return g->worker && !g->outstanding;
+}
+
 void note_call(std::uint64_t key) {
     std::lock_guard lock(g->mutex);
     ++g->calls[key];
@@ -347,6 +356,7 @@ void unknown(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code) {
     p.entry = entry;
     p.code.assign(code, code + kCodeSize);
     g->pending.push_back(std::move(p));
+    ++g->outstanding;
     g->wake.notify_one();
 }
 

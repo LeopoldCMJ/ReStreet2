@@ -8,9 +8,10 @@ const invoke = (cmd, args) => TAURI.core.invoke(cmd, args);
 
 const $ = (id) => document.getElementById(id);
 const show = (el, on = true) => { (typeof el === "string" ? $(el) : el).hidden = !on; };
-const SCREENS = ["start", "check", "disc", "setup", "home"];
+const SCREENS = ["start", "check", "setup", "home"];
 
 function screen(name) {
+  document.querySelector("main").scrollTop = 0;
   for (const s of SCREENS) show(`screen-${s}`, s === name);
 }
 
@@ -36,7 +37,7 @@ function toast(text) {
   toastTimer = setTimeout(() => show(t, false), 3000);
 }
 
-const state = { info: null, busy: false, lastLog: null };
+const state = { info: { settings: {} }, busy: false, lastLog: null, modError: false, modCount: 0 };
 
 // What the screens call this computer: "Mac" or "PC" (platform/*.rs, HostInfo.device).
 const device = () => (state.info && state.info.host && state.info.host.device) || "computer";
@@ -139,59 +140,73 @@ async function fix(item, li, button) {
     button.disabled = false;
     return;
   }
-  await runCheck(false);
+  await runCheck(true);
 }
 
 async function afterCheck() {
-  try { state.info = await invoke("app_info"); } catch (e) { console.error(e); }
-  const s = (state.info && state.info.settings) || {};
+  const s = state.info.settings;
   if (s.setup_done) {
     let rebuild = { needed: false };
     try { rebuild = await invoke("rebuild_needed"); } catch (e) { console.error(e); }
     if (rebuild.needed) return runBuild(rebuild);
     return goHome();
   }
-  if (s.disc) return resumeSetupScreen(s.disc);
-  screen("disc");
+  if (!$("disc-path").value) $("disc-path").value = s.disc || "";
+  return goHome();
 }
 
-// ------------------------------------------------------------------------------------------------
-// 2. Disc (goal 4)
+function discPath() {
+  // Windows Explorer's Copy as path includes quotes.
+  return $("disc-path").value.trim().replace(/^"(.+)"$/, "$1");
+}
+
+function editDisc() {
+  screen("home");
+  updateStart();
+  $("disc-path").focus();
+  $("disc-path").select();
+}
 
 async function chooseDisc() {
   show("disc-error", false);
-  let path;
-  try { path = await invoke("choose_disc"); } catch (e) { return discError(String(e)); }
-  if (!path) return;
-  $("disc-picked").textContent = path;
-  show("disc-picked");
-  const wrap = $("disc-progress");
-  const bar = wrap.querySelector(".progress");
-  setProgress(bar, null, null);
-  show(wrap);
-  $("disc-choose").disabled = true;
-  let out;
   try {
-    out = await invoke("check_disc", {
-      path,
-      onEvent: channel((e) => { if (e.event === "progress") setProgress(bar, e.done, e.total); }),
-    });
+    const path = await invoke("choose_disc");
+    if (path) $("disc-path").value = path;
+    updateStart();
   } catch (e) {
-    out = { ok: false, error: { code: "launcher", text: String(e) } };
+    $("disc-error").textContent = String(e);
+    show("disc-error");
   }
-  show(wrap, false);
-  $("disc-choose").disabled = false;
-  if (!out.ok) return discError(errorText(out, "This disc image could not be read."));
-  startSetup(path);
 }
 
-function discError(text) {
-  $("disc-error").textContent = text;
-  show("disc-error");
-  $("disc-choose").textContent = "Choose another disc image...";
+function updateStart() {
+  const ready = state.info.settings.setup_done;
+  const resume = !ready && discPath() && state.info.settings.disc === discPath();
+  $("play").disabled = state.busy || (!ready && !discPath());
+  $("play").textContent = state.modError ? "Start without mods" : resume ? "Resume & play" : ready ? "Play" : "Start";
+  $("play-status").textContent = state.modError ? "Fix or disable the highlighted mods, or skip all mods for this session."
+    : resume ? "Setup will reuse completed steps and open the game automatically."
+    : ready ? "Ready to play."
+    : "First start downloads build tools and prepares the game. Allow about 10 minutes and 5 GB of free space.";
 }
 
-// ------------------------------------------------------------------------------------------------
+async function start() {
+  if (state.busy || $("screen-home").hidden) return;
+  if (state.info.settings.setup_done) return play();
+  // setup verifies the ISO before extraction. No separate multi-GB check.
+  if (discPath()) await startSetup(discPath());
+}
+
+function timer(el) {
+  const start = Date.now();
+  function tick() {
+    const seconds = Math.floor((Date.now() - start) / 1000);
+    el.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} elapsed`;
+  }
+  tick();
+  return setInterval(tick, 1000);
+}
+
 // 3. Setup and build (goals 5, 8)
 
 const STAGE_LABELS = {
@@ -226,18 +241,23 @@ function setProgress(el, done, total) {
   const bar = el.querySelector(".bar");
   if (total && total > 0) {
     el.classList.remove("indeterminate");
-    bar.style.width = `${Math.min(100, Math.round((100 * done) / total))}%`;
+    const percent = Math.min(100, Math.floor(100 * done / total));
+    bar.style.width = `${percent}%`;
+    el.setAttribute("aria-valuenow", percent);
   } else {
     el.classList.add("indeterminate");
     bar.style.width = "";
+    el.removeAttribute("aria-valuenow");
   }
 }
 
-const job = { kind: "setup", disc: null, stages: [], zeroBased: null, logLines: [] };
+const job = { kind: "setup", disc: null, stage: null, clock: null, zeroBased: null, logLines: [] };
 
 function resetJobView(kind) {
   job.kind = kind;
-  job.stages = [];
+  job.stage = null;
+  job.clock = timer($("setup-elapsed"));
+  state.lastLog = null;
   job.zeroBased = null;
   job.logLines = [];
   $("stage-list").replaceChildren();
@@ -246,7 +266,7 @@ function resetJobView(kind) {
   $("setup-percent").textContent = "";
   $("setup-line").textContent = "";
   $("setup-log").textContent = "";
-  for (const id of ["setup-error", "setup-stopped", "setup-resume", "setup-other-disc", "setup-home"]) show(id, false);
+  for (const id of ["setup-error", "setup-stopped", "setup-resume", "setup-other-disc"]) show(id, false);
   show("setup-quit");
   $("setup-quit").disabled = false;
   if (kind === "build") {
@@ -254,7 +274,7 @@ function resetJobView(kind) {
     $("setup-sub").textContent = "This version of ReStreet builds the game again from your disc's files. A few minutes.";
   } else {
     $("setup-title").textContent = "Setting up";
-    $("setup-sub").textContent = "About 10 minutes, once. You can quit at any time: setup continues where it stopped.";
+    $("setup-sub").textContent = "The game opens automatically. Pause anytime and resume from the last completed step.";
   }
   screen("setup");
 }
@@ -262,6 +282,8 @@ function resetJobView(kind) {
 function onJobEvent(e) {
   switch (e.event) {
     case "stage": {
+      job.stage = e.name;
+      $("setup-line").textContent = "";
       if (job.zeroBased === null && typeof e.index === "number") job.zeroBased = e.index === 0;
       const list = $("stage-list");
       for (const li of list.children) if (li.classList.contains("active")) { li.classList.remove("active"); li.classList.add("done"); }
@@ -276,7 +298,7 @@ function onJobEvent(e) {
       li.classList.add(e.skipped ? "done" : "active");
       if (typeof e.index === "number" && e.count) {
         const n = e.index + (job.zeroBased ? 1 : 0);
-        $("setup-step").textContent = `Step ${n} of ${e.count}: ${stageLabel(e)}`;
+        $("setup-step").textContent = `Step ${n} of ${e.count} · ${stageLabel(e)}`;
       } else {
         $("setup-step").textContent = stageLabel(e);
       }
@@ -286,11 +308,19 @@ function onJobEvent(e) {
     }
     case "progress":
       setProgress($("setup-progress"), e.done, e.total);
-      $("setup-percent").textContent = e.total ? `${Math.min(100, Math.round((100 * e.done) / e.total))}%` : "";
+      if (e.total) {
+        const bytes = ["check_disc", "extract", "fetch_tools", "fetch_wgpu"].includes(job.stage);
+        const counts = bytes && e.total >= 1048576 ? `${Math.ceil(e.done / 1048576)} / ${Math.ceil(e.total / 1048576)} MiB` : `${e.done} / ${e.total}`;
+        $("setup-percent").textContent = `${counts} · ${Math.floor(100 * e.done / e.total)}%`;
+      }
       break;
     case "log":
       if (e.text) {
-        $("setup-line").textContent = e.text;
+        if (job.stage === "fetch_tools" || job.stage === "fetch_wgpu") {
+          $("setup-line").textContent = e.text;
+          setProgress($("setup-progress"));
+          $("setup-percent").textContent = "";
+        }
         job.logLines.push(e.text);
         if (job.logLines.length > 400) job.logLines.splice(0, job.logLines.length - 400);
         $("setup-log").textContent = job.logLines.join("\n");
@@ -305,7 +335,8 @@ function onJobEvent(e) {
   }
 }
 
-function finishJob(out) {
+async function finishJob(out) {
+  clearInterval(job.clock);
   show("setup-quit", false);
   state.lastLog = out && out.log_path;
   const active = $("stage-list").querySelector(".active");
@@ -314,8 +345,26 @@ function finishJob(out) {
     setProgress($("setup-progress"), 1, 1);
     $("setup-percent").textContent = "100%";
     $("setup-step").textContent = job.kind === "build" ? "Updated." : "Ready to play.";
-    show("setup-home");
+    if (job.kind === "setup") {
+      state.info.settings.setup_done = true;
+      state.info.settings.disc = job.disc;
+      screen("home");
+      show("disc-panel", false);
+      if (state.modCount && !state.modError) {
+        $("play-status").textContent = "Checking mods against your disc…";
+        await loadMods();
+        if (state.modError) return;
+      }
+      return play();
+    }
+    await goHome();
     return;
+  }
+  if (!out.cancelled && job.kind === "setup" && ["no_file", "wrong_disc"].includes(out.error?.code)) {
+    state.info.settings.disc = null;
+    $("disc-error").textContent = errorText(out, "Choose another ISO.");
+    show("disc-error");
+    return editDisc();
   }
   if (out.cancelled) {
     if (active) active.classList.remove("active");
@@ -324,15 +373,17 @@ function finishJob(out) {
     if (active) { active.classList.remove("active"); active.classList.add("failed"); }
     $("setup-error").textContent = errorText(out, "Setup stopped with an error. Show log has the details.");
     show("setup-error");
-    if (out.error && /disc|iso/.test(out.error.code || "")) show("setup-other-disc");
   }
+  show("setup-other-disc", job.kind === "setup");
   $("setup-resume").textContent = out.cancelled ? "Resume" : "Try again";
   show("setup-resume");
-  setProgress($("setup-progress"), 0, 1);
+  $("setup-progress").classList.remove("indeterminate");
 }
 
 async function startSetup(disc) {
-  job.disc = disc || job.disc;
+  show("disc-error", false);
+  job.disc = disc;
+  state.info.settings.disc = disc;
   resetJobView("setup");
   let out;
   try {
@@ -340,18 +391,7 @@ async function startSetup(disc) {
   } catch (e) {
     out = { ok: false, error: { code: "launcher", text: String(e) } };
   }
-  finishJob(out);
-}
-
-function resumeSetupScreen(disc) {
-  job.disc = disc;
-  resetJobView("setup");
-  show("setup-quit", false);
-  $("setup-sub").textContent = "Setup did not finish last time. Resume continues where it stopped.";
-  $("setup-line").textContent = disc;
-  $("setup-resume").textContent = "Resume";
-  show("setup-resume");
-  show("setup-other-disc");
+  await finishJob(out);
 }
 
 async function runBuild(info) {
@@ -364,12 +404,18 @@ async function runBuild(info) {
   } catch (e) {
     out = { ok: false, error: { code: "launcher", text: String(e) } };
   }
-  finishJob(out);
+  await finishJob(out);
 }
 
 async function quitJob() {
   $("setup-quit").disabled = true;
-  try { await invoke("cancel"); } catch (e) { console.error(e); }
+  try {
+    if (!await invoke("cancel")) $("setup-quit").disabled = false;
+  } catch (e) {
+    $("setup-error").textContent = String(e);
+    show("setup-error");
+    $("setup-quit").disabled = false;
+  }
 }
 
 function resumeJob() {
@@ -380,55 +426,75 @@ function resumeJob() {
 // ------------------------------------------------------------------------------------------------
 // 4. Home: play (6), mods (7), diagnostics (9)
 
-function goHome() {
+async function goHome() {
+  show("disc-panel", !state.info.settings.setup_done);
   screen("home");
-  loadMods();
-  loadKnownMods();
+  await Promise.all([loadMods(), loadKnownMods()]);
 }
 
 async function play() {
-  const button = $("play");
-  button.disabled = true;
-  setModsEnabled(false);
-  $("play-status").textContent = "Playing. Close the game window to come back here.";
+  const withoutMods = state.modError;
+  busy(true);
+  $("play").textContent = "Starting…";
+  $("play-status").textContent = "Starting the game…";
+  show("mod-add-status", false);
+  const meter = $("play-meter").querySelector(".progress");
+  setProgress(meter);
+  show("play-meter");
+  const clock = timer($("play-detail"));
   let out;
   try {
-    // first play after setup or an update: save card and warm-up take minutes before the game window opens
-    out = await invoke("play", { onEvent: channel((e) => { if (e.event === "stage" && e.label) $("play-status").textContent = e.name === "game" ? `${e.label}.` : `${e.label}…`; }) });
+    out = await invoke("play", { withoutMods, onEvent: channel((e) => {
+      if (e.event === "stage") {
+        const playing = e.name === "game";
+        $("play-status").textContent = stageLabel(e);
+        $("play").textContent = playing ? "Playing" : "Starting…";
+        show("play-meter", !playing);
+        setProgress(meter);
+      } else if (e.event === "progress" && e.total) {
+        setProgress(meter, e.done, e.total);
+        $("play").textContent = `${Math.floor(100 * e.done / e.total)}%`;
+      }
+    }) });
   } catch (e) {
-    out = { ok: false, error: { code: "launcher", text: String(e) }, tail: [] };
+    out = { ok: false, error: { text: String(e) }, tail: [] };
   }
-  button.disabled = false;
-  setModsEnabled(true);
+  clearInterval(clock);
+  show("play-meter", false);
   state.lastLog = out.mentioned_log || out.log_path || null;
-  if (out.ok || out.cancelled) {
-    $("play-status").textContent = "Ready.";
-    return;
-  }
+  await loadMods();
+  if (out.ok || out.cancelled) return;
   $("play-status").textContent = "The game stopped with an error.";
-  const code = out.exit_code === null || out.exit_code === undefined ? "" : ` (code ${out.exit_code})`;
-  $("crash-text").textContent = (out.error && out.error.text) || `The game closed with an error${code}.`;
+  $("crash-text").textContent = errorText(out, "Could not start the game.");
   $("crash-tail").textContent = (out.tail || []).slice(-15).join("\n") || "(no output)";
   show("crash");
 }
 
-function setModsEnabled(on) {
-  for (const b of document.querySelectorAll("#screen-home .card button, #screen-home .card select, #mod-list input")) b.disabled = !on;
-  if (on) $("mod-add-known").disabled = !$("mod-known").value;
+function busy(on) {
+  state.busy = on;
+  for (const el of document.querySelectorAll("#screen-home button, #screen-home select, #mod-list input")) el.disabled = on;
+  if (!on) {
+    $("mod-known").disabled = $("mod-known").options.length < 2;
+    $("mod-add-known").disabled = !$("mod-known").value;
+  }
+  updateStart();
 }
 
 async function loadMods() {
-  show("mods-error", false);
+  busy(true);
+  $("play-status").textContent = "Checking mods…";
   let out;
   try { out = await invoke("list_mods"); } catch (e) { out = { ok: false, error: { text: String(e) } }; }
-  const mods = (out.result && Array.isArray(out.result.mods)) ? out.result.mods : [];
-  const list = $("mod-list");
-  list.replaceChildren(...mods.map(modRow));
+  const mods = out.result?.mods || [];
+  state.modCount = mods.filter((m) => m.enabled).length;
+  state.modError = !out.ok;
+  $("mod-count").textContent = mods.length ? `${state.modCount} of ${mods.length} enabled` : "Optional";
+  $("mod-list").replaceChildren(...mods.map(modRow));
   show("mods-empty", mods.length === 0 && !!out.result);
-  if (!out.result) {
-    $("mods-error").textContent = errorText(out, "The mods could not be listed.");
-    show("mods-error");
-  }
+  const errors = out.result ? (out.result.errors || []).join("\n") : errorText(out, "Could not check the mods.");
+  $("mods-error").textContent = errors;
+  show("mods-error", !!errors);
+  busy(false);
 }
 
 function modRow(m) {
@@ -460,13 +526,12 @@ function modRow(m) {
   input.setAttribute("aria-label", `${name.textContent} on or off`);
   input.disabled = !folder;
   input.addEventListener("change", async () => {
-    input.disabled = true;
+    busy(true);
     try {
       const out = await invoke("toggle_mod", { folder, enabled: input.checked });
       if (!out.ok) throw errorText(out, "The mod could not be switched.");
     } catch (e) {
-      $("mods-error").textContent = String(e);
-      show("mods-error");
+      toast(String(e));
     }
     loadMods();
   });
@@ -488,13 +553,13 @@ async function loadKnownMods() {
     o.textContent = k.name;
     select.append(o);
   }
-  select.disabled = known.length === 0;
+  select.disabled = state.busy || known.length === 0;
 }
 
 async function addMod(kind) {
   const status = $("mod-add-status");
   const name = kind === "known" ? $("mod-known").value : null;
-  setModsEnabled(false);
+  busy(true);
   status.textContent = "Adding...";
   show(status);
   let out;
@@ -507,10 +572,10 @@ async function addMod(kind) {
   } catch (e) {
     out = { ok: false, error: { text: String(e) } };
   }
-  setModsEnabled(true);
-  if (out === null) { show(status, false); return; }
+  if (out === null) { show(status, false); busy(false); return; }
   state.lastLog = out.log_path || state.lastLog;
-  status.textContent = out.ok ? "Added." : errorText(out, "The mod could not be added.");
+  if (!out.ok) status.textContent = errorText(out, "The mod could not be added.");
+  else if (!out.result?.setup_script) show(status, false);
   loadMods();
 }
 
@@ -534,22 +599,23 @@ let update = null;
 async function checkUpdate() {
   try { update = await invoke("check_update"); } catch (e) { console.warn("update check:", e); return; }
   if (!update || !update.newer || update.skipped) return;
-  $("update-text").textContent = `ReStreet ${update.latest} is available (you have ${update.current}). Download it, then replace the app in Applications.`;
+  $("update-text").textContent = `ReStreet ${update.latest} is available (you have ${update.current}).`;
   show("update-banner");
 }
 
 // ------------------------------------------------------------------------------------------------
 
 function wire() {
-  $("check-again").addEventListener("click", () => runCheck(false));
+  $("check-again").addEventListener("click", () => runCheck(true));
   $("check-continue").addEventListener("click", afterCheck);
+  $("disc-path").addEventListener("input", () => { show("disc-error", false); updateStart(); });
+  $("disc-path").addEventListener("keydown", (e) => { if (e.key === "Enter") start(); });
   $("disc-choose").addEventListener("click", chooseDisc);
   $("setup-quit").addEventListener("click", quitJob);
   $("setup-resume").addEventListener("click", resumeJob);
-  $("setup-other-disc").addEventListener("click", () => { show("disc-error", false); screen("disc"); });
-  $("setup-home").addEventListener("click", goHome);
+  $("setup-other-disc").addEventListener("click", editDisc);
   $("setup-showlog").addEventListener("click", () => showLog());
-  $("play").addEventListener("click", play);
+  $("play").addEventListener("click", start);
   $("mods-refresh").addEventListener("click", loadMods);
   $("mods-folder").addEventListener("click", () => invoke("show_data_folder", { sub: "mods" }).catch((e) => toast(String(e))));
   $("mod-add-folder").addEventListener("click", () => addMod("folder"));

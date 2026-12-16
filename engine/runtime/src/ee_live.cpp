@@ -7,6 +7,7 @@ namespace ps2::ee::live {
 void start(const std::string &, const std::string &, const std::string &) {}
 void start(std::span<const std::uint8_t>, const std::string &, const std::string &) {}
 bool active() { return false; }
+bool cache_complete() { return false; }
 bool translate_missing(std::uint32_t) { return false; }
 void frame_tick() {}
 }  // namespace ps2::ee::live
@@ -1088,6 +1089,12 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
 }
 
 bool active() { return g && g->ready; }
+
+bool cache_complete() {
+    // Called on the emulation thread. active includes work queued and running,
+    // as well as libraries the emulation thread has yet to accept.
+    return active() && g->active.empty() && g->fast.empty() && g->failed.empty() && !g->bg_failures;
+}
 
 constexpr std::uint32_t kLoadedCap = 0x400000;   // the longest run of memory taken as a loaded program (loaded_run) or as the image of a segment
 

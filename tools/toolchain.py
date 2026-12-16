@@ -101,20 +101,36 @@ def tls():
     return context
 
 
-def download(url, sha256, to):
+def copy_archive(source, to, total, progress):
+    """Hash while copying. Even the compiler archive only needs one block in memory."""
+    h, done = hashlib.sha256(), 0
+    with open(to, "wb") as f:
+        while block := source.read(1 << 20):
+            f.write(block)
+            h.update(block)
+            done += len(block)
+            if progress: progress(done, total)
+    return h.hexdigest()
+
+
+def download(url, sha256, to, log=print, progress=None):
     by_hand = paths.DOWNLOADS / url.rsplit("/", 1)[1]
-    if by_hand.is_file() and hashlib.sha256(by_hand.read_bytes()).hexdigest() == sha256:
-        print(f"using the file you saved by hand: {by_hand}", flush=True); shutil.copyfile(by_hand, to); return
-    for attempt in range(5):  # release servers time out now and then
+    if by_hand.is_file():
+        log(f"Checking {by_hand.name}")
+        with by_hand.open("rb") as f:
+            if copy_archive(f, to, by_hand.stat().st_size, progress) == sha256: return
+        log(f"Checksum mismatch for {by_hand.name}. Downloading a fresh copy.")
+    for attempt in range(5):
         try:
-            print(f"downloading {url}", flush=True)
-            with urllib.request.urlopen(url, timeout=60, context=tls()) as r, open(to, "wb") as f: shutil.copyfileobj(r, f, 1 << 20)
+            log(f"Downloading {by_hand.name}")
+            with urllib.request.urlopen(url, timeout=60, context=tls()) as r:
+                got = copy_archive(r, to, int(r.headers.get("Content-Length") or 0), progress)
             break
         except OSError as e:
             if attempt == 4:
                 sys.exit(f"download failed: {url} ({e})\n  Save that file by hand into {paths.DOWNLOADS} and run this again.")
+            log(f"Download interrupted ({e}). Retrying in 5 seconds.")
             time.sleep(5)
-    got = hashlib.sha256(Path(to).read_bytes()).hexdigest()
     if got != sha256: Path(to).unlink(); sys.exit(f"{url}: wrong SHA-256 {got} (expected {sha256})")
 
 
@@ -250,7 +266,7 @@ def finish_zig(result):
         p.write_text(WRAPPER.format(name=name, tool=tool)); p.chmod(0o755)
 
 
-def finish_sdl2(work, result):
+def finish_sdl2(work, result, log, progress):
     """result/ has lib/ from the wheel; the headers come from the SDL release of the same version."""
     lib = result / "lib"; lib.mkdir()
     for p in list(result.iterdir()):
@@ -259,7 +275,8 @@ def finish_sdl2(work, result):
     (lib / "libSDL2.so").symlink_to("libSDL2-2.0.so.0")
     url, sha = SDL_HEADERS
     archive = work / url.rsplit("/", 1)[1]
-    download(url, sha, archive)
+    download(url, sha, archive, log, progress)
+    log("Unpacking SDL2 headers")
     with tarfile.open(archive) as t:
         top = f"SDL2-{SDL_VERSION}/include/"
         members = [m for m in t.getmembers() if m.name.startswith(top) and m.isfile()]
@@ -273,26 +290,27 @@ def finish_sdl2(work, result):
         f'if(PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)\n  set(PACKAGE_VERSION_EXACT TRUE)\nendif()\n')
 
 
-def fetch(name):
+def fetch(name, log=print, progress=None):
     if present(name): return
     url, sha256, inner, _ = PINS[name]
     THIRD.mkdir(parents=True, exist_ok=True)
     work = THIRD / f".{name}.new"; shutil.rmtree(work, ignore_errors=True); work.mkdir()
     archive = work / url.rsplit("/", 1)[1]
-    download(url, sha256, archive)
+    download(url, sha256, archive, log, progress)
+    log(f"Unpacking {name}")
     unpack(archive, work / "x")
     result = work / "result"
     shutil.move(str(work / "x" / inner) if inner else str(work / "x"), str(result))
-    if sys.platform != "win32" and name == "sdl2": finish_sdl2(work, result)
+    if sys.platform != "win32" and name == "sdl2": finish_sdl2(work, result, log, progress)
     dest = target(name); shutil.rmtree(dest, ignore_errors=True); dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(result), str(dest))
     if name == "zig": finish_zig(dest)
     shutil.rmtree(work)
-    print(f"{name} in {dest}", flush=True)
+    log(f"{name} installed")
 
 
-def fetch_all():
-    for name in PINS: fetch(name)
+def fetch_all(log=print, progress=None):
+    for name in PINS: fetch(name, log, progress)
 
 
 def sync_sdl_config():
