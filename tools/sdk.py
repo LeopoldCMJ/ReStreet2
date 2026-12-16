@@ -167,7 +167,7 @@ def list_(what, word):
             if word in line.lower(): print(line)
         return
     if what == "files":
-        for line in (play_layer() / "disc_manifest.tsv").read_text().splitlines():
+        for line in (play_layer() / "disc_manifest.tsv").read_text(encoding="utf-8").splitlines():
             f = line.split("\t")
             if f[0] == "FILE" and word in f[4].lower(): print(f"{int(f[3]):>10}  {f[4]}")
         return

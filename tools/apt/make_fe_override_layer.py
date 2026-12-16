@@ -111,7 +111,7 @@ def main(argv=None):
         for name in brand:
             edits.setdefault(name, None)
 
-    manifest = (orig / "disc_manifest.tsv").read_text().splitlines()
+    manifest = (orig / "disc_manifest.tsv").read_text(encoding="utf-8").splitlines()
     files = {l.split("\t")[4]: i for i, l in enumerate(manifest) if l.startswith("FILE")}
     fe_i, bh_i = files["DATA/APTANIMS/FE.VIV"], files["DATA/APTANIMS/FE.BH"]
     _, layer, start, size, _, fe_local = manifest[fe_i].split("\t")
@@ -187,7 +187,7 @@ def main(argv=None):
             else:
                 p[5] = str(orig / p[5])  # absolute: the original extracted file, untouched
         lines.append("\t".join(p))
-    (out / "disc_manifest.tsv").write_text("\n".join(lines) + "\n")
+    (out / "disc_manifest.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (out / "fe-table.patches").write_text(f"0 {FE_TABLE_SIZE_ADDR:x} 4 {len(buf):x}\n")
     moved = sum(1 for n, (o, off, _) in placed.items() if o != off)
     print(json.dumps({"edited": sorted(edits), "moved_members": moved, "fe_viv_bytes": len(buf), "room_bytes": room,
