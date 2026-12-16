@@ -1,0 +1,14 @@
+{
+  "name": "Harbour",
+  "version": "0.1.0",
+  "priority": 50,
+  "sdk": 2,
+  "requires": {
+    "engine": "0.1.0",
+    "sdk": "0.1.0"
+  },
+  "built_with": {
+    "sdk": "0.1.0"
+  },
+  "id": "harbour"
+}

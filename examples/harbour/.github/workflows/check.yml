@@ -1,0 +1,10 @@
+name: Validate Harbour
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: antpln/ReStreet2/.github/workflows/check-mod.yml@v0.1.0
+    with:
+      runtime: v0.1.0
+      source_package: true
