@@ -79,6 +79,13 @@ class ArchiveAudit(unittest.TestCase):
         with self.assertRaises(ValueError):
             package.audit_bundle(tree, tag, self.root)
 
+    def test_repository_runtime_files_pass(self):
+        names = subprocess.run(["git", "ls-files", "-z", "--", ".", ":(exclude)launcher", ":(exclude).github"],
+                               cwd=ROOT, capture_output=True, check=True).stdout.decode().split("\0")
+        for name in filter(None, names):
+            with self.subTest(path=name):
+                package.check_file(name, (ROOT / name).read_bytes())
+
     def test_rejects_unsafe_content(self):
         for path in ("../readme", "/game/hooks.inc", "tools\\a.py", "engine/.git/config.py",
                      "engine/Build/ok.cpp", "engine/generated/translated.cpp", "engine/unit_1af0.cpp",

@@ -126,7 +126,7 @@ class DevTools(unittest.TestCase):
         make = mock.Mock(return_value=({"body": b"data", "ssh": b"texture"}, {"n": 4}))
         self.assertEqual(cache.convert([b"a", b"b"], make), cache.convert([b"a", b"b"], make))
         make.assert_called_once()
-        next(cache.root.iterdir()).write_bytes(b"partial")
+        next(p for p in cache.root.iterdir() if p.name != mod_cache.STAMP).write_bytes(b"partial")
         cache.convert([b"a", b"b"], make)
         cache.convert([b"a", b"c"], make)
         self.assertEqual((cache.hits, cache.misses), (1, 3))
