@@ -10,7 +10,7 @@ Mods do not go in here: make a repository of your own and link it.
 
 ## Rules
 
-Read [docs/sdk.md](docs/sdk.md) first; it lists every way to change the game and how to prove it.
+Read [docs/sdk.md](docs/sdk.md) first. For mod development and automation, follow [the SDK workflow and JSON contract](docs/sdk-tools.md).
 
 - **Never add anything of the game** to Git: no disc files, dumps, generated C++, states, save cards, captures. `tests/test_sdk.py` checks what it can.
   Do not paste extracted art or long disassembly into issues, commits or docs. Addresses and short facts are fine.

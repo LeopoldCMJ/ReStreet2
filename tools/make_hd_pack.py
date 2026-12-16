@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a ReStreet texture replacement mod from a PS2_TEX_DUMP directory."""
 from __future__ import annotations
-import argparse, hashlib, json, os, tempfile
+import argparse, hashlib, json, os, re, tempfile
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -49,6 +49,34 @@ def unusable(src: Image.Image) -> str | None:
     chroma = a[..., :3] - a[..., :3].mean(axis=2, keepdims=True)
     steps = [np.abs(np.diff(chroma, axis=ax)).mean() for ax in (0, 1) if chroma.shape[ax] > 1]
     return "noise" if steps and np.mean(steps) > NOISE else None
+
+HD_NAME = re.compile(r"[0-9a-f]{16}-[24]x(?:-a)?\.png")
+
+
+def tidy(folder, *, apply=False, previous=None):
+    """Find obsolete HD outputs. A rebuild may move only names in its previous generation record."""
+    textures = folder / "textures"
+    sources = textures / "sources.json"
+    index = textures / "textures_index.tsv"
+    if any(p.is_symlink() for p in (textures, sources, index)) or not (sources.is_file() and index.is_file()):
+        raise ValueError("expected an HD pack with textures/sources.json and textures/textures_index.tsv")
+    current = json.loads(sources.read_text(encoding="utf-8"))
+    lines = index.read_text(encoding="utf-8-sig").splitlines()
+    rows = [line.split("\t") for line in lines if line.strip() and not line.startswith("#")]
+    if (not rows or not isinstance(current, dict)
+            or any(len(row) != 6 or not HD_NAME.fullmatch(row[5]) for row in rows)
+            or {row[5] for row in rows} != current.keys()):
+        raise ValueError("HD index and source record disagree. Finish rebuilding the pack first.")
+    stale = sorted(p.name for p in textures.iterdir()
+                   if HD_NAME.fullmatch(p.name) and p.name not in current
+                   and (previous is None or p.name in previous) and not p.is_symlink() and p.is_file())
+    backup = None
+    if apply and stale:
+        backup = Path(tempfile.mkdtemp(dir=folder, prefix=".unused-textures-"))
+        for name in stale:
+            (textures / name).rename(backup / name)
+    return {"files": stale, "backup": str(backup) if backup else None}
+
 
 def build(dump: Path, out: Path, scale=2, min_size=1, include=(), exclude=(), wrap=(), model=None):
     """dump: one directory or several; the first with a key wins. model: Real-ESRGAN weights, else Lanczos."""
@@ -112,7 +140,8 @@ def build(dump: Path, out: Path, scale=2, min_size=1, include=(), exclude=(), wr
     rows=[f"{k}\t{w}\t{h}\t0\t{(out/'textures'/name).stat().st_size}\t{name}" for k,w,h,name in rows]
     (out/"textures"/"textures_index.tsv").write_text(HEADER+"\n"+"\n".join(rows)+"\n",encoding="utf-8")
     (out/"mod.json").write_text(json.dumps({"name":"HD texture pack","version":"1.0","priority":100},indent=2)+"\n",encoding="utf-8")
-    return {"textures":len(rows),"unchanged":unchanged,"scale":scale,"skipped":skipped}
+    retired = tidy(out, apply=True, previous=made)
+    return {"textures":len(rows),"unchanged":unchanged,"scale":scale,"skipped":skipped,"backup":retired["backup"]}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument("dump",type=Path,nargs="+",help="dump or texture_catalog.py directories; the first with a key wins"); p.add_argument("out",type=Path)

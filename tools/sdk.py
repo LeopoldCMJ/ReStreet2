@@ -3,20 +3,27 @@
 
   ./restreet sdk new KIND NAME          a working mod to change: team, player, model, stadium, shirt, texture, rules, memory
                                         (written to ~/.local/share/restreet/mods/NAME; --into DIR for elsewhere)
-  ./restreet sdk check [MOD]            what is wrong, in words; nothing is started
+  ./restreet sdk check [MOD] [--json] [--target ID] [--installed]   validate packs and report compiled asset budgets; --installed: with the mods that are on
+  ./restreet sdk import player IN OUT   fit a skinned glTF/GLB to the game (--config JSON, --atlas PNG, --bones)
+  ./restreet sdk import stadium IN OUT  convert a scene (--center X Y Z, --scale, --rotate-y, --mirror-x)
+  ./restreet sdk preview IN --out PNG   offline stadium camera (--eye X Y Z, --target X Y Z, --fov)
+  ./restreet sdk tidy-textures MOD      list obsolete HD outputs (--apply moves them into a backup)
+  ./restreet sdk version                SDK and pack compatibility version (docs/sdk-tools.md)
+  ./restreet sdk versions [--remote]    list local or published runtime and SDK pairs
+  ./restreet sdk compatibility MOD [--target ID] [--json]   check declared requirements without a disc
   ./restreet sdk shot MOD --out DIR     plays a match without a window and writes pictures of it (--team NAME, --stadium NAME, --frames N)
   ./restreet sdk list players|teams|stadiums|tables|files|textures [WORD]
   ./restreet sdk show TABLE [ID]        rows of a game table as JSON
   ./restreet sdk find TEXT              where a name or number is in the tables
   ./restreet sdk picture MOD KEY        puts a picture of the game (KEY from `list textures`) into the mod, to repaint
   ./restreet sdk get FILE OUT           a file from your disc (do not share it)
-  ./restreet sdk pack MOD               a zip to share, after a check for game files
+  ./restreet sdk pack MOD [--source] [--release]    use distribution.json (--dry-run to inspect, --out ZIP)
   ./restreet sdk schema                 JSON Schema of content.json
   ./restreet sdk rig OUT.glb            the game's skeleton as a GLB armature, to model and weight a character on
 """
 from __future__ import annotations
 
-import argparse, hashlib, json, math, os, random, shutil, subprocess, sys, tempfile, zipfile
+import argparse, json, math, os, random, re, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,9 +35,11 @@ PLAY = paths.HOME / "layers" / "play"
 
 
 def play_layer() -> Path:
+    from contextlib import redirect_stdout
     import restreet_play
     if not (paths.DISC / "disc_manifest.tsv").is_file(): sys.exit("Run ./restreet setup GAME.iso first.")
-    return restreet_play.ensure_layer("play", paths.DISC, paths.HOME)
+    with redirect_stdout(sys.stderr):
+        return restreet_play.ensure_layer("play", paths.DISC, Path(os.environ.get("RESTREET_SDK_LAYER_DATA", paths.HOME)))
 
 
 def database():
@@ -76,35 +85,10 @@ def block_player(path):
 
 
 def yard(path):
-    """An original stadium: a floor with lines, walls, stands, goals."""
-    import glb
-    from PIL import Image, ImageDraw
-    rng = random.Random(1)
-    def grain(base, spread, size=64):
-        im = Image.new("RGBA", (size, size))
-        im.putdata([tuple(max(0, min(255, c + k)) for c in base) + (255,) for k in (rng.randrange(-spread, spread + 1) for _ in range(size * size))])
-        return im
-    s, X, Z = glb.Scene(), 16.83, 9.35
-    brick = grain((150, 84, 62), 14); d = ImageDraw.Draw(brick)
-    for row in range(8):
-        d.line((0, row * 8, 63, row * 8), fill=(96, 88, 80, 255))
-        for k in range(4): d.line((k * 16 + (row % 2) * 8, row * 8, k * 16 + (row % 2) * 8, row * 8 + 7), fill=(96, 88, 80, 255))
-    s.material("floor", grain((88, 92, 100), 9)).material("line", Image.new("RGBA", (16, 16), (236, 236, 230, 255))).material("brick", brick)
-    s.material("step", grain((128, 124, 118), 8)).material("post", Image.new("RGBA", (16, 16), (225, 225, 228, 255)))
-    for i in range(-5, 5):  # several pieces, so that the light of near and far can differ
-        for k in range(-3, 3):
-            x0, x1, z0, z1 = i * 4.0, i * 4.0 + 4, k * 4.0, k * 4.0 + 4
-            s.quad("floor", (x0, 0, z1), (x1, 0, z1), (x1, 0, z0), (x0, 0, z0), (3, 3), .95)
-    def stripe(x0, z0, x1, z1): s.quad("line", (x0, .01, z1), (x1, .01, z1), (x1, .01, z0), (x0, .01, z0))
-    stripe(-.06, -Z, .06, Z); stripe(-X, -Z, X, -Z + .12); stripe(-X, Z - .12, X, Z); stripe(-X, -Z, -X + .12, Z); stripe(X - .12, -Z, X, Z)
-    for side in (-1, 1):
-        s.box("brick", (-22, 0, min(side * 10.2, side * 10.8)), (22, 2.6, max(side * 10.2, side * 10.8)), 1.5)
-        s.box("brick", (min(side * 20.2, side * 20.8), 0, -10.8), (max(side * 20.2, side * 20.8), 2.6, 10.8), 1.5)
-        for n in range(4): s.box("step", (-22, 0, min(side * (11 + n * 1.4), side * (12.4 + n * 1.4))), (22, 2.8 + n * .7, max(side * (11 + n * 1.4), side * (12.4 + n * 1.4))), 2)
-        gx = side * X
-        for z in (-2.58, 2.58): s.box("post", (gx - .05, 0, z - .05), (gx + .05, 1.37, z + .05))
-        s.box("post", (gx - .05, 1.32, -2.63), (gx + .05, 1.42, 2.63))
-    s.save(path)
+    """Write an editable Python build script alongside the starter stadium."""
+    import sdk_yard
+    shutil.copyfile(sdk_yard.__file__, path.parent.parent / "make.py")
+    sdk_yard.build(path)
 
 
 def new(kind, name, into):
@@ -130,9 +114,11 @@ def new(kind, name, into):
         content["teams"] = {f"{key}_team": {"like": "England", "name": title.upper()[:16] + " XI", "rating": 80, "players": [key, "RONALDO", "FERDINAND", "DIDA", "VIEIRA"]}}
     elif kind == "stadium":
         (at / "models").mkdir(); yard(at / "models/stadium.glb")
-        content["stadiums"] = {key: {"like": "westway", "name": title.upper()[:24], "country": "RESTREET", "model": "models/stadium.glb"}}
+        content["stadiums"] = {key: {"like": "westway", "name": title.upper()[:24], "country": "RESTREET", "model": "models/stadium.glb", "preview": "preview.png"}}
     elif kind == "shirt":
+        import sdk_pack
         subprocess.run([sys.executable, str(Path(__file__).with_name("mod_content.py")), str(at / "shirt.png"), "--layer", str(play_layer())], check=True)
+        sdk_pack.mark_original(at, at / "shirt.png")
         content["players"] = {key: {**player("BECKHAM", title.upper()[:20], 10, "forward"), "shirt": "shirt.png"}}
         content["teams"] = {f"{key}_team": {"like": "England", "name": title.upper()[:16] + " XI", "rating": 80, "players": [key, "RONALDO", "FERDINAND", "DIDA", "VIEIRA"]}}
         print("shirt.png is the game's own art to paint over: share it only after it has become your own picture.")
@@ -145,9 +131,27 @@ def new(kind, name, into):
     elif kind == "memory":
         content["memory"] = []
         print('Entries: {"address": "0x4c1234", "bytes": 4, "value": 1.5, "why": "..."} (docs/sdk.md, Memory)')
-    (at / "mod.json").write_text(json.dumps({"name": title, "version": "0.1", "priority": 50}, indent=2) + "\n")
+    import versions, mod_releases
+    components = versions.components()
+    meta = {"name": title, "version": "0.1.0", "priority": 50, "sdk": versions.format_version("mod"),
+            "requires": {part: components[part] for part in ("engine", "sdk")},
+            "built_with": {"sdk": components["sdk"]}}
+    if mod_releases.valid_id(name.lower()):
+        meta["id"] = name.lower()
+    else:
+        print("Choose a portable lowercase id in mod.json before publishing.", file=sys.stderr)
+    (at / "mod.json").write_text(json.dumps(meta, indent=2) + "\n")
     if content: (at / "content.json").write_text(json.dumps(content, indent=2) + "\n")
     (at / "README.md").write_text(f"# {title}\n\nA mod for ReStreet 2.\n")
+    # Disc-derived starter art is local until explicitly reviewed.
+    ready = sorted(p.relative_to(at).as_posix() for p in at.rglob("*") if p.is_file())
+    distribution = {"source": ["mod.json", "content.json", "README.md"]}
+    if kind == "stadium":
+        distribution["source"].append("make.py")
+        ready.remove("make.py")
+    if kind not in ("shirt", "texture"):
+        distribution["ready"] = ready
+    (at / "distribution.json").write_text(json.dumps(distribution, indent=2) + "\n")
     print(at)
 
 
@@ -225,6 +229,8 @@ def picture(mod, key):
     to = mod_folder(mod) / "textures"; to.mkdir(exist_ok=True)
     im = Image.open(index.parent / rel); name = f"{k}-2x{'-a' if rel.endswith('-a.png') else ''}.png"
     im.resize((im.width * 2, im.height * 2), Image.LANCZOS).save(to / name)
+    import sdk_pack
+    sdk_pack.mark_original(to.parent, to / name)
     tsv = to / "textures_index.tsv"
     rows = tsv.read_text().splitlines() if tsv.is_file() else ["# key_hex\twidth\theight\tmtime_ns\tsize_bytes\trel_path"]
     tsv.write_text("\n".join([r for r in rows if not r.startswith(k)] + [f"{k}\t{w}\t{h}\t0\t0\t{name}"]) + "\n")
@@ -238,90 +244,233 @@ def mod_folder(mod):
     return (p if p.is_dir() else MODS / mod).resolve()
 
 
-def check(mod):
+def check(mod, as_json=False, strict=False, installed=False):
+    """installed: the pack together with the mods turned on in DATA/mods (an installed copy of the same folder name or mod is left
+    out), with the ids they keep: what a player who adds it would get (docs/sdk.md, How mods stay apart)."""
+    import data_layout, restreet_mods
     target = mod_folder(mod) if mod else MODS
-    if not target.is_dir(): sys.exit(f"no folder {target}")
-    return subprocess.run([sys.executable, str(Path(__file__).with_name("restreet_mods.py")), str(target), "--check", "--base-layer", str(play_layer())]).returncode
+    metrics = {}
+    selected = [target] if mod and (target / "mod.json").is_file() else None
+    record = None
+    if installed:
+        if not selected:
+            raise SystemExit("check --installed needs a pack folder")
+        mine = restreet_mods.identity(target.name, data_layout.read_json(target / "mod.json") or {})
+        others = [MODS / f for f in restreet_mods.enabled(MODS, paths.HOME / "mods.list")
+                  if (MODS / f).resolve() != target and f != target.name
+                  and restreet_mods.identity(f, data_layout.read_json(MODS / f / "mod.json") or {}) != mine]
+        selected, record = others + selected, data_layout.recorded_ids(paths.HOME)
+    report = restreet_mods.check(target, play_layer(), selected=selected, metrics=metrics, standalone=bool(selected) and not installed, record=record)
+    if mod and not report["packs"] and not report["errors"]:
+        report["errors"].append(f"{target}: no mod.json or packs found")
+    if as_json:
+        print(json.dumps(dict(report, metrics=metrics)))
+    else:
+        for p in report["packs"]:
+            print(f"{p['folder']}  {p['players']} players, {p['teams']} teams, {p['stadiums']} stadiums, {p['textures']} textures, {p['files']} files")
+        for key, v in metrics.get("stadiums", {}).items():
+            print(f"  {key}  {v['triangles']} triangles, {v['pictures']} pictures ({v['texture_bytes']} B), "
+                  f"{v['archive_bytes']}/{v['base_bytes']} B vs {v['base']}, {len(v['movers'])} movers")
+        for key, v in metrics.get("players", {}).items():
+            print(f"  {key}  {v['triangles']} triangles, {v['bones']}/14 bones, {v['weightings']}/30 weightings")
+        for key, v in metrics.get("teams", {}).items():
+            print(f"  {key}  {len(v['squad'])} squad members, {v['custom_bodies']} custom bodies")
+        for label in ("warnings", "errors"):
+            for message in report[label]:
+                print(f"{label[:-1]}  {message}")
+        print(f"{len(report['packs'])} packs, {len(report['errors'])} errors, {len(report['warnings'])} warnings")
+    return int(bool(report["errors"] or strict and report["warnings"]))
 
 
-def pack(mod):
-    """A zip, unless a file of the mod is a file of the game."""
+def pack(mod, source=False, dry_run=False, output=None, **options):
+    import sdk_pack
     folder = mod_folder(mod)
-    if check(folder): return 1
-    own = {}
-    for p in folder.rglob("*"):
-        if p.is_file() and not any(x.startswith(".") or x == "__pycache__" for x in p.relative_to(folder).parts): own[p.relative_to(folder)] = p
-    sizes = {p.stat().st_size for p in own.values()}
-    game = {hashlib.sha256(p.read_bytes()).hexdigest(): p for p in (paths.DISC / "layer0").rglob("*") if p.is_file() and p.stat().st_size in sizes}
-    catalog = paths.HOME / "texture-catalog"
-    from PIL import Image
-    pictures = {hashlib.sha256(Image.open(p).convert("RGBA").tobytes()).hexdigest() for p in catalog.glob("*.png")} if catalog.is_dir() else set()
-    bad = []
-    for rel, p in own.items():
-        if hashlib.sha256(p.read_bytes()).hexdigest() in game: bad.append(f"{rel}: a file of the game")
-        if p.suffix.lower() == ".png" and hashlib.sha256(Image.open(p).convert("RGBA").tobytes()).hexdigest() in pictures: bad.append(f"{rel}: an unchanged picture of the game")
-        if p.suffix.lower() in (".big", ".viv", ".ssh", ".ord", ".orl", ".bh"): bad.append(f"{rel}: a game archive or model; share what makes it instead")
-    if bad:
-        print("Not packed:\n  " + "\n  ".join(bad)); return 1
-    out = Path(f"{folder.name}.zip")
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for rel, p in sorted(own.items()): z.write(p, f"{folder.name}/{rel}")
-    print(out)
+    result = sdk_pack.pack(folder, mode="source" if source else "ready",
+                           dry_run=dry_run, output=output, base=None if source else play_layer(), **options)
+    print(json.dumps(result))
+    return 0
+
+
+def author(a):
+    if a.cmd == "import" and a.asset == "player":
+        import sdk_player
+        config = json.loads(a.config.read_text(encoding="utf-8-sig")) if a.config else {}
+        if a.bones:
+            print(json.dumps({"bones": sdk_player.Character(a.input, config).report()}, indent=2))
+            return 0
+    if not a.out:
+        raise ValueError("provide an output GLB path")
+    outputs = [a.out] + ([a.atlas] if getattr(a, "atlas", None) else [])
+    if len({p.resolve() for p in [a.input, *outputs]}) != 1 + len(outputs):
+        raise ValueError("choose different input, output and atlas paths")
+    if a.cmd == "import" and a.out.suffix.lower() != ".glb":
+        raise ValueError("the output model needs a .glb extension")
+    for path in outputs:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if a.cmd == "import" and a.asset == "player":
+        result = sdk_player.fit(a.input, a.out, config, atlas=a.atlas)
+    else:
+        import sdk_stadium
+        if a.cmd == "preview":
+            scene = sdk_stadium.load(a.input)
+            sdk_stadium.preview(scene, a.eye, a.target, fov=a.fov).save(a.out)
+        else:
+            scene = sdk_stadium.load(a.input, scale=a.scale, rotate_y=a.rotate_y, center=a.center,
+                                     mirror_x=a.mirror_x, max_side=a.max_side, drop=a.drop)
+            scene.save(a.out)
+        result = dict(scene.stats(), output=str(a.out))
+    print(json.dumps(result))
     return 0
 
 
 # --- shot ---
 
-def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extra_env=()):
+def route(added, team, scenario, *, venue_steps=None):
+    """The normal fresh-card route, or a reproducible user-provided absolute button script."""
+    if team and team not in added:
+        raise ValueError(f"{team} is not a team of these mods ({', '.join(added)})")
+    if scenario:
+        if team:
+            raise ValueError("the scenario supplies team selection, omit --team")
+        plan = json.loads(Path(scenario).read_text(encoding="utf-8-sig"))
+        if (not isinstance(plan, dict) or set(plan) - {"skip_intro"} != {"press", "start"}
+                or type(plan.get("skip_intro", False)) is not bool):
+            raise ValueError("scenario expects press, start and optional boolean skip_intro")
+        presses, start = plan["press"], plan["start"]
+        if type(start) is not int or start < 1 or not isinstance(presses, list) or any(
+                not isinstance(p, str) or not re.fullmatch(r"\d+:[a-zA-Z0-9_.]+:[1-9]\d*", p) for p in presses):
+            raise ValueError("scenario needs a positive start frame and press list of FRAME:BUTTON:LENGTH")
+        return presses, start, [], plan.get("skip_intro", False)
+    presses = ["1000:start:12", "1400:cross:12", "1800:cross:12"]
+    if venue_steps is None:
+        presses += ["2200:cross:12", "2700:cross:12"]
+        f = 3100
+    else:
+        # Game Modes > Friendly > Pick Sides
+        presses += ["2100:down:12", "2200:cross:12", "2600:cross:12", "3000:cross:12"]
+        f = 3400
+    if team:
+        for _ in range(2 + len(added) - added.index(team)):
+            presses.append(f"{f}:left:8")
+            f += 40
+    f += 60
+    if venue_steps is not None:
+        # Teams, starting fours, venue, rules.
+        presses += [f"{f + i * 400}:cross:12" for i in range(4)]
+        menu = [f - 80, f + 600, f + 1000]
+        f += 1600
+        for _ in range(venue_steps):
+            presses.append(f"{f}:right:12")
+            f += 80
+        f += 180
+        presses += [f"{f}:cross:12", f"{f + 400}:cross:12", f"{f + 800}:cross:12"]
+        return presses, f + 1300, [*menu, f - 40, f + 300], True
+    presses += [f"{f}:cross:20", f"{f + 500}:cross:20", f"{f + 1000}:cross:20"]
+    return presses, f + 1300, [f - 80, f + 400, f + 900], True
+
+
+def evidence(log, end, stadium=None, sector=None, picker=False):
+    """Check the final game mode, completion and the actual stadium archive read."""
+    mode = re.findall(r"\[peek\] 00537C90: ([0-9A-F]{8})", log)
+    picked = re.findall(r"\[venue\] \w+: (?:pack )?venue (\d+) (?:chosen|stored)", log)
+    proof = {"match": bool(mode and mode[-1] == "00000001"),
+             "complete": bool(re.search(rf"stopped after {end} frames, .*frame limit reached", log))}
+    if stadium:
+        proof["archive_read"] = any(int(first) <= sector < int(first) + int(n)
+                                     for first, n in re.findall(r"\[discread\] frame \d+ sector (\d+) count (\d+)", log))
+        if picker:
+            proof["venue_selected"] = bool(picked and int(picked[-1]) == stadium["id"])
+    return proof
+
+
+def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extra_env=(), scenario=None, picker=False):
     """Merge the mods, start the game without a window, press through to a match, write PNG pictures (renderer gpu: the card path)."""
     import restreet_mods, restreet_play
     from PIL import Image
+    if frames <= 0 or every <= 0:
+        raise ValueError("--frames and --every must be positive")
+    if picker and not stadium:
+        raise ValueError("--picker requires --stadium")
+    if any(not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", kv) for kv in extra_env):
+        raise ValueError("--env expects NAME=VALUE")
     base, out = play_layer(), Path(out).resolve()
-    if not paths.EXE.is_file(): sys.exit("Run ./restreet setup GAME.iso first.")
+    if not paths.EXE.is_file():
+        raise ValueError("Run ./restreet setup GAME.iso first.")
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=paths.HOME) as tmp:
-        tmp = Path(tmp); (tmp / "mods").mkdir()
-        for m in mods: shutil.copytree(mod_folder(m), tmp / "mods" / mod_folder(m).name)
-        have = [n for m in (tmp / "mods").iterdir() if (m / "content.json").is_file() for n in json.loads((m / "content.json").read_text()).get("stadiums", {})]
-        if stadium and stadium not in have: sys.exit(f"{stadium} is not a stadium of these mods ({', '.join(have)})")
-        added = [n for m in sorted((tmp / "mods").iterdir()) for n in (json.loads((m / "content.json").read_text()).get("teams", {}) if (m / "content.json").is_file() else {})]
-        report = restreet_mods.build(base, tmp / "mods", tmp / "layer", only_stadium=stadium) if mods else {}
+        tmp = Path(tmp)
+        selected = [mod_folder(m) for m in mods]
+        metrics = {}
+        report = restreet_mods.build(base, MODS, tmp / "layer", selected=selected, metrics=metrics,
+                                     only_stadium=None if picker else stadium) if mods else {}
         for warning in report.get("warnings", []):
             print(f"warning  {warning}", file=sys.stderr)
         layer = tmp / "layer" if mods else base
-        presses, f = ["4200:start:30", "4600:cross:30", "5000:cross:30", "5400:cross:30", "5900:cross:20"], 6300
-        if team:
-            if team not in added: sys.exit(f"{team} is not a team of these mods ({', '.join(added)})")
-            for _ in range(2 + len(added) - added.index(team)):  # the list starts at Brazil, the third; added teams are the last ones
-                presses.append(f"{f}:left:8"); f += 40
-        f += 60; presses.append(f"{f}:cross:20")
-        presses += [f"{f + 500}:cross:20", f"{f + 1000}:cross:20"]
-        start = f + 1300
+        added = list(metrics.get("teams", {}))
+        venue = metrics.get("stadiums", {}).get(stadium)
+        if stadium and venue is None:
+            raise ValueError(f"{stadium} is not a stadium of these mods")
+        sector = None
+        if venue:
+            _, rows = restreet_mods.base_rows(layer)
+            sector = int(rows[f"data/stadium/custom{venue['archive']}.big"][1][2])
+        steps = None
+        if picker and not scenario:
+            import disc_layer, game_db
+            db = game_db.GameDB(disc_layer.Layer(layer))
+            free = sorted((r[18], r[1]) for r in db.table("xdbvenues").rows
+                          if r[15] and not db.get("xdbvenues", r, "price"))
+            ids = [key for _, key in free]
+            if venue["id"] not in ids:
+                raise ValueError(f"{stadium} is locked on a fresh card. Omit --picker to force its archive.")
+            steps = ids.index(venue["id"])
+        presses, start, menu, skip_intro = route(added, team, scenario, venue_steps=steps)
         (tmp / "game").mkdir(); (tmp / "frames").mkdir()
         cmd = [str(paths.EXE), str(next(paths.DISC.rglob("SLES_537.97"))), "--disc", str(layer), "--patches", str(base / "fe-table.patches"), "--memcard", str(tmp / "card.ps2"),
                "--game-dir", str(tmp / "game"), "--no-record", "--frames", str(start + frames), "--frames-dir", str(tmp / "frames"), "--frame-every", "1000000"]
         if (layer / "layer.patches").is_file(): cmd += ["--patches", str(layer / "layer.patches")]
         for p in presses: cmd += ["--press", p]
-        shots = [f - 80, *range(start, start + frames, every)]
+        shots = sorted({*menu, *range(start, start + frames, every), start + frames - 1})
         for s in shots: cmd += ["--frame-at", str(s)]
         for d in ("ee-live", "vu-live"): (paths.HOME / "live" / d).mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PS2_", "FS2_"))}
         env.update(restreet_play.RUNTIME_ENV, PS2_SCALE="2", PS2_SCENE="3", PS2_EE_LIVE=str(paths.HOME / "live/ee-live"), PS2_VU_LIVE=str(paths.HOME / "live/vu-live"))
         if renderer == "gpu": env.update(restreet_play.GPU_RENDERER_ENV)
         if report.get("texture_overrides"): env["PS2_TEX_OVERRIDE_DIR"] = str(layer / "textures")
+        if skip_intro:
+            env["PS2_SKIP_INTRO"] = "1"
         env.update(kv.split("=", 1) for kv in extra_env)  # --env NAME=VALUE: measuring switches of the engine
-        with (out / "game.log").open("w") as log: code = subprocess.run(cmd, env=env, cwd=paths.EXE.parent, stdout=log, stderr=log, timeout=900).returncode
+        env["PS2_PEEK"] = "537c90,4"
+        if venue:
+            env.update(PS2_VENUE_LOG="1", PS2_TRACE_DISCREAD="1")
+        plan = {"press": presses, "start": start, "skip_intro": env.get("PS2_SKIP_INTRO") == "1"}
+        (out / "scenario.json").write_text(json.dumps(plan, indent=2) + "\n")
+        with (out / "game.log").open("w") as log:
+            try:
+                code = subprocess.run(cmd, env=env, cwd=paths.EXE.parent, stdout=log, stderr=log, timeout=900).returncode
+            except subprocess.TimeoutExpired:
+                code = 124
+        proof = evidence((out / "game.log").read_text(errors="replace"), start + frames, venue, sector, picker)
         made = []
         for p in sorted((tmp / "frames").glob("*.ppm")):
             Image.open(p).save(out / (p.stem + ".png")); made.append(p.stem + ".png")
-        sheet = [Image.open(out / m).resize((480, 360)) for m in made[:12]]
+        proof["last_picture"] = f"frame_{start + frames - 1:05d}.png" in made
+        sheet = [Image.open(out / m).resize((480, 360)) for m in (made if len(made) <= 12 else made[:11]+made[-1:])]
         if sheet:
             im = Image.new("RGB", (480 * min(4, len(sheet)), 360 * ((len(sheet) + 3) // 4)))
             for i, s in enumerate(sheet): im.paste(s, (i % 4 * 480, i // 4 * 360))
             im.save(out / "sheet.png")
-        if keep: shutil.copytree(tmp / "layer", out / "layer", dirs_exist_ok=True)
-    print(json.dumps({"exit": code, "pictures": made, "sheet": str(out / "sheet.png"), "log": str(out / "game.log"), "teams": added}))
-    return 0 if code == 0 and made else 1
+        if keep:
+            dest = out / "layer"
+            shutil.copytree(layer, dest, dirs_exist_ok=True)
+            manifest = dest / "disc_manifest.tsv"
+            manifest.write_text(manifest.read_text().replace(str(layer), str(dest)))
+    ok = code == 0 and all(proof.values())
+    result = {"exit": code, "ok": ok, "proof": proof, "pictures": made, "sheet": str(out / "sheet.png") if made else None,
+              "log": str(out / "game.log"), "teams": added, "stadium": stadium, "picker": picker}
+    (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result))
+    return 0 if ok else 1
 
 
 def schema():
@@ -329,22 +478,23 @@ def schema():
     who = {"type": ["string", "integer"], "description": "last name, FIRST LAST, or id; a player of a mod by its key"}
     stat = {"type": "integer", "minimum": 0, "maximum": 99}
     print(json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "title": "ReStreet 2 content.json", "type": "object", "additionalProperties": False, "properties": {
-        "players": {"type": "object", "additionalProperties": {"type": "object", "required": ["like"], "additionalProperties": False, "properties": {
-            "like": who, "last_name": text, "first_name": text, "number": {"type": "integer", "minimum": 1, "maximum": 99}, "height": {"type": "integer", "minimum": 48, "maximum": 120},
+        "players": {"type": "object", "additionalProperties": {"type": "object", "required": ["like"], "not": {"required": ["model", "shirt"]}, "additionalProperties": False, "properties": {
+            "like": who, "last_name": text, "first_name": text, "number": {"type": "integer", "minimum": 1, "maximum": 99}, "height": {"type": "integer", "minimum": 30, "maximum": 120},
             "position": {"enum": ["goalkeeper", "defender", "midfielder", "forward"]}, "model": {"type": "string"}, "shirt": {"type": "string"},
             "stats": {"type": "object", "additionalProperties": False, "properties": {s: stat for s in ("pace", "shooting", "skill", "defence", "strength")}},
             "stat_columns": free, "look_columns": free}}},
         "teams": {"type": "object", "additionalProperties": {"type": "object", "required": ["like", "players"], "additionalProperties": False, "properties": {
-            "like": who, "name": text, "rating": stat, "players": {"type": "array", "minItems": 5, "maxItems": 5, "items": who, "description": "the fourth keeps goal"},
+            "like": who, "name": text, "rating": {**stat, "minimum": 1}, "bench": {"type": "array", "items": who}, "players": {"type": "array", "minItems": 5, "maxItems": 5, "items": who, "description": "the fourth keeps goal"},
             "flag": {"type": "string"}, "columns": free}}},
-        "stadiums": {"type": "object", "additionalProperties": {"type": "object", "required": ["model"], "additionalProperties": False, "properties": {
-            "like": {"type": "string"}, "replaces": {"type": "string"}, "name": {"type": "string", "maxLength": 24}, "country": {"type": "string", "maxLength": 24},
+        "stadiums": {"type": "object", "additionalProperties": {"type": "object", "required": ["model"], "oneOf": [{"required": ["like"]}, {"required": ["replaces"]}], "additionalProperties": False, "properties": {
+            "like": {"type": "string"}, "replaces": {"type": "string"}, "name": {"type": "string", "minLength": 1, "maxLength": 24}, "country": {"type": "string", "minLength": 1, "maxLength": 24},
             "model": {"type": "string"}, "files": {"type": "object", "additionalProperties": {"type": "string"}}, "columns": free,
+            "preview": {"type": "string", "description": "picture for the venue picker (cut to 256x256)"},
             "movers": {"type": "object", "description": "scene parts that travel: GLB nodes named mover:NAME, modelled at the first point; at most the frame's moving zones (Westway 3)",
                        "additionalProperties": {"type": "object", "required": ["path", "speed"], "additionalProperties": False, "properties": {
                 "path": {"type": "array", "minItems": 2, "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "description": "points in metres, the GLB's axes"},
                 "speed": {"type": "number", "exclusiveMinimum": 0, "description": "metres per second"},
-                "wait": {"type": ["number", "array"], "items": {"type": "number", "minimum": 0}, "description": "seconds at each point"}}}}}}},
+                "wait": {"type": ["number", "array"], "minimum": 0, "minItems": 2, "items": {"type": "number", "minimum": 0}, "description": "seconds at each point"}}}}}}},
         "tables": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": free}},
         "memory": {"type": "array", "items": {"type": "object", "required": ["address", "value"], "additionalProperties": False, "properties": {
             "address": {"type": ["string", "integer"]}, "bytes": {"enum": [1, 2, 4]}, "value": {"type": "number"}, "why": {"type": "string"}}}}}}, indent=1))
@@ -354,9 +504,49 @@ def main(argv=None):
     if not (argv or sys.argv[1:]): print(__doc__); return 0
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("new"); p.add_argument("kind", choices=KINDS); p.add_argument("name"); p.add_argument("--into", type=Path)
-    p = sub.add_parser("check"); p.add_argument("mod", nargs="?")
+    p = sub.add_parser("check")
+    p.add_argument("mod", nargs="?")
+    p.add_argument("--json", action="store_true", help="machine-readable diagnostics and metrics")
+    p.add_argument("--strict", action="store_true", help="also fail on warnings")
+    p.add_argument("--target", help="use this exact release tag or main-<full SHA> without activating it")
+    p.add_argument("--installed", action="store_true", help="check the pack together with the installed mods that are on: overlaps, ids")
+    sub.add_parser("version").add_argument("--json", action="store_true", help="JSON is the default")
+    p = sub.add_parser("versions")
+    p.add_argument("--json", action="store_true", help="JSON is the default")
+    p.add_argument("--remote", action="store_true", help="include published releases and main from GitHub")
+    p = sub.add_parser("compatibility")
+    p.add_argument("mod")
+    p.add_argument("--target", help="compare against a tag or main-<full SHA>")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("tidy-textures", help="find unindexed, generated HD pictures")
+    p.add_argument("mod")
+    p.add_argument("--apply", action="store_true", help="move listed files to a new backup beside textures/")
+    imports = sub.add_parser("import").add_subparsers(dest="asset", required=True)
+    p = imports.add_parser("player", help="fit an upright rigged GLB or glTF")
+    p.add_argument("input", type=Path)
+    p.add_argument("out", type=Path, nargs="?", help="output GLB, required unless --bones")
+    p.add_argument("--config", type=Path, help="JSON with bones, real_height, metres_per_unit, rotate_y, atlas_boost")
+    p.add_argument("--bones", action="store_true", help="only print the inferred bone map")
+    p.add_argument("--atlas", type=Path, help="also save the 256x256 atlas as a PNG")
+    p = imports.add_parser("stadium", help="convert GLB or glTF geometry and materials")
+    p.add_argument("input", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--center", nargs=3, type=float, default=(0, 0, 0), help="point to put at the pitch centre before scaling")
+    p.add_argument("--scale", type=float, default=1, help="metres per source unit")
+    p.add_argument("--rotate-y", type=float, default=0, help="degrees around +y")
+    p.add_argument("--max-side", type=int, default=1024, help="texture size cap in pixels")
+    p.add_argument("--mirror-x", action="store_true", help="mirror x and reverse winding on export")
+    p.add_argument("--drop", action="append", default=[], help="omit this material name (repeatable)")
+    p = sub.add_parser("preview")
+    p.add_argument("input", type=Path, help="stadium GLB or glTF")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--eye", type=float, nargs=3, default=(10, 6, 8))
+    p.add_argument("--target", type=float, nargs=3, default=(0, 1, 0))
+    p.add_argument("--fov", type=float, default=60, help="vertical field of view, degrees")
     p = sub.add_parser("shot"); p.add_argument("mods", nargs="*"); p.add_argument("--out", required=True); p.add_argument("--team"); p.add_argument("--stadium")
     p.add_argument("--frames", type=int, default=600); p.add_argument("--every", type=int, default=100); p.add_argument("--keep-layer", action="store_true")
+    p.add_argument("--scenario", type=Path, help="replay a shot scenario.json instead of the default menu script")
+    p.add_argument("--picker", action="store_true", help="select --stadium through Friendly and verify its id")
     p.add_argument("--renderer", choices=("classic", "gpu"), default="classic")
     p.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="an engine switch for this run (repeatable)")
     p = sub.add_parser("list"); p.add_argument("what", choices=("players", "teams", "stadiums", "tables", "files", "textures")); p.add_argument("word", nargs="?")
@@ -364,24 +554,63 @@ def main(argv=None):
     p = sub.add_parser("find"); p.add_argument("text")
     p = sub.add_parser("get"); p.add_argument("file"); p.add_argument("out")
     p = sub.add_parser("picture"); p.add_argument("mod"); p.add_argument("key")
-    p = sub.add_parser("pack"); p.add_argument("mod")
+    p = sub.add_parser("pack")
+    p.add_argument("mod")
+    p.add_argument("--source", action="store_true", help="text sources only, no game setup required")
+    p.add_argument("--release", action="store_true", help="produce ZIP, checksum and restreet-mod.json")
+    p.add_argument("--tag", help="release tag, default v<mod version>")
+    p.add_argument("--commit", help="full release commit SHA, default mod repository HEAD")
+    p.add_argument("--manual-setup", action="store_true", help="install disabled until local preparation is complete")
+    p.add_argument("--dry-run", action="store_true", help="check the exact selection without creating a ZIP")
+    p.add_argument("--out", type=Path)
     sub.add_parser("schema")
     p = sub.add_parser("rig"); p.add_argument("out", type=Path)
     a = ap.parse_args(argv)
+    if a.cmd in ("version", "versions", "compatibility") or a.cmd == "check" and a.target:
+        import sdk_release, runtimes
+        try:
+            if a.cmd == "version":
+                print(json.dumps(sdk_release.current()))
+            elif a.cmd == "versions":
+                print(json.dumps(sdk_release.available(a.remote)))
+            elif a.cmd == "compatibility":
+                result = sdk_release.compatibility(mod_folder(a.mod), a.target)
+                print(json.dumps(result) if a.json else f"{result['mod']} — {result['status']}: {result['why']}")
+                return int(result["status"] == "incompatible")
+            else:
+                if not a.mod:
+                    ap.error("check --target requires a mod folder")
+                return sdk_release.check_target(mod_folder(a.mod), a.target, a.strict, a.json)
+        except runtimes.Refused as exc:
+            raise ValueError(str(exc)) from exc
+        return 0
+    if a.cmd in ("import", "preview"):
+        return author(a)
+    if a.cmd == "tidy-textures":
+        import make_hd_pack
+        print(json.dumps(make_hd_pack.tidy(mod_folder(a.mod), apply=a.apply)))
+        return 0
     if a.cmd == "rig":
         import rig
         rig.template(a.out, rig.load()); print(a.out); return 0
     if a.cmd == "new": return new(a.kind, a.name, a.into)
-    if a.cmd == "check": return check(a.mod)
-    if a.cmd == "shot": return shot(a.mods, a.out, a.team, a.stadium, a.frames, a.every, a.keep_layer, a.renderer, a.env)
+    if a.cmd == "check": return check(a.mod, a.json, a.strict, a.installed)
+    if a.cmd == "shot": return shot(a.mods, a.out, a.team, a.stadium, a.frames, a.every, a.keep_layer, a.renderer, a.env, a.scenario, a.picker)
     if a.cmd == "list": return list_(a.what, a.word)
     if a.cmd == "show": return show(a.table, a.id)
     if a.cmd == "find": return find(a.text)
     if a.cmd == "get": return get(a.file, a.out)
     if a.cmd == "picture": return picture(a.mod, a.key)
-    if a.cmd == "pack": return pack(a.mod)
+    if a.cmd == "pack":
+        if not a.release and (a.tag is not None or a.commit is not None or a.manual_setup):
+            ap.error("--tag, --commit and --manual-setup require --release")
+        return pack(a.mod, a.source, a.dry_run, a.out, release=a.release, tag=a.tag, commit=a.commit, manual_setup=a.manual_setup)
     return schema()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, struct.error, ArithmeticError, RecursionError, subprocess.SubprocessError) as error:
+        print(f"sdk: {error}", file=sys.stderr)
+        sys.exit(1)

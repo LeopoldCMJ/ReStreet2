@@ -54,6 +54,8 @@ class GameDB:
             raise ValueError(f"{name} has no column {column!r}; it has {', '.join(cols)}")
         i, kind = cols[column]
         if kind == "str":
+            if not isinstance(value, str):
+                raise ValueError(f"{name}.{column} must be text")
             row[i] = self.string(name, value)
         else:
             if type(value) is not int or not 0 <= value <= 0xFFFF:

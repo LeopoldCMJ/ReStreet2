@@ -1971,6 +1971,18 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= 1048576u) {
         return;
     }
+    // For a live scale change scratch is the next VRAM buffer. Preserve sample zero
+    // (CPU reads) and resample within each word, including its depth and alpha bits.
+    let dst = prm(1u);
+    if (dst != 0u) {
+        for (var y = 0u; y < dst; y++) {
+            for (var x = 0u; x < dst; x++) {
+                let src = (i * SCALE + y * SCALE / dst) * SCALE + x * SCALE / dst;
+                scratch[(i * dst + y) * dst + x] = atomicLoad(&vram[src]);
+            }
+        }
+        return;
+    }
     scratch[i] = atomicLoad(&vram[i * SCALE * SCALE]);
 }
 

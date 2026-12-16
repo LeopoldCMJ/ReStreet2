@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import struct
 from pathlib import Path
@@ -73,8 +74,12 @@ def read_groups(path: Path) -> dict:
 
     out = {}
     nodes = [(i, np.eye(4), None) for i in g["scenes"][g.get("scene", 0)]["nodes"]]
+    seen = set()
     while nodes:
         i, parent, mover = nodes.pop()
+        if i in seen:
+            raise ValueError(f"{path.name}: node {i} appears twice or has a cycle")
+        seen.add(i)
         node = g["nodes"][i]
         if str(node.get("name", "")).startswith("mover:"):
             mover = node["name"].removeprefix("mover:")
@@ -318,6 +323,8 @@ def rebuild(ord_: bytes, orl: bytes, scene, movers=None) -> tuple[bytes, bytes, 
 
     movers: {frame zone (without _compile): (scene, [offset of each path point from the first, inches])}; each is drawn in that
     zone, whose geometry the game moves along its path. Its bounds cover the whole way."""
+    if movers is not None and not isinstance(movers, dict):
+        raise ValueError("movers must be an object")
     movers = movers or {}
     piece = eagl_model.Piece(ord_, orl)
     found = {h: b for h, b in lists(piece).items() if "_collision_" not in zone_of(piece, h)}
@@ -431,6 +438,8 @@ def package(archive: bytes, glb: Path, extra: dict[str, bytes], movers: dict | N
     import disc_layer
     files = {n: archive[o:o + s] for n, o, s in disc_layer.big_index(archive)}
     groups = read_groups(glb)
+    if movers is not None and not isinstance(movers, dict):
+        raise ValueError("movers must be an object")
     movers = movers or {}
     named = set(groups) - {None}
     if named - set(movers):
@@ -446,15 +455,19 @@ def package(archive: bytes, glb: Path, extra: dict[str, bytes], movers: dict | N
         if len(movers) > len(free):
             raise ValueError(f"{len(movers)} movers; this frame stadium has {len(free)} ({', '.join(free)})")
         for (name, m), zone in zip(movers.items(), free):
+            if not isinstance(m, dict) or set(m) - {"path", "speed", "wait"}:
+                raise ValueError(f"mover {name}: expected an object with path, speed and optional wait")
+            def numeric(x):
+                return type(x) in (int, float) and math.isfinite(x)
             path = m.get("path")
-            if not isinstance(path, list) or len(path) < 2 or any(not isinstance(p, list) or len(p) != 3 for p in path):
+            if not isinstance(path, list) or len(path) < 2 or any(not isinstance(p, list) or len(p) != 3 or not all(map(numeric, p)) for p in path):
                 raise ValueError(f"mover {name}: path is a list of at least two [x, y, z] points (metres)")
             speed = m.get("speed")
-            if not isinstance(speed, (int, float)) or speed <= 0:
+            if not numeric(speed) or speed <= 0:
                 raise ValueError(f"mover {name}: speed is metres per second, above 0")
             wait = m.get("wait", 0)
             waits = wait if isinstance(wait, list) else [wait] * len(path)
-            if len(waits) != len(path) or any(not isinstance(w, (int, float)) or w < 0 for w in waits):
+            if len(waits) != len(path) or any(not numeric(w) or w < 0 for w in waits):
                 raise ValueError(f"mover {name}: wait is seconds, one number or one per point")
             pts = [np.asarray(p, float) * (-INCHES, INCHES, INCHES) for p in path]
             text = set_path(text, zone, pts, speed * INCHES, waits)
@@ -472,3 +485,22 @@ def package(archive: bytes, glb: Path, extra: dict[str, bytes], movers: dict | N
             raise ValueError(f"the stadium has no file {n}; it has {', '.join(sorted(files))}")
         files[n] = data
     return disc_layer.big_pack(files, 128)
+
+def budget(archive, scene, path):
+    """Report empirical load budgets. A larger archive is a risk, not a proven hard limit."""
+    import disc_layer
+    import ssh_decode
+    groups = read_groups(path)
+    triangles = sum(len(t) for g in groups.values() for _, parts in g.values() for *_, t in parts)
+    base_size = sum(n for _, _, n in disc_layer.big_index(archive))
+    at, size = next((o, n) for name, o, n in disc_layer.big_index(scene) if name == "pitch.ssh")
+    pictures = ssh_decode.images(scene[at:at+size])
+    warnings = []
+    if len(scene) > base_size:
+        warnings.append(f"archive {len(scene)} bytes exceeds the base payload {base_size}, reduce geometry or textures")
+    if size > 1_712_480 * 1.1:
+        warnings.append(f"pitch.ssh {size} bytes exceeds 110% of the largest original texture set")
+    if triangles > 20_000:
+        warnings.append(f"{triangles} triangles exceeds the approximate 10,000 quad guideline")
+    return dict(archive_bytes=len(scene), base_bytes=base_size, texture_bytes=size, pictures=len(pictures),
+                triangles=triangles, movers=sorted(set(groups) - {None}), warnings=warnings)

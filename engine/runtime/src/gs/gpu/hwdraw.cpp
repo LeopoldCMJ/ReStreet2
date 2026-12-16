@@ -2238,6 +2238,51 @@ WGPUBindGroupLayout make_layout(Context &c, std::initializer_list<WGPUBindGroupL
     return wgpuDeviceCreateBindGroupLayout(c.device, &d);
 }
 
+WGPUPipelineLayout pipeline_layout(Context &c, std::initializer_list<WGPUBindGroupLayout> ls) {
+    std::vector<WGPUBindGroupLayout> v(ls);
+    WGPUPipelineLayoutDescriptor d = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    d.bindGroupLayoutCount = v.size();
+    d.bindGroupLayouts = v.data();
+    return wgpuDeviceCreatePipelineLayout(c.device, &d);
+}
+
+// Only the memory transfer pipelines bake in the scale. Render pipelines use the view uniform.
+bool build_sync(Context &c, std::uint32_t new_scale) {
+    Gpu &G = g_gpu;
+    const std::string sync_source = std::string(c.gs_shader) + kHwSyncShader;
+    WGPUShaderSourceWGSL ws = WGPU_SHADER_SOURCE_WGSL_INIT;
+    ws.code = WGPUStringView{sync_source.data(), sync_source.size()};
+    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    md.nextInChain = &ws.chain;
+    WGPUShaderModule sync_module = wgpuDeviceCreateShaderModule(c.device, &md);
+    WGPUConstantEntry scale = WGPU_CONSTANT_ENTRY_INIT;
+    scale.key = sv("SCALE");
+    scale.value = static_cast<double>(new_scale);
+    WGPUComputePipeline ready[4] = {};
+    for (int which = 0; which < 4; ++which) {
+        WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        d.layout = pipeline_layout(c, {c.layout, which == 0 ? G.load_layout : which == 2 ? G.store_z_layout : G.store_layout});
+        d.compute.module = sync_module;
+        d.compute.entryPoint = sv(which == 0 ? "hw_load" : which == 1 ? "hw_store" : which == 2 ? "hw_store_z" : "hw_display");
+        d.compute.constantCount = 1;
+        d.compute.constants = &scale;
+        ready[which] = wgpuDeviceCreateComputePipeline(c.device, &d);
+        wgpuPipelineLayoutRelease(d.layout);
+        if (!ready[which]) {
+            for (auto made : ready) if (made) wgpuComputePipelineRelease(made);
+            wgpuShaderModuleRelease(sync_module);
+            return false;
+        }
+    }
+    WGPUComputePipeline *slots[] = {&G.load, &G.store, &G.store_z, &G.display};
+    for (int i = 0; i < 4; ++i) {
+        if (*slots[i]) wgpuComputePipelineRelease(*slots[i]);
+        *slots[i] = ready[i];
+    }
+    wgpuShaderModuleRelease(sync_module);
+    return true;
+}
+
 // The layouts, the sync pipelines and the draw shader module (shared by the replay and by the running game).
 bool build_layouts(Context &c) {
     Gpu &G = g_gpu;
@@ -2299,34 +2344,8 @@ bool build_layouts(Context &c) {
     G.store_layout = make_layout(c, {sl});
     sl.texture.sampleType = WGPUTextureSampleType_Depth;
     G.store_z_layout = make_layout(c, {sl});
-    const auto pipeline_layout = [&](std::initializer_list<WGPUBindGroupLayout> ls) {
-        std::vector<WGPUBindGroupLayout> v(ls);
-        WGPUPipelineLayoutDescriptor d = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-        d.bindGroupLayoutCount = v.size();
-        d.bindGroupLayouts = v.data();
-        return wgpuDeviceCreatePipelineLayout(c.device, &d);
-    };
-    G.render_pl = pipeline_layout({G.render_layout});
-    const std::string sync_source = std::string(c.gs_shader) + kHwSyncShader;
-    WGPUShaderSourceWGSL ws = WGPU_SHADER_SOURCE_WGSL_INIT;
-    ws.code = WGPUStringView{sync_source.data(), sync_source.size()};
-    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    md.nextInChain = &ws.chain;
-    WGPUShaderModule sync_module = wgpuDeviceCreateShaderModule(c.device, &md);
-    WGPUConstantEntry scale = WGPU_CONSTANT_ENTRY_INIT;
-    scale.key = sv("SCALE");
-    scale.value = static_cast<double>(c.scale);
-    for (int which = 0; which < 4; ++which) {
-        WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-        d.layout = pipeline_layout({c.layout, which == 0 ? G.load_layout : which == 2 ? G.store_z_layout : G.store_layout});
-        d.compute.module = sync_module;
-        d.compute.entryPoint = sv(which == 0 ? "hw_load" : which == 1 ? "hw_store" : which == 2 ? "hw_store_z" : "hw_display");
-        d.compute.constantCount = 1;
-        d.compute.constants = &scale;
-        WGPUComputePipeline &p = which == 0 ? G.load : which == 1 ? G.store : which == 2 ? G.store_z : G.display;
-        p = wgpuDeviceCreateComputePipeline(c.device, &d);
-        if (!p) return false;
-    }
+    G.render_pl = pipeline_layout(c, {G.render_layout});
+    if (!build_sync(c, c.scale)) return false;
     WGPUShaderSourceWGSL rs = WGPU_SHADER_SOURCE_WGSL_INIT;
     std::string hw_source = kHwShader;  // the dual-source entry point needs the device feature: without it that block is cut out
     if (g_dual) hw_source = "enable dual_source_blending;\n" + hw_source;
@@ -4792,6 +4811,26 @@ void live_state_loaded() {
     LV.runs.clear();
 }
 
+// The previous submit has been encoded. The scale-independent draw pipelines stay live.
+bool live_prepare_scale(std::uint32_t scale) { return build_sync(live::LV.ctx, scale); }
+
+void live_rescale(WGPUBuffer vram, WGPUBuffer scratch, std::uint32_t scale) {
+    using namespace live;
+    live_state_loaded();
+    LV.retired.clear();
+    if (LV.group) memlog::del_group(LV.group);
+    LV.group = nullptr;
+    LV.ctx.vram = vram;
+    LV.ctx.scratch = scratch;
+    LV.ctx.vram_bytes = wgpuBufferGetSize(vram);
+    LV.ctx.scale = scale;
+}
+
+void live_pipelines(const WGPUComputePipeline *pipelines) {
+    auto &dst = live::LV.ctx.pipelines;
+    std::copy_n(pipelines, dst.size(), dst.begin());
+}
+
 // ---- the hooks of the palette record (see `namespace pal` above). gpu.cpp calls them in the order of the game's writes.
 // An upload chunk. A small PSMCT32 one (a palette is 16 x 16 or 8 x 2 pixels) gives its words' alpha; any other upload overwrites its pages for the record.
 void pal_upload(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dpsm, std::uint32_t dsax, std::uint32_t dsay, std::uint32_t rrw, std::uint32_t done, std::uint32_t pixels, std::uint32_t lead_bits,
@@ -5892,6 +5931,9 @@ void live_reader(std::uint64_t, std::uint64_t) {}
 void live_writer(std::uint64_t, std::uint64_t, const std::bitset<512> *) {}
 bool live_display(const LiveDisplay &, const std::uint32_t *, std::uint32_t) { return false; }
 void live_state_loaded() {}
+bool live_prepare_scale(std::uint32_t) { return false; }
+void live_rescale(WGPUBuffer, WGPUBuffer, std::uint32_t) {}
+void live_pipelines(const WGPUComputePipeline *) {}
 void pal_upload(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, const void *, std::size_t, std::uint64_t, std::uint64_t) {}
 void pal_write(std::uint32_t, std::uint32_t, std::uint32_t, int, int, int, int) {}
 void pal_clut(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, bool) {}

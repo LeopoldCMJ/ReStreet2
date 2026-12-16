@@ -65,7 +65,9 @@ def read_glb(path: Path):
         a = g["accessors"][i]
         kind = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}[a["componentType"]]
         width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[a["type"]]
-        out = np.frombuffer(view(a["bufferView"]), kind, a["count"] * width, a.get("byteOffset", 0)).reshape(a["count"], width)
+        size = np.dtype(kind).itemsize
+        stride = g["bufferViews"][a["bufferView"]].get("byteStride", size * width)
+        out = np.ndarray((a["count"], width), kind, view(a["bufferView"]), a.get("byteOffset", 0), (stride, size))
         if a.get("normalized") and kind != "<f4":
             out = out / float(np.iinfo(np.dtype(kind)).max)
         return out
@@ -103,15 +105,27 @@ def read_glb(path: Path):
 
 def faces(triangles) -> list[list[int]]:
     """Pairs of triangles that share an edge become quads (strip order), others stay triangles."""
-    left, out = [list(map(int, t)) for t in triangles], []
-    while left:
-        a = left.pop(0)
-        for b in left:
-            shared = [i for i in a if i in b]
-            if len(shared) == 2:
-                first, last = next(i for i in a if i not in shared), next(i for i in b if i not in shared)
-                out.append([first, *shared, last])
-                left.remove(b)
+    rows = [list(map(int, t)) for t in triangles]
+    # Keep the original first-match order. Venue strips pass just two triangles.
+    def edges(t):
+        a, b, c = t
+        return [tuple(sorted(pair)) for pair in ((a, b), (a, c), (b, c))]
+    index = {}
+    if len(rows) > 2:
+        for i, t in enumerate(rows):
+            for edge in edges(t):
+                index.setdefault(edge, []).append(i)
+    used, out = set(), []
+    for i, a in enumerate(rows):
+        if i in used:
+            continue
+        candidates = sorted({j for e in edges(a) for j in index[e] if j > i and j not in used}) if index else range(i + 1, len(rows))
+        for j in candidates:
+            b = rows[j]
+            shared = [k for k in a if k in b]
+            if len(shared) == 2 and len(set(a)) == len(set(b)) == 3:
+                out.append([next(k for k in a if k not in shared), *shared, next(k for k in b if k not in shared)])
+                used.add(j)
                 break
         else:
             out.append(a)
@@ -238,9 +252,9 @@ def texture_into(ssh: bytes, name: bytes, image, resample=0) -> bytes:
 FRAME_STAR, FRAME_PIECE, FRAME_TOP = "star0002", "star0002-split", "tops0370"
 
 
-def package(glb: Path, number: int, member, bones) -> dict[str, bytes]:
+def package(glb: Path, number: int, member, bones, height: float = 72, *, metrics=None) -> dict[str, bytes]:
     """The members of MODELS.BIG that make the model a shirt: topsNNNN.big and .ssh. `member(name)` reads an unpacked member;
-    `bones` is the game's skeleton (rig.from_layer)."""
+    `bones` is the game's skeleton (rig.from_layer); `height` the player's, in inches, which the light is kept right for."""
     import disc_layer
     import refpack
     parts, texture, bind = read_glb(glb)
@@ -249,9 +263,12 @@ def package(glb: Path, number: int, member, bones) -> dict[str, bytes]:
     else:
         check_bind(bind, bones, used_joints(parts))
         mesh = to_mesh(parts, bones)
+    if metrics is not None:
+        metrics.update(triangles=sum(len(part[-1]) for part in parts), texture=list(texture.size))
+    mesh.normal_scale = 72 / height
     star = member(f"{FRAME_STAR}.big")
     files = {n: star[o:o + s] for n, o, s in disc_layer.big_index(star)}
-    data, rest = eagl_model.rebuild(eagl_model.Piece(files[f"{FRAME_PIECE}.ord"], files[f"{FRAME_PIECE}.orl"]), mesh)
+    data, rest = eagl_model.rebuild(eagl_model.Piece(files[f"{FRAME_PIECE}.ord"], files[f"{FRAME_PIECE}.orl"]), mesh, metrics=metrics)
     # The frame draws hair; as a shirt its texture is the shirt's.
     for old, new in ((b"UV\0hair\0", b"UV\0tops\0"), (b"SHAPENAME=hair,1", b"SHAPENAME=tops,1")):
         if data.count(old) + rest.count(old) != 1:

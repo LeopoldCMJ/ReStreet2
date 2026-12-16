@@ -2,6 +2,7 @@
 extern "C" int __llvm_profile_write_file(void);
 #endif
 #include "window.hpp"
+#include "adaptive_scale.hpp"
 #include "big_stack_thread.hpp"
 #include "stick_map.hpp"
 
@@ -1916,7 +1917,11 @@ void update_stats() {
     frames_then = frames;
     if (!g_stats_on) return;
     char text[160];
-    int n = std::snprintf(text, sizeof text, "%.0f fps  %ux %s", fps, static_cast<unsigned>(ps2::video_scale()), g_renderer_now ? "GPU" : "classic");
+    unsigned scale = ps2::video_scale();
+#ifdef PS2_GPU
+    scale = std::min(scale, ps2::gs::gpu::scale_limit.load(std::memory_order_relaxed));
+#endif
+    int n = std::snprintf(text, sizeof text, "%.0f fps  %ux %s", fps, scale, g_renderer_now ? "GPU" : "classic");
     const ps2::OnlineStatus on = ps2::online_status();
     if (on.on && n > 0 && n < static_cast<int>(sizeof text)) {
         if (on.rtt_ms >= 0) std::snprintf(text + n, sizeof text - n, "  online %d ms, delay %d", on.rtt_ms, on.delay);
@@ -2202,7 +2207,26 @@ void wait_until(std::uint64_t target) {
 }
 
 void pace() {
-    if (no_limit()) return;
+    const bool unlimited = no_limit();
+#ifdef PS2_GPU
+    static const bool adaptive = g_renderer_now && ps2::os::env("PS2_ADAPTIVE_SCALE") == "1"
+                                 && ps2::os::env("PS2_GS_SHADER").empty();
+    if (adaptive) {
+        using Clock = std::chrono::steady_clock;
+        static AdaptiveScale scale;
+        static auto last = Clock::now();
+        const auto now = Clock::now();
+        std::uint32_t mode = 0;
+        std::memcpy(&mode, ps2::g_ram + 0x537c90u, 4);
+        const bool playing = mode == 1 && !unlimited && !ps2::online_status().on;
+        const unsigned requested = ps2::video_scale();
+        const auto actual = scale.sample(requested, playing, std::chrono::duration<double, std::milli>(now - last).count(),
+                                         ps2::g_options.pal ? 50 : 60);
+        ps2::gs::gpu::scale_limit.store(actual < requested ? actual : 4u, std::memory_order_relaxed);
+        last = now;
+    }
+#endif
+    if (unlimited) return;
     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
     if (g_audio && !audio_paced() && !stuck) {
         g_pipe->frame(audio_seconds());
