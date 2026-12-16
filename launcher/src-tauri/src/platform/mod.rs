@@ -119,6 +119,7 @@ pub(crate) fn dunce(p: PathBuf) -> PathBuf {
 }
 
 /// The first of `names` found in a folder of PATH.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn which(names: &[&str]) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
