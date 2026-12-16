@@ -83,12 +83,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libsdl2-dev unzip curl
       - run: sh engine/scripts/fetch_wgpu.sh
       - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
-      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2stateidtest ps2graphicstest -j 4
+      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2stateidtest ps2graphicstest ps2discinputtest -j 4
       - run: b/ps2netplaytest
       - run: b/ps2codeentrytest
       - run: b/ps2lobbylinktest
       - run: b/ps2stateidtest
       - run: b/ps2graphicstest
+      - run: b/ps2discinputtest
       - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include -I/usr/include/SDL2 engine/host/$f.cpp; done
   engine-macos:
     if: github.event_name == 'workflow_dispatch' || inputs.runtime_ref != ''
@@ -99,12 +100,13 @@ jobs:
       - run: brew install cmake ninja sdl2
       - run: sh engine/scripts/fetch_wgpu.sh
       - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
-      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2pacetest ps2hwprobe ps2stateidtest ps2graphicstest -j 4
+      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2pacetest ps2hwprobe ps2stateidtest ps2graphicstest ps2discinputtest -j 4
       - run: b/ps2netplaytest
       - run: b/ps2codeentrytest
       - run: b/ps2lobbylinktest
       - run: b/ps2stateidtest
       - run: b/ps2graphicstest
+      - run: b/ps2discinputtest
       - run: b/ps2pacetest
       - run: b/ps2hwprobe || true  # the GPU features the card path asks for, on Metal (informational: the runner's GPU is virtual)
       - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include $(sdl2-config --cflags) engine/host/$f.cpp; done
