@@ -7,7 +7,8 @@
 #   5. hdiutil DMG: the app, a link to Applications, and the "Open Anyway" guide
 # Result: launcher/dist/ReStreet-<version>-arm64.dmg
 #
-#   sh scripts/make_dmg.sh                 # everything; resources already present are kept (REFRESH=1 fetches again)
+#   sh scripts/make_dmg.sh                 # everything; resources already present are kept (Python is fetched again when
+#                                          fetch_python.sh changed; REFRESH=1 fetches everything again)
 #   RESTREET_TAG=HEAD sh scripts/make_dmg.sh   # bundle the current commit instead of restreet-tag.txt (testing)
 set -eu
 
@@ -21,7 +22,7 @@ version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$here/src-tauri/tauri.conf.
 command -v cargo >/dev/null || { echo "Rust is needed: https://rustup.rs (then: rustup target add $target)" >&2; exit 1; }
 
 # 1. Resources
-if [ "${REFRESH:-0}" = 1 ] || [ ! -x "$res/python/bin/python3" ]; then sh "$here/scripts/fetch_python.sh"; fi
+if [ "${REFRESH:-0}" = 1 ] || [ "$(cat "$res/python/.fetch-stamp" 2>/dev/null)" != "$(cksum < "$here/scripts/fetch_python.sh")" ]; then sh "$here/scripts/fetch_python.sh"; fi
 if [ "${REFRESH:-0}" = 1 ] || [ ! -d "$res/sdl2/SDL2.framework" ]; then sh "$here/scripts/fetch_sdl2.sh"; fi
 sh "$here/scripts/stage_restreet.sh" ${RESTREET_TAG:+"$RESTREET_TAG"}
 

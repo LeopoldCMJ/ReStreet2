@@ -27,6 +27,8 @@ out="$here/resources/python"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# Written into the finished folder: the packaging scripts fetch again when this script has changed (a package added, say).
+stamp="$(cksum < "$0")"
 echo "Python $PY_VERSION ($PBS_DATE) for $TRIPLE"
 curl -fL --retry 3 -o "$work/$NAME" "$BASE/$(printf %s "$NAME" | sed 's/+/%2B/')"
 if [ -n "${PY_SHA256:-}" ]; then
@@ -55,6 +57,7 @@ case "$TRIPLE" in *windows*)
     "$out/Lib/site-packages/cmake/data/bin/cmake.exe" --version | head -n 1
     # ninja's wheel puts the real ninja.exe in Scripts/ (newer) or ninja/data/bin (older); the launcher has both on PATH
     for n in "$out/Lib/site-packages/ninja/data/bin/ninja.exe" "$out/Scripts/ninja.exe"; do [ -f "$n" ] && { "$n" --version; break; }; done
+    printf '%s\n' "$stamp" > "$out/.fetch-stamp"
     du -sh "$out"
     exit 0 ;;
 esac
@@ -90,3 +93,4 @@ find "$out" -name '__pycache__' -path '*/test*' -prune -exec rm -rf {} + 2>/dev/
 "$out/bin/cmake" --version | head -n 1
 "$out/bin/ninja" --version
 du -sh "$out"
+printf '%s\n' "$stamp" > "$out/.fetch-stamp"
