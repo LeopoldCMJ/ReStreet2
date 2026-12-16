@@ -71,7 +71,7 @@ class ArchiveAudit(unittest.TestCase):
         rt.install(Offline(), tag)
         tree = rt.path(tag)
         self.assertFalse((tree / "tools/disc.iso").exists())
-        self.assertEqual((tree / "restreet").read_bytes(), (ROOT / "restreet").read_bytes())
+        self.assertEqual((tree / "restreet").read_bytes(), (ROOT / "restreet").read_bytes().replace(b"\r\n", b"\n"))  # Windows checkouts: CRLF
         (tree / runtimes.SOURCE_RECEIPT).unlink()
         self.git("tag", tag)
         package.audit_bundle(tree, tag, self.root)
