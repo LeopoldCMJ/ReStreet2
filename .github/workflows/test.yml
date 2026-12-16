@@ -1,8 +1,10 @@
 name: test
 on:
   push:
-    branches: ["**"]
+    branches: [main]  # other branches: open a pull request
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:  # also runs the macOS job (manual only: macOS minutes count ten times)
   workflow_call:
     inputs:
@@ -16,21 +18,68 @@ on:
 permissions:
   contents: read
 
+# a newer push or pull request update cancels the older run; a release's call always runs to the end
+concurrency:
+  group: test-${{ inputs.runtime_ref != '' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 env:
   RESTREET_TAG: ${{ inputs.runtime_ref || 'HEAD' }}
   RESTREET_EXPECT_COMMIT: ${{ inputs.runtime_commit }}
 
 jobs:
+  # what a push or pull request touched; a manual run or a release call runs every job
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.f.outputs.python || 'true' }}
+      engine: ${{ steps.f.outputs.engine || 'true' }}
+      launcher: ${{ steps.f.outputs.launcher || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+      - uses: dorny/paths-filter@v3
+        id: f
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        with:
+          filters: |
+            python: [restreet, versions.json, "tools/**", "tests/**", "game/**", "examples/**", .github/workflows/test.yml]
+            engine: ["engine/**", tools/toolchain.py, .github/workflows/test.yml]
+            launcher: ["launcher/**", "engine/**", tools/toolchain.py, tools/release_package.py, restreet, versions.json, .github/workflows/test.yml]
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y clang python3-numpy python3-pil python3-cryptography
       - run: ./restreet test
-  engine:
-    runs-on: ubuntu-24.04
+  # Windows minutes count twice: the Python suite alone, verbose, with a stack dump if a test hangs
+  test-windows:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/test.yml
+      - run: python -m pip install numpy pillow cryptography
+      - run: python -B -c "import faulthandler, unittest; faulthandler.dump_traceback_later(600, exit=True); unittest.main(module=None, argv=['test', 'discover', '-s', 'tests', '-v'])"
+  engine:
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: engine/third_party/wgpu-native
+          key: wgpu-linux-${{ hashFiles('engine/scripts/fetch_wgpu.sh') }}
       - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libsdl2-dev unzip curl
       - run: sh engine/scripts/fetch_wgpu.sh
       - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
@@ -44,6 +93,7 @@ jobs:
   engine-macos:
     if: github.event_name == 'workflow_dispatch' || inputs.runtime_ref != ''
     runs-on: macos-15  # Apple Silicon
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: brew install cmake ninja sdl2
@@ -60,9 +110,21 @@ jobs:
       - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include $(sdl2-config --cflags) engine/host/$f.cpp; done
       - run: python3 -m pip install --break-system-packages numpy pillow cryptography && ./restreet test
   launcher-linux:
+    needs: changes
+    if: needs.changes.outputs.launcher == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
+      - uses: actions/cache@v4
+        with:
+          path: |
+            engine/third_party
+            ~/.npm
+          key: deps-linux-${{ hashFiles('tools/toolchain.py', 'engine/scripts/fetch_wgpu.sh', 'launcher/package-lock.json') }}
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libayatana-appindicator3-dev file xvfb
       - uses: actions/setup-python@v5
         with:
@@ -101,12 +163,24 @@ jobs:
           # compiled to an object (Zig's clang++ cannot do -fsyntax-only: it still renames an output in its cache)
           for f in main window quickmenu keymap stretch crash; do $t/zig-cc/bin/clang++ -std=gnu++20 -c -o "$RUNNER_TEMP/$f.o" -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -I$t/wgpu-native/include -I$t/sdl2/include/SDL2 engine/host/$f.cpp; done
   launcher-windows:
+    needs: changes
+    if: needs.changes.outputs.launcher == 'true'
     runs-on: windows-latest
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
+      - uses: actions/cache@v4
+        with:
+          path: |
+            engine/third_party
+            ~/AppData/Local/npm-cache
+          key: deps-windows-${{ hashFiles('tools/toolchain.py', 'engine/scripts/fetch_wgpu.sh', 'launcher/package-lock.json') }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -145,12 +219,15 @@ jobs:
       # the simulated-network timing checks wait too long on Windows (informational until online play is looked at there)
       - run: wb/ps2netplaytest.exe
         continue-on-error: true
-      - run: launcher/resources/python/python.exe restreet test
   launcher-macos:
     if: github.event_name == 'workflow_dispatch' || inputs.runtime_ref != ''
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
