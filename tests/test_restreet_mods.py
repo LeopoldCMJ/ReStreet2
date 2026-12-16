@@ -65,7 +65,10 @@ class ModLayerTests(unittest.TestCase):
 
     def test_priority_conflict_and_texture_directory(self):
         self.pack("low", "Low", 1, {"DATA/A.BIN": b"low", "DATA/B.BIN": b"bee"}, {"shirt.png": LOW, "textures_index.tsv": b"# c\n00000000000000ab\t8\t8\t5\t6\tshirt.png\n"})
-        self.pack("high", "High", 9, {"DATA/A.BIN": b"high"}, {"shirt.png": HIGH, "textures_index.tsv": b"ab\t8\t8\t5\t6\tshirt.png\n"})
+        high = self.pack("high", "High", 9, {"DATA/A.BIN": b"high"}, {"shirt.png": HIGH, "textures_index.tsv": b"ab\t8\t8\t5\t6\tshirt.png\n"})
+        with self.assertRaisesRegex(ValueError, "files/DATA/A.BIN is also changed by low"):  # tests/test_mod_overlap.py
+            restreet_mods.build(self.base, self.mods, self.out)
+        (high / "mod.json").write_text(json.dumps({"name": "High", "version": "1.0", "priority": 9, "overrides": ["low"]}))
         report = restreet_mods.build(self.base, self.mods, self.out)
         self.assertEqual(report["game_overrides"], 2)
         self.assertEqual((self.out / "files/DATA/A.BIN").read_bytes(), b"high")

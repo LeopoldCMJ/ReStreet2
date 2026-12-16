@@ -75,14 +75,16 @@ class Content(unittest.TestCase):
         self.assertEqual(restreet_mods.check(self.mods, self.base)["errors"], [])
         restreet_mods.build(self.base, self.mods, self.out)
         db = game_db.GameDB(disc_layer.Layer(self.out))
-        self.assertEqual([r[0] for r in db.table("xdbplayerstat").rows], [1, 2, 616, 999])  # in order, the game searches by halves
-        self.assertEqual([r[0] for r in db.table("xdbplayer").rows], [1, 2, 616, 999])
+        self.assertEqual([r[0] for r in db.table("xdbplayerstat").rows], [1, 2, 616, 617, 618, 619, 620, 999])  # in order, the game searches by halves
+        self.assertEqual([r[0] for r in db.table("xdbplayer").rows], [1, 2, 616, 617, 618, 619, 620, 999])
         z = db.find("xdbplayerstat", 616)
         self.assertEqual([db.get("xdbplayerstat", z, c) for c in ("last_name", "team_key", "jersey_number", "position_class", "rating_7", "rating_8")],
                          ["ZED", 320, 9, 3, 99, 50])
         self.assertEqual(db.find("xdbplayer", 616)[62], 80)
         t = db.find("xdbteams", 320)
-        self.assertEqual((db.get("xdbteams", t, "country_key"), t[4], t[6:11], t[17]), ("NEW TEAM", 90, [616, 2, 1, 2, 2], 1))
+        self.assertEqual((db.get("xdbteams", t, "country_key"), t[4], t[6:11], t[17]), ("NEW TEAM", 90, [616, 617, 618, 619, 620], 1))
+        self.assertEqual(t[12:16], [3, 0, 1, 2])
+        self.assertEqual([db.find("xdbplayerstat", i)[3] for i in [1,2,616,617,618,619,620]], [20,20,320,320,320,320,320])
         self.assertTrue(xdb_team_index.verify_teams(db.table("xdbteams")))
         self.assertEqual(db.find("xdbrulesets", 4)[1], 120)
         self.assertEqual((self.out / "layer.patches").read_text().split("\n")[:3], ["0 2e1eb4 4 24020002", "0 2e1eb8 4 26c40006", "0 2e1f1c 4 2a440002"])
@@ -94,6 +96,23 @@ class Content(unittest.TestCase):
         for i, (_, off, n) in enumerate(disc_layer.big_index(big)):
             self.assertEqual(struct.unpack_from(">III", bh, 16 + 16 * i), (off, n, len(refpack.decode(big[off:off + n]))))
 
+    def test_teams_reserve_each_others_substitutes(self):
+        data = json.loads(json.dumps(self.TEAM))
+        data["players"].update({key: {"like": 1} for key in ("spare", "captain", "reserve")})
+        data["teams"]["second"] = {"like": "home", "players": ["captain", "zed", 2, 1, 2], "bench": ["reserve"]}
+        self.pack(data)
+        metrics = {}
+        self.assertFalse(restreet_mods.check(self.mods, self.base, metrics=metrics)["errors"])
+        first, second = metrics["teams"].values()
+        self.assertEqual(set(first["squad"]) - set(first["players"]), {617})
+        self.assertEqual(set(second["squad"]) - set(second["players"]), {619})
+        self.assertEqual(second["players"][0], 618)
+        self.assertTrue(set(first["squad"]).isdisjoint(second["squad"]))
+        data["teams"]["t"]["bench"] = []
+        self.pack(data)
+        self.assertFalse(restreet_mods.check(self.mods, self.base, metrics=metrics)["errors"])
+        self.assertEqual(len(metrics["teams"]["t"]["squad"]), 5)
+
     def test_rows_keep_word_alignment(self):
         for n in (1, 2):
             t = xdb_codec.parse(image([[i] + [0] * 66 for i in range(n)]), "xdbplayer")
@@ -104,6 +123,10 @@ class Content(unittest.TestCase):
 
     def test_problems_are_explained_and_collected(self):
         for change, word in ((("players", "zed", {"like": "NOBODY"}), "names 0 players"), (("players", "zed", {"like": 1, "stats": {"flair": 1}}), "unknown flair"),
+                             (("players", "zed", {"like": 1, "stats": None}), "stats must be an object"),
+                             (("players", "zed", {"like": 1, "look_columns": []}), "look_columns must be an object"),
+                             (("teams", "t", {**self.TEAM["teams"]["t"], "bench": "zed"}), "bench must be a list"),
+                             (("teams", "t", {**self.TEAM["teams"]["t"], "rating": 0}), "from 1 to 99"),
                              (("players", "zed", {"like": 1, "stats": {"pace": 100}}), "from 0 to 99"), (("players", "zed", {"like": 1, "position": "libero"}), "goalkeeper"),
                              (("players", "zed", {"like": 1, "last_name": "中"}), "fonts"), (("teams", "t", {"like": "home", "players": ["zed"]}), "five players"),
                              (("teams", "t", {"like": "nowhere", "players": [1, 1, 1, 1, 1]}), "no team"), (("tables", "xdbrulesets", {"9": {"f1": 1}}), "no row"),
@@ -115,7 +138,7 @@ class Content(unittest.TestCase):
             with self.assertRaises(restreet_mods.PackErrors):
                 restreet_mods.build(self.base, self.mods, self.out)
         self.pack(self.TEAM); self.pack(self.TEAM, "second")
-        self.assertIn("already adds", restreet_mods.check(self.mods, self.base)["errors"][0])
+        self.assertIn("the player zed (its key in content.json) is also used by m", "\n".join(restreet_mods.check(self.mods, self.base)["errors"]))
 
     def test_legacy_outfit_keeps_player_and_reports_fallback(self):
         outfit = {"like": "ALPHA", "top": {"model": 1}, "bottom": {"model": 2}, "face": "face.png"}
@@ -144,8 +167,12 @@ class Content(unittest.TestCase):
         real = layer.read
         (self.root / "m.glb").write_bytes(b"x")
         with mock.patch.object(layer, "read", lambda n: (big if n.endswith(".BIG") else bh) if "STADIUM" in n else real(n)), \
-                mock.patch.object(stadium_model, "package", lambda *a: b"new scene"), mock.patch.object(layer, "hole", lambda size: 5000):
-            content.apply("p", {"stadiums": {"one": {"like": "bb", "name": "ONE", "model": "m.glb"}, "two": {"replaces": "bb", "name": "TWO", "model": "m.glb"}}}, self.root)
+                mock.patch.object(stadium_model, "package", lambda *a: b"new scene"), \
+                mock.patch.object(stadium_model, "budget", lambda *a: {"archive_bytes": 9}), mock.patch.object(layer, "hole", lambda size: 5000):
+            from PIL import Image
+            Image.new("RGB", (400, 300), (0, 200, 0)).save(self.root / "view.png")
+            content.apply("p", {"stadiums": {"one": {"like": "bb", "name": "ONE", "model": "m.glb", "preview": "view.png"},
+                                             "two": {"replaces": "bb", "name": "TWO", "model": "m.glb"}}}, self.root)
             content.apply("q", {"stadiums": {"three": {"like": "bb", "name": "THREE", "model": "m.glb"}}}, self.root)
             for bad, word in (({"model": "m.glb"}, "either like"), ({"like": "zz", "model": "m.glb"}, "like must be one of aa"), ({"like": "aa", "model": "no.glb"}, "no file")):
                 with self.assertRaisesRegex(ValueError, word):
@@ -154,6 +181,8 @@ class Content(unittest.TestCase):
         self.assertEqual(names[1:3], [(2, "TWO", "stadium/custom2.big", 500), (101, "ONE", "stadium/custom1.big", 0)])  # visible ones stay first
         self.assertEqual(names[3], (102, "THREE", "stadium/custom3.big", 0))
         self.assertEqual(content.venues, {101: 2, 102: 2})
+        self.assertEqual([r[18] for r in table.rows if r[1] > 100 and r[1] < 999], [1, 2])  # own places in the picker after the game's
+        self.assertEqual([(v, p.size, g) for v, (p, g) in content.previews.items()], [(101, (256, 256), None)])
         again = xdb_codec.parse(content.db.image("xdbvenues"), "xdbvenues")
         self.assertEqual(len(again.mid), 16)
         self.assertEqual(len(again.rows), 5)
@@ -267,6 +296,41 @@ class Models(unittest.TestCase):
         for e, (size, colour) in zip(ssh_decode.images(ssh), (((16, 16), (255, 0, 0, 255)), ((32, 8), (0, 0, 255, 128)), ((16, 16), (255, 0, 0, 255)))):
             w, h, pixels = ssh_decode.decode_indexed8(ssh, e)
             self.assertEqual(((w, h), tuple(pixels[:4])), (size, colour))
+
+    def test_flags_worn_like_the_games(self):
+        from PIL import Image
+        import numpy as np
+        y, x = np.mgrid[0:32, 0:32]
+        edge = np.minimum(np.minimum(x, 31 - x), np.minimum(y, 31 - y))
+        game = [Image.fromarray(np.dstack([np.clip(80 + 30 * edge, 0, 230)] * 3).astype(np.uint8)) for _ in range(3)]
+        wear = mod_content.Content.worn(game, (32, 32))
+        out = np.asarray(wear(Image.new("RGB", (64, 64), (255, 255, 255))), np.float32)
+        self.assertEqual(out.shape, (32, 32, 4))
+        self.assertLess(out[0, 0, 0], out[16, 16, 0] * .7)  # darker edges, as the game's flags have
+        self.assertGreater(out[16, 16, 0], out[16, 16, 2])  # yellowed paper
+
+    def test_venue_pictures_by_id(self):
+        from PIL import Image
+        import ssh_decode, ssh_pack
+        frame = Image.new("RGBA", (8, 8), (9, 9, 9, 0)); frame.paste((9, 9, 9, 128), (1, 1, 7, 7))
+        globe = Image.new("RGBA", (4, 4), (0, 0, 200, 128))
+        files = {"venuelg.ssh": ssh_pack.build({"venuelg_0": frame}), "venue.ssh": ssh_pack.build({"venue_0": globe, "venue_3": globe})}
+        content, stored = object.__new__(mod_content.Content), {}
+        content.layer = type("L", (), {"read": lambda s, n: disc_layer.big_pack(files),
+                                        "replace": lambda s, n, data, may_move: stored.update(name=n, data=data)})()
+        content.previews = {101: (Image.new("RGB", (256, 256), (250, 0, 0)), 3), 102: (Image.new("RGB", (256, 256), (0, 250, 0)), None)}
+        content.add_previews()
+        self.assertEqual(stored["name"], "DATA/APTANIMS/FEART.BIG")
+        big = stored["data"]
+        for member, want in (("venuelg.ssh", {"venuelg_101": ((250, 0, 0, 0), (250, 0, 0, 128)), "venuelg_102": ((0, 250, 0, 0), (0, 250, 0, 128))}),
+                             ("venue.ssh", {"venue_101": ((0, 0, 200, 128),) * 2, "venue_102": ((0, 250, 0, 128),) * 2})):
+            at, size = {n: (o, s) for n, o, s in disc_layer.big_index(big)}[member]
+            ssh = big[at:at + size]
+            names, entries = ssh_pack.names(ssh), ssh_decode.images(ssh)
+            for name, (corner, middle) in want.items():
+                w, h, px = ssh_decode.decode_indexed8(ssh, entries[names.index(name)])
+                picture = Image.frombytes("RGBA", (w, h), px)
+                self.assertEqual((picture.getpixel((0, 0)), picture.getpixel((w // 2, h // 2))), (corner, middle), name)
 
     def test_legacy_rigid_blocks(self):
         import numpy as np, mod_model as M

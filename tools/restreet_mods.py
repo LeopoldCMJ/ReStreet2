@@ -5,7 +5,9 @@ Each mods/NAME contains mod.json (name, version, integer priority), files/ (game
 paths relative to that root), and optionally textures/ (relative override names).
 The output is a copy-on-write manifest layer: base files remain referenced in
 place; only mod bytes are copied (pictures: linked where possible) into the new layer.
-Names starting with a dot and folders ending in .off are skipped. Guide: docs/modding.md.
+Names starting with a dot and folders ending in .off are skipped. Guide: docs/installing-mods.md.
+Packs never overlap silently (overlaps(), docs/sdk.md "How mods stay apart"): two packs that change the same disc file, table cell,
+memory or stadium place are refused unless the later one declares the earlier in "overrides" or "dependencies".
 
   restreet_mods.py MODS --check            say what is wrong with the packs, and what to do about it
   restreet_mods.py MODS --out LAYER        build the merged layer (the launcher does this)
@@ -171,23 +173,169 @@ def switches(mods: Path, listing: Path) -> set[str]:
     return off
 
 
-def load_packs(mods: Path, rows: dict | None, base: Path | None, skip=frozenset()) -> tuple[list[dict], list[str], list[str]]:
+def identity(folder: str, meta) -> str:
+    """The name a mod's ids are recorded under (DATA/mod-ids.json) and others declare it by: its id, else its folder without .off."""
+    ident = meta.get("id") if isinstance(meta, dict) else None
+    if isinstance(ident, str) and ident:
+        return ident
+    return folder[:-4] if folder.casefold().endswith(".off") else folder
+
+
+def installed(mods: Path) -> dict[str, list[str]]:
+    """Every installed mod, on or off: identity -> folders."""
+    out = {}
+    if mods.is_dir():
+        for d in sorted(mods.iterdir()):
+            if d.is_dir() and not d.name.startswith(".") and (d / "mod.json").is_file():
+                try:
+                    meta = json.loads((d / "mod.json").read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    meta = {}
+                out.setdefault(identity(d.name, meta), []).append(d.name)
+    return out
+
+
+def declarations(meta: dict, problem) -> set[str]:
+    """The mods this one may overlap: those it lists in overrides (a list of mod ids) or in dependencies."""
+    over = meta.get("overrides", [])
+    import mod_releases
+    if not isinstance(over, list) or not all(mod_releases.valid_id(x) for x in over):
+        problem('mod.json: overrides must list mod ids, such as "overrides": ["other.mod"]')
+        over = []
+    deps = meta.get("dependencies", {})
+    return set(over) | (set(deps) if isinstance(deps, dict) else set())
+
+
+def resources(p: dict) -> dict[str, dict]:
+    """What a pack changes that another pack could change too: kind -> {resource: how to name it}."""
+    c = p["content"] or {}
+    out = {"file": {r.casefold(): f"files/{r}" for r in p["files"]},
+           "texture": {k: f"texture {k:016x}" for k in p["rows"]},
+           "cell": {}, "stadium place": {}, "memory": {}, "name": {}}
+    for table, rows in (c.get("tables") or {}).items():
+        for key, edits in (rows or {}).items():
+            for column in (edits if isinstance(edits, dict) else {}):
+                out["cell"][(table.casefold(), str(key), column)] = f"table {table} row {key} column {column}"
+    for name, t in (c.get("stadiums") or {}).items():
+        if isinstance(t.get("replaces"), str):
+            out["stadium place"][t["replaces"]] = f"the stadium {t['replaces']} (replaces)"
+        elif isinstance(t.get("name", name.upper()), str):
+            out["name"][("stadium", mod_content.plain(t.get("name", name.upper())))] = f"the stadium name {t.get('name', name.upper())}"
+    for name, t in (c.get("teams") or {}).items():
+        if isinstance(t.get("name", name.upper()), str):
+            out["name"][("team", mod_content.plain(t.get("name", name.upper())))] = f"the team name {t.get('name', name.upper())}"
+    for name, q in (c.get("players") or {}).items():
+        last = q.get("last_name", name.upper()); first = q.get("first_name", last)
+        if isinstance(last, str) and isinstance(first, str):
+            out["name"][("player", mod_content.plain(f"{first} {last}"))] = f"the player name {first} {last}"
+    for kind in ("players", "teams", "stadiums"):
+        for name in (c.get(kind) or {}):
+            out["name"][(kind, "key", name)] = f"the {kind[:-1]} {name} (its key in content.json)"
+    for m in c.get("memory") or []:
+        try:
+            at = int(m["address"], 0) if isinstance(m.get("address"), str) else m.get("address")
+            size = m.get("bytes", 4)
+            if type(at) is int and type(size) is int:
+                for a in range(at, at + size):
+                    out["memory"][a] = f"memory {at:#x}"
+        except (ValueError, TypeError):
+            continue  # memory_lines says what is wrong with it
+    return out
+
+
+ALWAYS_APART = {"name"}  # two mods never add things of the same name, declared or not
+WARN_ONLY = {"texture"}  # pictures do not reach saves: the later pack's picture is shown, and the overlap is a warning
+
+
+def overlaps(packs: list[dict]) -> list[dict]:
+    """Every pair of packs (in build order, lowest priority first) that change the same thing: {"level": "error"|"warning",
+    "mods": [earlier folder, later folder], "kind", "resource", "text"}. Allowed without a word when the later pack names the earlier
+    one in overrides or dependencies (it is made to go on top of it); never for names (ALWAYS_APART)."""
+    out, res = [], [resources(p) for p in packs]
+    for i, low in enumerate(packs):
+        for j in range(i + 1, len(packs)):
+            high = packs[j]
+            declared = low["key"] in high["declares"]
+            backwards = high["key"] in low["declares"] and not declared
+            for kind in res[i]:
+                shared = res[i][kind].keys() & res[j][kind].keys()
+                if not shared or declared and kind not in ALWAYS_APART:
+                    continue
+                if kind in ALWAYS_APART:
+                    for name in sorted(shared, key=str):
+                        what = res[j][kind][name]
+                        out.append({"level": "error", "mods": [low["folder"], high["folder"]], "kind": kind, "resource": what,
+                                    "text": f"{high['folder']}: {what} is also used by {low['folder']}; rename it in one of them"})
+                    continue
+                first = sorted(shared, key=str)[0]
+                what = res[j][kind][first] + (f" and {len(shared) - 1} more" if len(shared) > 1 else "")
+                if kind == "memory":
+                    what = f"memory {min(shared):#x}" + (f" to {max(shared):#x}" if len(shared) > 1 else "")
+                if backwards:
+                    hint = (f"{low['folder']} declares it goes on top of {high['folder']}, but {high['folder']} comes later (priority "
+                            f"{high['priority']} against {low['priority']}); give {low['folder']} the higher priority")
+                else:
+                    hint = (f"{high['folder']} would win (priority {high['priority']} against {low['priority']}); if that is meant, "
+                            f"its mod.json declares \"overrides\": [\"{low['key']}\"], otherwise turn one of them off")
+                level = "warning" if kind in WARN_ONLY and not backwards else "error"
+                out.append({"level": level, "mods": [low["folder"], high["folder"]], "kind": kind, "resource": what,
+                            "text": f"{high['folder']}: {what} is also changed by {low['folder']}; {hint}"})
+    return out
+
+
+def enabled(mods: Path, listing: Path) -> list[str]:
+    """The folders of the mods that are on (not .off, not switched off in DATA/mods.list), without writing anything."""
+    off = set()
+    if listing.is_file():
+        off = {p[1] for p in (l.split("\t") for l in listing.read_text(encoding="utf-8", errors="replace").splitlines()) if len(p) == 3 and p[0] == "0"}
+    return sorted(d.name for d in mods.iterdir() if (d / "mod.json").is_file() and not d.name.startswith(".")
+                  and not d.name.casefold().endswith(".off") and d.name not in off) if mods.is_dir() else []
+
+
+def conflicts(mods: Path, folders, focus) -> list[str]:
+    """Why these installed folders cannot be on together, as far as it concerns one of focus: the overlaps refused and mods that are
+    the same mod. Read from the packs alone (no disc): every way of turning mods on asks this first (restreet mod-switch, mod-add,
+    lock import); play and validation with the disc find the rest (ids, names of the game's own)."""
+    plain = lambda f: f[:-4] if f.casefold().endswith(".off") else f  # a folder turned off by its name is turned on as plain(f)
+    focus = {plain(f) for f in focus}
+    where = lambda f: mods / f if (mods / f).is_dir() or not (mods / f"{f}.off").is_dir() else mods / f"{f}.off"
+    packs = load_packs(mods, None, None, selected=[where(plain(f)) for f in sorted(set(folders))])[0]
+    out = [o["text"] for o in overlaps(packs) if o["level"] == "error" and focus & {plain(m) for m in o["mods"]}]
+    for ident, same in installed(mods).items():
+        if len(same) > 1 and focus & {plain(f) for f in same}:
+            out.append(f"{same[1]}: it is the same mod as {same[0]} ({ident}); keep one of the two folders")
+    return out
+
+
+def load_packs(mods: Path, rows: dict | None, base: Path | None, skip=frozenset(), *, selected=None, standalone=False) -> tuple[list[dict], list[str], list[str]]:
     """Read every pack of a folder (or the one pack the folder is); returns packs, errors and warnings, none of them fatal here."""
     packs, errors, warnings = [], [], []
-    if not mods.is_dir():
-        return packs, [f"mods folder does not exist: {mods}"], warnings
-    entries = [mods] if (mods / "mod.json").exists() else sorted(mods.iterdir(), key=lambda p: p.name)
+    if selected is not None:
+        entries = list(selected)
+        if len(set(d.name.casefold() for d in entries)) != len(entries):
+            return [], ["selected packs must have distinct folder names"], []
+    else:
+        if not mods.is_dir():
+            return packs, [f"mods folder does not exist: {mods}"], warnings
+        entries = [mods] if (mods / "mod.json").exists() else sorted(mods.iterdir(), key=lambda p: p.name)
+    import mod_releases
+    import versions
+    target = versions.load()
+    mod_ids, manifests = {}, {}
     for directory in entries:
         label = directory.resolve().name
         problem = lambda text, label=label: errors.append(f"{label}: {text}")
         warn = lambda text, label=label: warnings.append(f"{label}: {text}")
-        if label.startswith(".") or label.casefold().endswith(".off") or directory.name.casefold() in OS_FILES or label in skip:
+        if selected is None and (label.startswith(".") or label.casefold().endswith(".off") or directory.name.casefold() in OS_FILES or label in skip):
             continue
         if directory.is_symlink():
             problem("symlink is not allowed; copy the pack folder itself")
             continue
         if not directory.is_dir():
-            warn("ignored: a pack is a folder" + ("; unpack this archive first" if directory.suffix.lower() in ARCHIVES else ""))
+            if selected is not None:
+                problem(f"expected a pack folder at {directory}")
+            else:
+                warn("ignored: a pack is a folder" + ("; unpack this archive first" if directory.suffix.lower() in ARCHIVES else ""))
             continue
         before = len(errors)
         manifest = directory / "mod.json"
@@ -204,11 +352,26 @@ def load_packs(mods: Path, rows: dict | None, base: Path | None, skip=frozenset(
                 if not isinstance(meta, dict):
                     problem("mod.json must be one {...} object")
                     meta = {}
+                version = meta.get("sdk", 1)
+                if type(version) is not int or not 1 <= version <= mod_content.SDK_VERSION:
+                    problem(f"mod.json: sdk must be a supported integer version (1..{mod_content.SDK_VERSION}), got {version!r}")
+                if "requires" in meta:
+                    verdict, why = mod_releases.compatibility(meta, target)
+                    if verdict == "incompatible":
+                        problem(f"mod.json: {why}")
+                if "id" in meta and not mod_releases.valid_id(meta["id"]):
+                    problem("mod.json: id must be a portable lowercase identifier")
+                ident = identity(label, meta)
+                if ident in mod_ids:
+                    problem(f"mod.json: {'id' if 'id' in meta else 'the mod'} {ident} already belongs to {mod_ids[ident]}; two packs are never the same mod")
+                else:
+                    mod_ids[ident] = label
                 for field in ("name", "version"):
                     if not isinstance(meta.get(field), str) or not meta[field].strip():
                         problem(f'mod.json: {field} must be a non-empty string, such as "{field}": "{EXAMPLES[field]}"')
                 if type(meta.get("priority")) is not int:
                     problem('mod.json: priority must be an integer without quotes, such as "priority": 50')
+        manifests[label] = meta
         game = files_below(directory / "files", problem)
         textures = files_below(directory / "textures", problem)
         content = None
@@ -245,39 +408,47 @@ def load_packs(mods: Path, rows: dict | None, base: Path | None, skip=frozenset(
         pictures = texture_rows(textures, problem, warn)
         if textures and not pictures and len(errors) == before:
             problem(f"no picture of textures/ is listed in {INDEX}")
+        declares = declarations(meta, problem)
         packs.append({"dir": directory, "folder": label, "name": meta.get("name"), "version": meta.get("version"),
-                      "priority": meta.get("priority"), "files": game, "rows": pictures, "content": content, "ok": len(errors) == before})
+                      "priority": meta.get("priority"), "files": game, "rows": pictures, "content": content, "ok": len(errors) == before,
+                      "key": identity(label, meta), "declares": declares})
+    if selected is None and mods.is_dir() and not (mods / "mod.json").exists():  # also the mods turned off: their ids stay theirs
+        for ident, folders in installed(mods).items():
+            if len(folders) > 1 and sum(f in mod_ids.values() for f in folders) < 2:  # two loaded ones: said above
+                errors.append(f"{folders[1]}: it is the same mod as {folders[0]} ({ident}); keep one of the two folders")
+    errors.extend(mod_releases.check_links(manifests, standalone=standalone))
     good = [p for p in packs if p["ok"]]
     # Equal priority resolves by pack directory name: stable and reproducible.
     good.sort(key=lambda p: (p["priority"], p["folder"]))
-    for i, low in enumerate(good):
-        for high in good[i + 1:]:
-            files = {r.casefold() for r in low["files"]} & {r.casefold() for r in high["files"]}
-            keys = low["rows"].keys() & high["rows"].keys()
-            if files or keys:
-                warnings.append(f"{high['folder']} replaces {len(files)} file(s) and {len(keys)} texture(s) of {low['folder']} (priority "
-                                f"{high['priority']} against {low['priority']})")
+    for o in overlaps(good):
+        (errors if o["level"] == "error" else warnings).append(o["text"])
     return good, errors, warnings
 
 
-def apply_content(base: Path, packs: list[dict], *, only_stadium=None, warnings=None) -> tuple[disc_layer.Layer | None, list[str], list[str]]:
-    """The layer with every pack's teams, players and table edits; its executable edits; what is wrong."""
+def apply_content(base: Path, packs: list[dict], *, only_stadium=None, warnings=None, metrics=None, ids=None, record=None) -> tuple[disc_layer.Layer | None, list[str], list[str]]:
+    """The layer with every pack's teams, players and table edits; its executable edits; what is wrong. ids gets the ids given to
+    each mod's players, teams and stadiums (mod_content.Content.ids, by mod id or else folder); record is DATA/mod-ids.json's
+    "mods", the ids they keep."""
     if not any(p["content"] for p in packs):
         return None, [], []
     layer, errors = disc_layer.Layer(base), []
-    content = mod_content.Content(layer)
+    content = mod_content.Content(layer, record)
     for p in packs:
         if p["content"]:
             try:
-                content.apply(p["folder"], p["content"], p["dir"])
+                content.apply(p["folder"], p["content"], p["dir"], owner=p.get("key"), declared=p.get("declares", ()), alias=p["folder"])
             except ValueError as e:
                 errors.append(f"{p['folder']}: content.json: {e}")
     if errors:
         return None, [], errors
     try:
         patches = content.finish(only_stadium)
+        if metrics is not None:
+            metrics.update(content.metrics, cache={"hits": content.cache.hits, "misses": content.cache.misses})
         if warnings is not None:
             warnings.extend(content.warnings)
+        if ids is not None:
+            ids.update(content.ids)
     except ValueError as e:
         return None, [], [f"content.json: {e}"]
     for p in packs:
@@ -302,16 +473,16 @@ def base_rows(base: Path) -> tuple[list[str], dict]:
     return lines, rows
 
 
-def check(mods: Path, base: Path | None, *, skip=frozenset()) -> dict:
-    """Everything wrong with the packs, without building anything."""
+def check(mods: Path, base: Path | None, *, skip=frozenset(), metrics=None, selected=None, standalone=False, record=None) -> dict:
+    """Everything wrong with the packs, without building anything. record: as apply_content's."""
     rows = None
     if base:
         base = base.expanduser().resolve()
         rows = base_rows(base)[1]
-    packs, errors, warnings = load_packs(mods.expanduser(), rows, base, skip)
+    packs, errors, warnings = load_packs(mods.expanduser(), rows, base, skip, selected=selected, standalone=standalone)
     if base:
-        errors += apply_content(base, packs, warnings=warnings)[2]
-    return {"packs": [{"folder": p["folder"], "name": p["name"], "version": p["version"], "files": len(p["files"]),
+        errors += apply_content(base, packs, warnings=warnings, metrics=metrics, record=record)[2]
+    return {"overlaps": overlaps(packs), "packs": [{"folder": p["folder"], "name": p["name"], "version": p["version"], "files": len(p["files"]),
                        "textures": len(p["rows"]),
                        "players": len((p["content"] or {}).get("players", {})), "teams": len((p["content"] or {}).get("teams", {})), "stadiums": len((p["content"] or {}).get("stadiums", {}))} for p in packs], "errors": errors, "warnings": warnings}
 
@@ -322,16 +493,21 @@ class PackErrors(ValueError):
         self.errors = errors
 
 
-def build(base: Path, mods: Path, output: Path, skip=frozenset(), *, only_stadium=None) -> dict:
+def build(base: Path, mods: Path, output: Path, skip=frozenset(), *, only_stadium=None, selected=None, metrics=None, packs_out=None, record=None) -> dict:
+    """Merge the packs into the layer `output`; returns the report. `packs_out`, a list, gets the packs merged (tools/snapshot_identity.py).
+    record: DATA/mod-ids.json's "mods", the ids each mod's players, teams and stadiums keep (apply_content)."""
     base = base.resolve(); output = output.expanduser().absolute()
     if output.resolve() == base:
         raise ValueError("output must not be the base layer")
     lines, rows = base_rows(base)
-    packs, errors, warnings = load_packs(mods, rows, base, skip)
+    packs, errors, warnings = load_packs(mods, rows, base, skip, selected=selected)
+    ids = {}
     if not errors:
-        layer, patches, errors = apply_content(base, packs, only_stadium=only_stadium or os.environ.get("RESTREET_ONLY_STADIUM"), warnings=warnings)
+        layer, patches, errors = apply_content(base, packs, only_stadium=only_stadium if selected is not None else only_stadium or os.environ.get("RESTREET_ONLY_STADIUM"), warnings=warnings, metrics=metrics, ids=ids, record=record)
     if errors:
         raise PackErrors(errors)
+    if packs_out is not None:
+        packs_out.extend(packs)
     winners = {}
     texture_winners = {}
     for pack in packs:  # lowest priority first
@@ -375,7 +551,8 @@ def build(base: Path, mods: Path, output: Path, skip=frozenset(), *, only_stadiu
             (stage / "textures" / INDEX).write_text("\n".join(index) + "\n", encoding="utf-8")
         (stage / "disc_manifest.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
         report = {"packs": [{"name": p["name"], "version": p["version"], "priority": p["priority"]} for p in packs],
-                  "game_overrides": len(winners), "texture_overrides": len(texture_winners), "warnings": warnings}
+                  "game_overrides": len(winners), "texture_overrides": len(texture_winners), "warnings": warnings, "ids": ids,
+                  "id_folders": {p["key"]: p["folder"] for p in packs if p["key"] in ids}}
         (stage / "mod-layer.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         if output.exists():
             if output.is_symlink() or not output.is_dir():
