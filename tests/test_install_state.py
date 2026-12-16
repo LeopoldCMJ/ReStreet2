@@ -141,9 +141,10 @@ class FakeInstall(unittest.TestCase):
 
     def test_legacy_with_a_program_compiles_and_trusts_the_translation_stamp(self):
         (self.build / "game").mkdir(); (self.build / "game/ps2run").write_bytes(b"exe")
-        (self.build / "tools").mkdir(); (self.build / "tools/eerecomp").write_bytes(b"translator")
+        eerecomp = self.build / "tools" / ("eerecomp.exe" if sys.platform == "win32" else "eerecomp")
+        (self.build / "tools").mkdir(); eerecomp.write_bytes(b"translator")
         (self.data / "disc/SLES_537.97").write_bytes(b"elf")
-        (self.build / "generated/stamp").write_text(install_state.translation_fingerprint(self.build / "tools/eerecomp", self.data / "disc/SLES_537.97"))
+        (self.build / "generated/stamp").write_text(install_state.translation_fingerprint(eerecomp, self.data / "disc/SLES_537.97"))
         (self.data / "layers/play/stamp").write_text(install_state.layer_stamps(self.data / "disc")["play"])
         r = self.install.status("clang 18")
         self.assertTrue(r["legacy"]); self.assertTrue(r["playable"])

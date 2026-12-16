@@ -27,7 +27,7 @@ class Decisions(unittest.TestCase):
         for rel, text in files.items():
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True); (self.root / rel).write_text(text)
         build = self.data / "build"
-        for rel, data in {"disc/disc_manifest.tsv": b"# disc\n", "disc/layer0/SLES_537.97": b"\x7fELF game", "build/tools/eerecomp": b"translator",
+        for rel, data in {"disc/disc_manifest.tsv": b"# disc\n", "disc/layer0/SLES_537.97": b"\x7fELF game", "build/tools/eerecomp" + (".exe" if sys.platform == "win32" else ""): b"translator",
                           "build/game/ps2run": b"program"}.items():
             (self.data / rel).parent.mkdir(parents=True, exist_ok=True); (self.data / rel).write_bytes(data)
         self.install = install_state.Install(self.root, self.data, build, self.data / "disc", build / "game/ps2run")

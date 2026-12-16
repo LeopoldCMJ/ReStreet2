@@ -1,5 +1,6 @@
 """The launcher's game loop (tools/restreet_games.py) with a stand-in game (tests/fake_game.py): starts, restarts, crashes, quits."""
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -19,7 +20,7 @@ class Launcher:
     def __init__(self, out: Path, port: int):
         self.out = out
         out.mkdir()
-        make = lambda online, note: ([sys.executable, str(HERE / "fake_game.py"), str(out)], dict(online["env"]) if online else {})
+        make = lambda online, note: ([sys.executable, str(HERE / "fake_game.py"), str(out)], dict(os.environ, **(online["env"] if online else {})))  # Windows: no socket without SYSTEMROOT
         self.loop = rg.GameLoop(make, str(out), "g", "e", None, port, upnp=False, log=lambda **kw: None,
                                 party_timing=dict(ping_every=0.2, silent_after=1.5))
         self.rc = None

@@ -90,7 +90,7 @@ print(json.dumps({"packs": [], "errors": [], "warnings": [], "metrics": {},
         for _ in range(2):
             out = json.loads(self.command(*args))
             self.assertEqual(out["ran"], ident)
-            self.assertEqual(Path(out["pack_path"]).resolve(), self.pack.resolve())  # macOS: /var is a link to /private/var
+            self.assertEqual(Path(out["pack_path"]).resolve(), self.pack.resolve())  # macOS: /var is a link; Windows: 8.3 temp path
             self.assertEqual(out["target"]["commit"], rt.SHA[ident])
             self.assertEqual(self.rt.effective(), "bundled")
             self.assertEqual(self.rt.state()["pinned"], "v0.2.0-beta.1")
