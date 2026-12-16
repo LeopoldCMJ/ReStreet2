@@ -180,7 +180,8 @@ bool open_folder(const std::string &path) {
             std::uint32_t layer = 0;
             std::uint64_t start_sector = 0, size_bytes = 0;
             std::string iso_path, local_rel;
-            if (ss >> layer >> start_sector >> size_bytes >> iso_path >> local_rel) {
+            // The path is the rest of the line: it may hold spaces (macOS keeps the data under "Application Support").
+            if (ss >> layer >> start_sector >> size_bytes >> iso_path >> std::ws && std::getline(ss, local_rel)) {
                 const std::uint32_t file_id = static_cast<std::uint32_t>(vdisc->files.size());
                 vdisc->files.push_back((base_dir / local_rel).string());
                 if (size_bytes > 0) {
