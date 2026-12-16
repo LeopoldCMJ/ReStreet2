@@ -13,7 +13,12 @@ sys.path.insert(0, str(HERE.parent / "tools"))
 sys.path.insert(0, str(HERE))
 import restreet_games as rg  # noqa: E402
 from test_control import Client  # noqa: E402
-from test_party import wait  # noqa: E402
+from test_party import wait as party_wait  # noqa: E402
+
+
+def wait(cond, timeout=20.0):
+    """Longer than test_party's: a restart stops and starts a Python process, slow on Windows runners."""
+    return party_wait(cond, timeout)
 
 
 class Launcher:
@@ -112,7 +117,7 @@ class GameLoopTest(unittest.TestCase):
     def test_runtime_reports_end(self):
         h, m = self.pair()
         m.client.send("ended\tthe computers no longer play the same match (from frame 300)")
-        self.assertTrue(wait(lambda: len(h.runs()) == 3 and len(m.runs()) == 3))
+        self.assertTrue(wait(lambda: len(h.runs()) == 3 and len(m.runs()) == 3), f"host {len(h.runs())} runs, member {len(m.runs())}")
         self.assertIn("same match", h.runs()[2]["RESTREET_LOBBY_NOTE"])
 
 
