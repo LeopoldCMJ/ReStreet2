@@ -1,0 +1,91 @@
+name: Prepare release
+on:
+  push:
+    tags: ["v*", "launcher-v*"]
+  workflow_dispatch:  # unsigned rehearsal of both packages at the selected commit
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      runtime_ref: ${{ steps.pin.outputs.ref }}
+      runtime_commit: ${{ steps.pin.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 tools/release.py check
+      - id: pin
+        run: |
+          ref=HEAD
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python3 tools/release.py check-tag "$GITHUB_REF_NAME"
+            PYTHONPATH=tools python3 -c 'import release_signing; release_signing.public_key(".")'
+            case "$GITHUB_REF_NAME" in
+              launcher-v*)
+                ref=$(cat launcher/restreet-tag.txt)
+                [[ "$ref" =~ ^v[0-9][0-9a-zA-Z.+-]*$ ]]
+                git rev-parse --verify "refs/tags/$ref^{commit}"
+                git show "refs/tags/$ref:release-key.pub" | cmp - release-key.pub
+                git show "refs/tags/$ref:versions.json" | python3 -c 'import json,sys; assert "v"+json.load(sys.stdin)["components"]["runtime"] == sys.argv[1]' "$ref"
+                ;;
+              *) ref="$GITHUB_REF_NAME" ;;
+            esac
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --verify "$ref^{commit}")" >> "$GITHUB_OUTPUT"
+
+  qualify:
+    needs: preflight
+    uses: ./.github/workflows/test.yml
+    with:
+      runtime_ref: ${{ needs.preflight.outputs.runtime_ref }}
+      runtime_commit: ${{ needs.preflight.outputs.runtime_commit }}
+
+  package:
+    needs: [preflight, qualify]
+    runs-on: ubuntu-24.04
+    # the signing seed is a secret of the `release` environment, which only release tags may use; rehearsals run without it
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ReStreet-*
+          merge-multiple: true
+          path: installers
+      - name: Rebuild the runtime twice and compare
+        run: |
+          tag=v$(python3 -c 'import json; print(json.load(open("versions.json"))["components"]["runtime"])')
+          python3 tools/release_package.py build "$tag" first
+          python3 tools/release_package.py build "$tag" second
+          diff -r first second
+          (cd first && sha256sum --check SHA256SUMS)
+      - name: Rehearse both packages without credentials
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          tag=launcher-v$(python3 -c 'import json; print(json.load(open("versions.json"))["components"]["launcher"])')
+          python3 tools/release_package.py build "$tag" second-launcher --installers installers
+          mkdir output
+          mv first output/runtime
+          mv second-launcher output/launcher
+      - name: Sign and verify the tagged package
+        if: github.event_name == 'push'
+        env:
+          RESTREET_SIGNING_SEED: ${{ secrets.RESTREET_SIGNING_SEED }}
+          RESTREET_EXPECT_COMMIT: ${{ needs.preflight.outputs.runtime_commit }}
+          RESTREET_TAG: ${{ needs.preflight.outputs.runtime_ref }}
+        run: |
+          python3 tools/release_package.py build "$GITHUB_REF_NAME" output --sign --installers installers
+          (cd output && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+          path: output/
+          if-no-files-found: error
