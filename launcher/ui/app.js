@@ -148,6 +148,12 @@ async function afterCheck() {
   if (s.setup_done) {
     let rebuild = { needed: false };
     try { rebuild = await invoke("rebuild_needed"); } catch (e) { console.error(e); }
+    if (rebuild.setup_needed) {  // the extracted disc is gone: setup again with the disc image (a build cannot extract it)
+      s.setup_done = false;
+      if (!$("disc-path").value) $("disc-path").value = s.disc || "";
+      updateStart();
+      return goHome();
+    }
     if (rebuild.needed) return runBuild(rebuild);
     return goHome();
   }
@@ -182,6 +188,7 @@ async function chooseDisc() {
 function updateStart() {
   const ready = state.info.settings.setup_done;
   const resume = !ready && discPath() && state.info.settings.disc === discPath();
+  show("play-clean", ready && !state.modError && state.modCount > 0);
   $("play").disabled = state.busy || (!ready && !discPath());
   $("play").textContent = state.modError ? "Start without mods" : resume ? "Resume & play" : ready ? "Play" : "Start";
   $("play-status").textContent = state.modError ? "Fix or disable the highlighted mods, or skip all mods for this session."
@@ -397,7 +404,8 @@ async function startSetup(disc) {
 async function runBuild(info) {
   job.kind = "build";
   resetJobView("build");
-  if (info && info.bundled) $("setup-line").textContent = `ReStreet ${info.built_with || "?"} -> ${info.bundled}`;
+  if (info && info.reasons && info.reasons.length) $("setup-line").textContent = `Building again: ${info.reasons.join("; ")}`;
+  else if (info && info.bundled) $("setup-line").textContent = `ReStreet ${info.built_with || "?"} -> ${info.bundled}`;
   let out;
   try {
     out = await invoke("run_build", { onEvent: channel(onJobEvent) });
@@ -432,8 +440,7 @@ async function goHome() {
   await Promise.all([loadMods(), loadKnownMods()]);
 }
 
-async function play() {
-  const withoutMods = state.modError;
+async function play(withoutMods = state.modError) {
   busy(true);
   $("play").textContent = "Starting…";
   $("play-status").textContent = "Starting the game…";
@@ -472,7 +479,7 @@ async function play() {
 
 function busy(on) {
   state.busy = on;
-  for (const el of document.querySelectorAll("#screen-home button, #screen-home select, #mod-list input")) el.disabled = on;
+  for (const el of document.querySelectorAll("#screen-home button, #screen-home select, #mod-list input, #releases input")) el.disabled = on;
   if (!on) {
     $("mod-known").disabled = $("mod-known").options.length < 2;
     $("mod-add-known").disabled = !$("mod-known").value;
@@ -506,6 +513,20 @@ function modRow(m) {
   const folder = m.folder || (m.path || "").split("/").pop();
   name.textContent = m.name || folder;
   main.append(name);
+  if (m.version || m.compatibility) {
+    const detail = document.createElement("div");
+    detail.className = "small muted";
+    detail.textContent = [m.version, m.compatibility?.replaceAll("_", " ")].filter(Boolean).join(" · ");
+    detail.title = m.compatibility_reason || "";
+    main.append(detail);
+  }
+  if (m.release) {
+    const versions = document.createElement("button");
+    versions.className = "ghost small-btn";
+    versions.textContent = "Versions";
+    versions.onclick = () => findReleases(m.release.repo, m.release.manifest.id);
+    main.append(versions);
+  }
   const errors = Array.isArray(m.errors) ? m.errors : [];
   if (errors.length) {
     const ul = document.createElement("ul");
@@ -550,6 +571,7 @@ async function loadKnownMods() {
   for (const k of known) {
     const o = document.createElement("option");
     o.value = k.name;
+    if (!k.pinned && k.source) o.dataset.repo = k.source;
     o.textContent = k.name;
     select.append(o);
   }
@@ -599,13 +621,261 @@ let update = null;
 async function checkUpdate() {
   try { update = await invoke("check_update"); } catch (e) { console.warn("update check:", e); return; }
   if (!update || !update.newer || update.skipped) return;
-  $("update-text").textContent = `ReStreet ${update.latest} is available (you have ${update.current}).`;
+  $("update-text").textContent = `ReStreet Launcher ${update.latest} is available (you have ${update.current}).`;
   show("update-banner");
 }
 
 // ------------------------------------------------------------------------------------------------
 
+// The manager owns the review token. The page never builds a download URL or
+// infers compatibility from version strings.
+let runtimeState, available, review, modVersions = [];
+let choices = Object.create(null);
+
+function resetReview() {
+  review = null;
+  choices = Object.create(null);
+  show("runtime-review", false);
+  show("runtime-apply", false);
+}
+
+async function versionJob(statusId, action) {
+  if (state.busy) return;
+  busy(true);
+  const status = $(statusId);
+  status.classList.remove("failure");
+  status.textContent = "Checking…";
+  const request = async (args, cmd = "runtimes") => {
+    const out = await invoke(cmd, { args, onEvent: channel(e => {
+      if (e.event === "log" && e.text) status.textContent = e.text;
+      if (e.event === "stage") status.textContent = e.label || e.name;
+      if (e.event === "progress" && e.total) status.textContent = `Preparing… ${Math.floor(100 * e.done / e.total)}%`;
+    }) });
+    if (!out.ok || !out.result) throw Error(errorText(out, "The operation failed."));
+    return out.result;
+  };
+  try { status.textContent = await action(request) || ""; }
+  catch (e) {
+    status.classList.add("failure");
+    status.textContent = e.message || String(e);
+  } finally { busy(false); }
+}
+
+const runtimeJob = action => versionJob("runtime-status", action);
+const modJob = action => versionJob("release-status", action);
+const prereleases = () => $("mod-pre").checked ? ["prereleases"] : [];
+const compatible = v => ["compatible", "verified"].includes(v.status);
+const releaseLabel = v => `${v.manifest.id} · ${v.manifest.version} (${v.manifest.tag}) · ${v.status}${v.manifest.manual_setup ? " · manual setup" : ""}`;
+
+function runtimeOptions() {
+  resetReview();
+  if (!runtimeState) return;
+  const mode = $("runtime-channel").value;
+  const selected = available?.channels[mode] || (mode === "pinned" && runtimeState.pinned) || runtimeState.running;
+  const ids = new Set([...(available?.releases || []).map(r => r.id), available?.main?.id,
+    ...runtimeState.installed.map(r => r.id), runtimeState.pinned, "bundled"]);
+  const target = $("runtime-target");
+  target.replaceChildren();
+  for (const id of ids) {
+    if (!id || (mode === "pinned" && id === "bundled")) continue;
+    const label = id.startsWith("main-") ? "main @ " + id.slice(5, 17) : id;
+    target.add(new Option(label + (id === runtimeState.running ? " · active" : ""), id));
+  }
+  if ([...target.options].some(o => o.value === selected)) target.value = selected;
+}
+
+async function readRuntime(request) {
+  runtimeState = await request(["state"]);
+  const current = runtimeState.installed.find(r => r.id === runtimeState.running) || runtimeState.bundled;
+  const v = current.components || {};
+  $("runtime-channel").value = runtimeState.channel;
+  $("runtime-summary").textContent = `${current.label} · Engine ${v.engine} · SDK ${v.sdk}`;
+  $("runtime-current").textContent = `Runtime ${v.runtime} · Game ${v.game} · Launcher ${state.info.launcher_version}\n${current.commit || ""}`;
+  show("runtime-rollback", !!runtimeState.previous);
+  const previous = runtimeState.installed.find(r => r.id === runtimeState.previous);
+  $("runtime-rollback").textContent = "Roll back to " + (previous?.label || runtimeState.previous);
+  if (available) available.channels.pinned = runtimeState.pinned;
+  runtimeOptions();
+}
+
+function findReleases(repo, id) {
+  $("releases").open = true;
+  $("mod-repo").value = repo;
+  $("releases").scrollIntoView({ block: "nearest" });
+  show("mod-options", false);
+  modJob(async request => {
+    const result = await request(["list", repo, ...prereleases()], "mod_releases");
+    const options = result.versions.filter(v => !id || v.manifest.id === id);
+    modVersions = options.filter(compatible);
+    $("mod-version").replaceChildren(...modVersions.map((v, i) => new Option(releaseLabel(v), String(i))));
+    show("mod-options", !!modVersions.length);
+    describeRelease();
+    return [modVersions.length ? "" : "No compatible published releases found.",
+      ...options.filter(v => !compatible(v)).map(v => `${v.manifest.version} — ${v.why}`), ...result.warnings].filter(Boolean).join("\n");
+  });
+}
+
+function describeRelease() {
+  const v = modVersions[$("mod-version").selectedIndex];
+  if (!v) return;
+  const m = v.manifest;
+  $("mod-detail").textContent = [v.repo, m.commit, `Engine ${m.requires.engine} · SDK ${m.requires.sdk} · format ${m.sdk}`,
+    `SHA-256 ${m.sha256}`, m.manual_setup ? "Manual setup required. The mod will remain off." : ""].filter(Boolean).join("\n");
+}
+
+function choiceRow(mod) {
+  const row = document.createElement("div");
+  row.className = "small";
+  const label = document.createElement("div");
+  const choice = choices[mod.mod];
+  label.textContent = `${mod.mod} · ${mod.version || "local"} · ${choice === "disable" ? "will disable" :
+    !mod.enabled ? "off" : choice ? "switch to " + choice.tag : mod.status} — ${mod.why}`;
+  if (mod.enabled && mod.status === "incompatible") label.classList.add("blocked");
+  row.append(label);
+  if (!mod.enabled && !choice) return row;
+  const controls = document.createElement("div");
+  controls.className = "version-row";
+  const change = (title, action) => {
+    const button = document.createElement("button");
+    button.className = "ghost small-btn";
+    button.textContent = title;
+    button.onclick = action;
+    controls.append(button);
+  };
+  const setChoice = value => {
+    if (value) choices[mod.mod] = value;
+    else delete choices[mod.mod];
+    previewSwitch();
+  };
+  if (choice) change("Keep installed", () => setChoice(null));
+  if (mod.enabled) change("Disable", () => setChoice("disable"));
+  if (mod.repo) change("Compatible versions", () => runtimeJob(async request => {
+    const r = await request(["mod-list", mod.repo, review.id, ...prereleases()]);
+    const options = r.versions.filter(v => v.manifest.id === mod.id && compatible(v) && !v.manifest.manual_setup);
+    if (!options.length) return ["No compatible replacement ready to use.", ...r.warnings].join("\n");
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", "Replacement for " + mod.mod);
+    select.add(new Option("Choose a version…", ""));
+    options.forEach((v, i) => select.add(new Option(releaseLabel(v), String(i))));
+    select.onchange = () => {
+      if (!select.value) return;
+      const { tag, sha256 } = options[select.value].manifest;
+      setChoice({ tag, sha256 });
+    };
+    controls.querySelector("select")?.remove();
+    controls.append(select);
+    return r.warnings.join("\n");
+  }));
+  row.append(controls);
+  return row;
+}
+
+function previewSwitch() {
+  const target = $("runtime-target").value;
+  review = null;
+  show("runtime-review", false);
+  show("runtime-apply", false);
+  runtimeJob(async request => {
+    if (!target) throw Error("Check for updates and select a runtime first.");
+    const p = await request(["plan", target, JSON.stringify(choices)]);
+    review = p;
+    const changes = [...p.components, ...p.formats].filter(c => c.name !== "launcher" && (c.change !== "same" || ["sdk", "engine"].includes(c.name)));
+    const short = id => id.startsWith("main-") ? "main @ " + id.slice(5, 17) : id;
+    const heading = document.createElement("strong");
+    heading.textContent = short(p.from) + " → " + short(p.id);
+    const commit = document.createElement("code");
+    commit.textContent = p.target.commit || "";
+    const names = { sdk: "SDK", engine: "Engine", game: "Game", runtime: "Runtime" };
+    const details = [
+      p.target.checks?.why,
+      ...(p.log?.commits || []).map(c => c.sha.slice(0, 8) + " " + c.message),
+      ...changes.map(c => (names[c.name] || c.name.replaceAll("_", " ")) + "   " +
+        (c.from === c.to ? c.to + " (unchanged)" : c.from + " → " + c.to)),
+      "Build · " + p.build.why,
+      `Disc · ${p.disc}   /   Source · ${p.verify}`,
+      p.save_backup.required ? "Card backup required — " + p.save_backup.why.join(", ") : "No card backup required.",
+      ...p.refused,
+    ].filter(Boolean).join("\n");
+    $("runtime-changes").replaceChildren(heading, commit, document.createTextNode(details));
+    $("runtime-mods").replaceChildren(...p.mods.map(choiceRow));
+    const blocked = p.mods.some(m => m.enabled && m.status === "incompatible");
+    show("runtime-review");
+    show("runtime-apply", p.installable && !blocked && (p.from !== p.id || Object.keys(choices).length > 0));
+    $("runtime-review").scrollIntoView({ block: "nearest" });
+    return blocked ? "Select compatible replacements or disable the affected mods." : "";
+  });
+}
+
+async function refreshVersions(request) {
+  state.info = await invoke("app_info");
+  await readRuntime(request);
+  show("disc-panel", !state.info.settings.setup_done);
+  show("mod-options", false);
+  await Promise.all([loadKnownMods(), loadMods()]);
+}
+
+function wireVersions() {
+  $("versions").ontoggle = () => {
+    if ($("versions").open && !runtimeState) runtimeJob(readRuntime);
+  };
+  $("runtime-channel").onchange = runtimeOptions;
+  $("runtime-target").onchange = resetReview;
+  $("runtime-check").onclick = () => runtimeJob(async request => {
+    if (!runtimeState) await readRuntime(request);
+    available = await request(["list"]);
+    runtimeOptions();
+    const id = available.channels[$("runtime-channel").value];
+    return id ? `Offered version · ${id}` : "No release offered on this channel.";
+  });
+  $("runtime-save").onclick = () => runtimeJob(async request => {
+    const mode = $("runtime-channel").value;
+    const id = $("runtime-target").value;
+    if (mode === "pinned" && !id) throw Error("Select a release to pin first.");
+    await request(["channel", mode, ...(mode === "pinned" ? [id] : [])]);
+    await readRuntime(request);
+    return "Preference saved. Review a switch to change the active runtime.";
+  });
+  $("runtime-preview").onclick = previewSwitch;
+  $("runtime-cancel").onclick = () => { resetReview(); $("runtime-status").textContent = ""; };
+  $("runtime-apply").onclick = () => runtimeJob(async request => {
+    if (!review) return;
+    const args = ["use", review.id, review.confirmation, JSON.stringify(choices)];
+    resetReview();
+    await request(args);
+    await refreshVersions(request);
+    return "Runtime and mods validated. Ready to play.";
+  });
+  $("runtime-repair").onclick = () => runtimeJob(async request => {
+    resetReview();
+    const result = await request(undefined, "repair");
+    await refreshVersions(request);
+    if (!result.playable) throw Error("The runtime still needs setup. Check your disc and the log.");
+    return "Installation checked. Ready to play.";
+  });
+  $("runtime-rollback").onclick = () => runtimeJob(async request => {
+    resetReview();
+    await request(["rollback"]);
+    await refreshVersions(request);
+    return "Previous runtime restored.";
+  });
+  $("mod-repo").oninput = () => show("mod-options", false);
+  $("mod-pre").onchange = () => { resetReview(); show("mod-options", false); };
+  $("mod-find").onclick = () => findReleases($("mod-repo").value);
+  $("mod-version").onchange = describeRelease;
+  $("mod-install").onclick = () => modJob(async request => {
+    const v = modVersions[$("mod-version").selectedIndex];
+    if (!v) return;
+    const m = v.manifest;
+    const result = await request(["install", v.repo, m.tag, m.sha256], "mod_releases");
+    resetReview();
+    show("mod-options", false);
+    await loadMods();
+    return `Installed ${m.id} ${result.version}.` + (result.setup_script ? ` Review the setup script before running it manually.\n${result.setup_script}` : "");
+  });
+}
+
 function wire() {
+  wireVersions();
   $("check-again").addEventListener("click", () => runCheck(true));
   $("check-continue").addEventListener("click", afterCheck);
   $("disc-path").addEventListener("input", () => { show("disc-error", false); updateStart(); });
@@ -616,12 +886,17 @@ function wire() {
   $("setup-other-disc").addEventListener("click", editDisc);
   $("setup-showlog").addEventListener("click", () => showLog());
   $("play").addEventListener("click", start);
+  $("play-clean").addEventListener("click", () => play(true));
   $("mods-refresh").addEventListener("click", loadMods);
   $("mods-folder").addEventListener("click", () => invoke("show_data_folder", { sub: "mods" }).catch((e) => toast(String(e))));
   $("mod-add-folder").addEventListener("click", () => addMod("folder"));
   $("mod-add-zip").addEventListener("click", () => addMod("zip"));
   $("mod-known").addEventListener("change", () => { $("mod-add-known").disabled = !$("mod-known").value; });
-  $("mod-add-known").addEventListener("click", () => addMod("known"));
+  $("mod-add-known").addEventListener("click", () => {
+    const repo = $("mod-known").selectedOptions[0]?.dataset.repo;
+    if (repo) findReleases(repo);
+    else addMod("known");
+  });
   $("copy-diag").addEventListener("click", copyDiagnostics);
   $("home-showlog").addEventListener("click", () => showLog());
   $("home-data").addEventListener("click", () => invoke("show_data_folder", { sub: null }).catch((e) => toast(String(e))));

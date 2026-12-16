@@ -94,6 +94,37 @@
         <p id="disc-error" role="alert" class="error-box" hidden></p>
       </div>
 
+      <details class="card versions" id="versions">
+        <summary>Versions <span id="runtime-summary" class="small muted"></span></summary>
+        <p id="runtime-current" class="small muted"></p>
+        <div class="version-row">
+          <select id="runtime-channel" aria-label="Release channel">
+            <option value="latest-beta">Latest beta</option>
+            <option value="latest-stable">Latest stable</option>
+            <option value="pinned">Pinned release</option>
+            <option value="latest-commit">Latest commit on main</option>
+          </select>
+          <button id="runtime-check" class="small-btn">Check for updates</button>
+          <button id="runtime-save" class="small-btn">Save preference</button>
+        </div>
+        <div class="version-row">
+          <select id="runtime-target" aria-label="Runtime to review"></select>
+          <button id="runtime-preview" class="small-btn">Review switch</button>
+          <button id="runtime-repair" class="ghost small-btn" title="Check the active installation and rebuild missing files">Repair active version</button>
+          <button id="runtime-rollback" class="ghost small-btn" hidden></button>
+        </div>
+        <p class="muted small">Checking and saving preferences never changes the running version. Installed versions work offline.</p>
+        <div id="runtime-review" hidden>
+          <div class="small" id="runtime-changes"></div>
+          <div id="runtime-mods"></div>
+          <div class="version-row">
+            <button id="runtime-apply" class="primary" hidden>Confirm switch</button>
+            <button id="runtime-cancel" class="ghost small-btn">Cancel</button>
+          </div>
+        </div>
+        <p role="status" id="runtime-status" class="small"></p>
+      </details>
+
       <div class="card">
         <div class="card-head">
           <h2>Mods <span id="mod-count" class="small muted">Optional</span></h2>
@@ -111,6 +142,22 @@
           <select id="mod-known" aria-label="Known mods"><option value="">Available mods…</option></select>
           <button id="mod-add-known" class="ghost small-btn" disabled>Add</button>
         </div>
+        <details id="releases" class="versions">
+          <summary>Choose a GitHub mod release</summary>
+          <div class="file-row">
+            <input id="mod-repo" aria-label="GitHub repository" placeholder="owner/repository or GitHub URL" spellcheck="false">
+            <button id="mod-find" class="small-btn">Find releases</button>
+          </div>
+          <label class="small"><input type="checkbox" id="mod-pre"> Include prereleases in version lists</label>
+          <div id="mod-options" hidden>
+            <div class="version-row">
+              <select id="mod-version" aria-label="Compatible mod version"></select>
+              <button id="mod-install" class="primary">Install selected version</button>
+            </div>
+            <p id="mod-detail" class="small muted"></p>
+          </div>
+          <p role="status" id="release-status" class="small"></p>
+        </details>
         <p role="status" id="mod-add-status" class="muted small" hidden></p>
       </div>
 
@@ -122,6 +169,7 @@
             <span class="small muted" id="play-detail"></span>
           </div>
         </div>
+        <button id="play-clean" class="ghost small-btn" hidden>Start without mods</button>
         <button id="play" class="play" disabled>Start</button>
       </div>
       <div class="footer-row">

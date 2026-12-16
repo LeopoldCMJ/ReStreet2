@@ -5,6 +5,18 @@ const { pathToFileURL } = require("node:url");
 const { join } = require("node:path");
 const { chromium } = require("playwright-core");
 
+async function capture(page, name, focus) {
+  const size = await page.evaluate(() => {
+    const main = document.querySelector("main");
+    return [main.scrollWidth, main.clientWidth];
+  });
+  assert(size[0] <= size[1], name + " requires horizontal scrolling");
+  const folder = process.env.RESTREET_UI_REVIEW;
+  if (!folder) return;
+  if (focus) await page.locator(focus).evaluate(el => el.scrollIntoView({ block: "start" }));
+  await page.screenshot({ path: join(folder, name + ".png"), animations: "disabled" });
+}
+
 function installBridge() {
   const mods = [];
   window.calls = [];
@@ -54,12 +66,14 @@ test("ISO, mod selection, pause, recovery and automatic play", async (t) => {
   await page.goto(pathToFileURL(join(__dirname, "../ui/index.html")).href);
   await page.waitForSelector("#screen-home");
   assert(await page.isDisabled("#play"));
+  await capture(page, "01-first-start");
   await page.click("#disc-choose");
   await page.click("#mod-add-folder");
   await page.click(".switch span");
   assert.equal(await page.isChecked("#mod-list input"), false);
   await page.click("#play");
   await page.waitForSelector('#setup-progress[aria-valuenow="40"]');
+  await capture(page, "02-preparing");
   await page.click("#setup-quit");
   await page.click("#setup-resume");
   await page.evaluate(() => finish({ ok: false, error: { code: "wrong_disc", text: "Wrong ISO" } }));
@@ -74,12 +88,127 @@ test("ISO, mod selection, pause, recovery and automatic play", async (t) => {
   await page.waitForSelector("#play:enabled");
   await page.evaluate(() => breakMod());
   await page.click("#mods-refresh");
-  await page.getByText("Start without mods").click();
+  await capture(page, "03-disabled-start", "#mod-list");
+  await page.getByRole("button", { name: "Start without mods" }).click();
   await page.evaluate(() => finish({ ok: true }));
   const calls = await page.evaluate(() => window.calls);
   assert(!calls.some(c => c.cmd === "check_disc"));
   assert.deepEqual(calls.filter(c => c.cmd === "run_setup").map(c => c.args.path),
     ["C:\\Games\\game test.iso", "C:\\Games\\game test.iso", "C:\\My folder\\my iso.iso"]);
   assert.deepEqual(calls.filter(c => c.cmd === "play").map(c => c.args.withoutMods), [false, true]);
+  assert.deepEqual(errors, []);
+});
+
+test("preview a main commit, choose a compatible replacement and explicitly confirm", async t => {
+  const browser = await chromium.launch(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 720, height: 540 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(String(e)));
+  await page.addInitScript(() => {
+    const sha = "a".repeat(40);
+    const id = "main-" + sha;
+    const versions = ["compatible", "incompatible"].map((status, i) => ({
+      status, repo: "owner/city", why: i ? "requires sdk 3.0.0" : "matches",
+      manifest: { id: "city", version: i ? "3.0.0" : "1.1.0", sha256: "b".repeat(64), tag: "v1.1.0",
+                  sdk: 2, requires: { sdk: "*", engine: "*" } },
+    }));
+    let active = "bundled";
+    const components = { runtime: "0.1.0", game: "0.1.0", engine: "0.1.0", sdk: "0.1.0" };
+    window.commands = [];
+    window.__TAURI__ = { core: { Channel: class {}, async invoke(cmd, args) {
+      switch (cmd) {
+        case "app_info": return { launcher_version: "0.1.0", host: {}, settings: { setup_done: true } };
+        case "system_check": return { ok: true, items: [] };
+        case "rebuild_needed": return { needed: false };
+        case "check_update": return null;
+        case "list_mods": return { ok: true, result: { mods: [
+          { folder: "city", enabled: true, name: "City", version: active === id ? "1.1.0" : "1.0.0",
+            compatibility: "compatible", release: versions[0] },
+          { folder: "harbour", enabled: true, name: "Harbour", version: "0.1.0", compatibility: "locally_validated" },
+        ] } };
+        case "repair":
+          window.commands.push(["repair"]);
+          return { ok: true, result: { playable: true, removed: [] } };
+        case "play":
+          window.commands.push(["play", args.withoutMods]);
+          return { ok: true };
+        case "known_mods": return [];
+        case "mod_releases":
+        case "runtimes": {
+          window.commands.push(args.args);
+          const [op, target, choice] = args.args;
+          let result = {};
+          if (op === "use") active = id;
+          if (op === "rollback") active = "bundled";
+          if (op === "state") result = { running: active, previous: active === id ? "bundled" : null,
+            channel: "latest-beta", installed: active === id ? [
+              { id, label: "main@" + sha.slice(0, 12), commit: sha, components: { ...components, sdk: "0.2.0" } },
+            ] : [], bundled: { label: "bundled", components } };
+          if (op === "list") result = { releases: [{ id: "v0.1.0" }], main: { id },
+            channels: { "latest-commit": id }, versions, warnings: [] };
+          if (op === "plan") {
+            const changes = JSON.parse(choice);
+            result = { id: target, from: "bundled", target: { commit: sha, checks: { why: "Required checks passed" } },
+              confirmation: "reviewed", components: [
+                { name: "engine", from: "0.1.0", to: "0.1.0", change: "same" },
+                { name: "sdk", from: "0.1.0", to: "0.2.0", change: "upgrade" },
+              ], formats: [], refused: [], installable: true, disc: "reused", verify: "first download",
+              save_backup: { required: true, why: ["the selected mod versions change"] },
+              build: { why: "Matching build outputs can be reused after verification" },
+              mods: [{ mod: "city", repo: "owner/city", id: "city", enabled: true, version: changes.city ? "1.1.0" : "1.0.0",
+                status: changes.city ? "keep" : "incompatible", why: changes.city ? "requirements match" : "requires SDK <0.2.0" }] };
+          }
+          if (op === "mod-list") result = { versions, warnings: [] };
+          if (op === "install") result = { version: "1.1.0" };
+          return { ok: true, result };
+        }
+        default: throw Error(cmd);
+      }
+    } } };
+  });
+  await page.goto(pathToFileURL(join(__dirname, "../ui/index.html")).href);
+  await page.click("#versions summary");
+  await page.waitForSelector("#runtime-target option", { state: "attached" });
+  await capture(page, "04-versions", "#versions");
+  await page.click("#runtime-repair");
+  await page.getByText("Installation checked. Ready to play.").waitFor();
+  await capture(page, "05-repaired", "#versions");
+  await page.click("#play-clean");
+  assert(await page.isChecked("#mod-list input"));
+  assert.deepEqual(await page.evaluate(() => commands.filter(a => ["repair","play"].includes(a[0]))),
+    [["repair"], ["play", true]]);
+  await page.selectOption("#runtime-channel", "latest-commit");
+  await page.click("#runtime-check");
+  await page.click("#runtime-preview");
+  assert.match(await page.textContent("#runtime-changes"), /a{40}/);
+  assert(await page.isHidden("#runtime-apply"));
+  await capture(page, "06-incompatible", "#runtime-review");
+  await page.getByText("Compatible versions", { exact: true }).click();
+  assert.equal(await page.locator("#runtime-mods option").count(), 2);
+  await page.selectOption("#runtime-mods select", "0");
+  await page.waitForSelector("#runtime-apply");
+  await capture(page, "07-confirm", "#runtime-review");
+  assert.equal(await page.evaluate(() => commands.some(a => a[0] === "use")), false);
+  await page.click("#runtime-apply");
+  assert.deepEqual(await page.evaluate(() => commands.find(a => a[0] === "use")),
+    ["use", "main-" + "a".repeat(40), "reviewed", JSON.stringify({ city: { tag: "v1.1.0", sha256: "b".repeat(64) } })]);
+  await page.waitForSelector("#runtime-rollback");
+  await capture(page, "08-switched", "#versions");
+  await page.click("#runtime-rollback");
+  await page.getByText("Previous runtime restored.").waitFor();
+  assert.equal(await page.evaluate(() => commands.filter(a => a[0] === "rollback").length), 1);
+  await capture(page, "09-rollback", "#versions");
+  await page.click("#releases summary");
+  await page.fill("#mod-repo", "owner/city");
+  await page.click("#mod-pre");
+  await page.click("#mod-find");
+  assert.equal(await page.locator("#mod-version option").count(), 1);
+  assert.match(await page.textContent("#release-status"), /requires sdk 3/);
+  await capture(page, "10-mod-picker", "#releases");
+  await page.click("#mod-install");
+  assert.deepEqual(await page.evaluate(() => commands.slice(-2)),
+    [["list", "owner/city", "prereleases"], ["install", "owner/city", "v1.1.0", "b".repeat(64)]]);
   assert.deepEqual(errors, []);
 });

@@ -46,7 +46,7 @@ case "$TRIPLE" in *windows*) py="$out/python.exe" ;; *) py="$out/bin/python3" ;;
 
 # What the restreet command needs from Python (README: numpy, Pillow) and the build tools it calls (cmake, ninja).
 # certifi: the certificates for downloads on a computer whose OpenSSL has none (minimal Linux; this Python on macOS)
-"$py" -m pip install --no-cache-dir --disable-pip-version-check --no-warn-script-location numpy pillow cmake ninja certifi
+"$py" -m pip install --no-cache-dir --disable-pip-version-check --no-warn-script-location numpy pillow cmake ninja certifi cryptography
 
 case "$TRIPLE" in *windows*)
     # pip's Scripts/*.exe name this machine's python.exe: the launcher puts the wheels' own cmake.exe and ninja.exe on PATH instead
