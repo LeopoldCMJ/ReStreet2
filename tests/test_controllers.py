@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Controller names and player seats (engine/host/controllers.hpp)."""
-import subprocess, tempfile, unittest
+import shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 HOST = Path(__file__).resolve().parent.parent / "engine" / "host"
@@ -39,6 +39,7 @@ int main() {
 }
 '''
 
+@unittest.skipIf(sys.platform == "win32" or not shutil.which("clang++"), "needs clang++ for this computer (the engine job builds it on Linux)")
 class Controllers(unittest.TestCase):
     def test_names_and_seats(self):
         with tempfile.TemporaryDirectory() as td:

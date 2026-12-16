@@ -620,9 +620,9 @@ class Runtimes:
                 raise
             checkpoint("extracting")
             for drop in ("launcher", ".github"): shutil.rmtree(part_tree / drop, ignore_errors=True)  # as stage_restreet.sh
-            (part_tree / ".restreet-tag").write_text(ident + "\n")
-            (part_tree / "VERSION").write_text((ident if is_tag(ident) else label(ident)) + "\n")
-            (part_tree / ".restreet-commit").write_text(t["commit"] + "\n")
+            (part_tree / ".restreet-tag").write_text(ident + "\n", newline="\n")
+            (part_tree / "VERSION").write_text((ident if is_tag(ident) else label(ident)) + "\n", newline="\n")
+            (part_tree / ".restreet-commit").write_text(t["commit"] + "\n", newline="\n")
             os.replace(part_tree, tree)
         checkpoint("extracted")
         if not (tree / "restreet").is_file() or not (tree / "versions.json").is_file():
