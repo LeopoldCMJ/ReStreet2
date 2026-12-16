@@ -55,6 +55,7 @@ def main(argv=None) -> int:
                     "default: a temporary one. Reuse the game's normal cache to make the first run faster")
     ap.add_argument("--no-widescreen", action="store_true")
     ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--progress", action="store_true", help="stream preparation frame counts before the JSON result")
     ap.add_argument("--keep-work", help="keep the temporary run directory here (diagnostics)")
     a = ap.parse_args(argv)
     card = Path(a.card).expanduser().resolve()
@@ -85,10 +86,11 @@ def main(argv=None) -> int:
         if os.environ.get("FS2_RUNNER_PRIVATE_DISPLAY"):
             env["FS2_RUNNER_PRIVATE_DISPLAY"] = os.environ["FS2_RUNNER_PRIVATE_DISPLAY"]
         t0 = time.monotonic()
+        if a.progress: env["PS2_PREPARE_PROGRESS"] = "1"
         with open(work / "game.log", "wb") as log:
             try:
-                rc = subprocess.run(argv_, cwd=a.cwd or str(Path(a.exe).resolve().parent), env=env, stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=a.timeout).returncode
+                rc = subprocess.run(argv_, cwd=a.cwd or str(Path(a.exe).resolve().parent), env=env, stdout=None if a.progress else log,
+                                    stderr=log, timeout=a.timeout).returncode
             except subprocess.TimeoutExpired:
                 rc = "timeout"
         text = (work / "game.log").read_text(errors="replace")

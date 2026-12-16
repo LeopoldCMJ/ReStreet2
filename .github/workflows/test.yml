@@ -44,7 +44,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libayatana-appindicator3-dev file xvfb
       - run: cd launcher/src-tauri && cargo test
-      - run: cd launcher && node --check ui/app.js && BUNDLES=appimage RESTREET_TAG=HEAD sh scripts/make_linux.sh
+      - run: cd launcher && npm ci && npm run check-ui && npm test
+      - run: cd launcher && BUNDLES=appimage RESTREET_TAG=HEAD sh scripts/make_linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReStreet-linux
+          path: launcher/dist/*.AppImage
       # the real app finds its bundled Python and restreet and runs them (launcher/src-tauri/src/commands.rs self_check)
       - run: |
           app=$(ls launcher/dist/*.AppImage)
@@ -113,3 +118,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cd launcher/src-tauri && cargo test
+      - run: cd launcher && RESTREET_TAG=HEAD sh scripts/make_dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReStreet-macos
+          path: launcher/dist/*.dmg

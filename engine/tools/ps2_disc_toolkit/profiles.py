@@ -100,9 +100,10 @@ def match_profile(disc_id, file_entries):
     return ProfileConfig()
 
 
-def collect_non_file_gaps(total_sectors, file_entries, custom_regions=None):
+def collect_non_file_gaps(total_sectors, file_entries, custom_regions=None, *, known_zero=()):
     """Return sorted disjoint [start_sector, end_sector) intervals not covered by ISO files or custom regions."""
-    occupied = []
+    # An ISO checksum pass can rule out whole ranges of padding before the scan.
+    occupied = list(known_zero)
     for entry in file_entries:
         count = (entry.size + SECTOR_SIZE - 1) // SECTOR_SIZE
         if count > 0:

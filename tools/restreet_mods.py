@@ -302,13 +302,13 @@ def base_rows(base: Path) -> tuple[list[str], dict]:
     return lines, rows
 
 
-def check(mods: Path, base: Path | None) -> dict:
+def check(mods: Path, base: Path | None, *, skip=frozenset()) -> dict:
     """Everything wrong with the packs, without building anything."""
     rows = None
     if base:
         base = base.expanduser().resolve()
         rows = base_rows(base)[1]
-    packs, errors, warnings = load_packs(mods.expanduser(), rows, base)
+    packs, errors, warnings = load_packs(mods.expanduser(), rows, base, skip)
     if base:
         errors += apply_content(base, packs, warnings=warnings)[2]
     return {"packs": [{"folder": p["folder"], "name": p["name"], "version": p["version"], "files": len(p["files"]),

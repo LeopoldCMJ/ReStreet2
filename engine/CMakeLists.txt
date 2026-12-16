@@ -641,6 +641,12 @@ if(PS2_GENERATED)
     target_include_directories(ps2game PRIVATE "${PS2_GENERATED}")
     target_link_libraries(ps2game PUBLIC ps2runtime)
     target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
+    # Every translated unit starts with this same header. Keep the PCH private
+    # to the game and leave other generators and compiler wrappers opt-in.
+    option(PS2_GAME_PCH "Precompile the translated game's shared header" OFF)
+    if(PS2_GAME_PCH AND EXISTS "${PS2_GENERATED}/units.hpp")
+        target_precompile_headers(ps2game PRIVATE "${PS2_GENERATED}/units.hpp")
+    endif()
 
     if(EMSCRIPTEN)
         set(PS2_WEB_ELF "" CACHE FILEPATH "Game executable preloaded as /game/core.elf")

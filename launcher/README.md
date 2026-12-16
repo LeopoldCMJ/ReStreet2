@@ -1,13 +1,16 @@
 # ReStreet launcher (macOS, Linux, Windows)
 
-A small app over the `restreet` command, for Apple Silicon Macs, 64-bit Linux PCs and 64-bit Windows PCs: a player with their own SLES-53797 disc image goes from the download to
-a match without opening a terminal. It adds no game logic: every step runs `restreet <command> --json` and shows its
-events (plan: [docs/launcher-plan.md](../docs/launcher-plan.md), Track B).
+A small app over the `restreet` command, for Apple Silicon Macs, 64-bit Linux PCs and 64-bit Windows PCs: a player with their own SLES-53797 disc image can get to a match without opening a terminal.
+
+After the automatic system check, browse for an ISO or paste its path, choose optional mods and press **Start**.
+The app calls `setup` once for both verification and installation. It launches the game on success and shows progress while
+creating the save card and preparing code. If a mod needs attention after extraction, fix or disable it or choose **Start without mods**.
+The last choice applies to one session. Scripts supplied by mods are never run automatically.
 
 ```
 launcher/
   restreet-tag.txt          the restreet release the app carries (the one place it is pinned)
-  package.json              only the Tauri CLI (dev dependency)
+  package.json              Tauri CLI and Playwright Core (development only)
   ui/                       index.html, style.css, app.js: plain files, no bundler, window.__TAURI__
   src-tauri/
     tauri.conf.json, Cargo.toml, build.rs, capabilities/default.json, icons/ (placeholders)
@@ -38,7 +41,7 @@ launcher/
 (`SDL2_DIR`, `CMAKE_FRAMEWORK_PATH`, `CMAKE_PREFIX_PATH`, `DYLD_FRAMEWORK_PATH`, `RESTREET_SDL2`). One JSON object per
 stdout line: `stage`, `progress`, `log`, `error`, `result`, `done`. Unknown events and fields are ignored; lines that
 are not JSON objects (and stderr) become log lines. The child runs in its own process group, so Quit stops cmake,
-ninja and the rest too; setup is resumable, so Quit then Resume simply runs `setup` again.
+ninja and the rest too; setup is resumable, so Pause then Resume simply runs `setup` again. Once extraction finishes, the ISO can be moved.
 
 Every run is written to `<data>/logs/launcher-<time>-<cmd>.log` (the last 40 are kept); the last 2000 lines across runs
 stay in memory for Copy diagnostics.
@@ -60,7 +63,7 @@ stay in memory for Copy diagnostics.
 
 ## Run it while developing
 
-Needs Rust (`rustup`), Node, and on this Mac what the README asks for `restreet` itself (or the bundled resources).
+Needs Rust, Node 18 or newer, the Tauri build dependencies for your platform and the Python dependencies listed in the main README (or bundled resources).
 
 ```sh
 cd launcher
@@ -74,7 +77,15 @@ and the first Python found among `RESTREET_PYTHON`, `launcher/resources/python`,
 To try the bundled Python and SDL2 from `tauri dev`: `sh scripts/fetch_python.sh && sh scripts/fetch_sdl2.sh`.
 
 Unit tests (protocol parser, version order, settings): `cd src-tauri && cargo test`.
-The page alone: `node --check ui/app.js`.
+From `launcher/`, `npm run check-ui` checks syntax. `npm test` exercises onboarding with a mock Tauri bridge and Chrome (or set `CHROME_BIN` to a Chromium executable).
+
+## Package the current code
+
+The packaging scripts archive a Git commit. Set `RESTREET_TAG=HEAD` to include the latest committed setup and runtime changes.
+For uncommitted changes use `npx tauri dev`. Release builds use the version in `restreet-tag.txt` unless overridden.
+
+The test workflow builds the Linux AppImage and Windows installer on each push. Its manual run also builds the Apple Silicon DMG.
+Find the packages under **Artifacts** on that run as `ReStreet-linux`, `ReStreet-windows-setup` and `ReStreet-macos`.
 
 ## Build the DMG
 
@@ -116,23 +127,17 @@ The update check picks this system's file from the release: `.dmg`, `.AppImage` 
 
 ## Which goal each part covers
 
-The plan's goals (from the "Launcher v1 Goals" doc) as this folder reads them:
+The launcher covers these tasks.
 
 | Goal | Where |
 |---|---|
 | 1. From download to a match without a terminal | `scripts/make_dmg.sh` (Python, numpy, Pillow, cmake, ninja, SDL2 and the restreet release inside the app), `docs/open-anyway.md` |
 | 2. System check, each requirement ready or missing | `system_check` (`doctor --json` + Apple Silicon + compiler), check screen |
 | 3. Compiler installed from the app | `install_compiler` (`xcode-select --install`, then waits), Install button; no step asks to type a command |
-| 4. Choose the disc | `choose_disc` (native picker, `.iso`), `check_disc`; wrong disc shows the command's `error.text` |
+| 4. Choose the disc | `choose_disc` (native picker, `.iso`) or paste a path. `run_setup` verifies the disc and reports `error.text` |
 | 5. Setup with stages, progress, quit and resume, log | `run_setup`, `cancel`, `show_log`; setup screen with named stages and a progress bar |
 | 6. Play, with a message on a crash | `play`; non-zero exit shows the last lines, Show log, Copy diagnostics |
 | 7. Mods: list, on/off, add from folder, .zip or known name | `list_mods`, `toggle_mod` (`mod-switch`), `add_mod`, `known_mods` |
 | 8. Updates | `check_update` (GitHub Releases, semver), banner with the download link; `rebuild_needed` + `run_build` after an update |
 | 9. Copy diagnostics | `copy_diagnostics`: macOS version, chip, launcher version, restreet version, mods, last 200 log lines (home folder shown as `~`) |
 | 10. Apple Silicon only, launcher without game logic, player's files in Application Support | `platform/` (arm64 check, data folder), everything else through `restreet` |
-
-## Not verified
-
-Rust was not installed where this was written: nothing here has been compiled or run in Tauri yet. The page was
-checked in a browser with a mocked `window.__TAURI__`. The packaging scripts have not been run end to end
-(`stage_restreet.sh HEAD` was). See the plan's "Not verified on this Mac yet".

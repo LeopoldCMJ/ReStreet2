@@ -159,6 +159,14 @@ pub struct AppInfo {
 #[tauri::command]
 pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     let restreet = state.restreet();
+    // A previous setup may have lost its build or extracted files. Offer
+    // resumable setup instead of repeatedly reporting a crash on Play.
+    let mut settings = state.settings.lock().unwrap().clone();
+    let data = state.host.data_dir();
+    let exe = if cfg!(windows) { "ps2run.exe" } else { "ps2run" };
+    let build = std::env::var_os("RESTREET_BUILD").map(PathBuf::from).unwrap_or_else(|| data.join("build"));
+    let game = std::env::var_os("RESTREET_EXE").map(PathBuf::from).unwrap_or_else(|| build.join("game").join(exe));
+    settings.setup_done &= game.is_file() && data.join("disc/disc_manifest.tsv").is_file();
     AppInfo {
         launcher_version: app.package_info().version.to_string(),
         data_dir: state.host.data_dir().display().to_string(),
@@ -166,7 +174,7 @@ pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
         bundled: restreet.as_ref().map(|r| r.bundled).unwrap_or(false),
         source: restreet.as_ref().ok().map(|r| r.source.display().to_string()),
         restreet_problem: restreet.err(),
-        settings: state.settings.lock().unwrap().clone(),
+        settings,
     }
 }
 
@@ -298,7 +306,9 @@ pub async fn run_setup(state: State<'_, AppState>, path: Option<String>, on_even
     let disc = path.or_else(|| state.settings.lock().unwrap().disc.clone()).ok_or("Choose your disc image first.")?;
     state.update_settings(|s| s.disc = Some(disc.clone()))?;
     let out = state.run(&["setup", disc.as_str(), "--json"], Some(&on_event)).await?;
-    if out.ok {
+    if out.error.as_ref().is_some_and(|e| matches!(e.code.as_str(), "wrong_disc" | "no_file")) {
+        state.update_settings(|s| s.disc = None)?;
+    } else if out.ok {
         let tag = state.bundled_tag().await;
         state.update_settings(|s| {
             s.setup_done = true;
@@ -351,8 +361,12 @@ pub fn cancel(state: State<'_, AppState>) -> bool {
 /// `restreet play --json`, until the game ends. A non-zero exit (`game_failed`) is a crash: the page shows
 /// `tail` and offers the game's log (`result.game_log`, else `result.log`, else the launcher's own log).
 #[tauri::command]
-pub async fn play(state: State<'_, AppState>, on_event: Channel<Event>) -> Res<Outcome> {
-    let mut out = state.run(&["play", "--json"], Some(&on_event)).await?;
+pub async fn play(state: State<'_, AppState>, on_event: Channel<Event>, without_mods: Option<bool>) -> Res<Outcome> {
+    let mut args = vec!["play", "--json"];
+    if without_mods.unwrap_or(false) {
+        args.push("--no-mods");
+    }
+    let mut out = state.run(&args, Some(&on_event)).await?;
     if out.mentioned_log.is_none() {
         out.mentioned_log = out.log_path.clone();
     }

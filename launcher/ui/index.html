@@ -49,84 +49,86 @@
       </div>
     </section>
 
-    <!-- 2. Choose disc (goal 4) -->
-    <section id="screen-disc" class="screen" hidden>
-      <h1>Choose your disc image</h1>
-      <p>ReStreet needs an <strong>.iso</strong> made from your own copy of <strong>FIFA Street 2</strong>, the PAL disc
-        <strong>SLES-53797</strong> (the six-language one). No other release works yet.</p>
-      <p class="muted">The game is never downloaded: everything comes from your disc, and stays on this <span class="device">Mac</span>.</p>
-      <div id="disc-picked" class="file-pill" hidden></div>
-      <div id="disc-progress" class="progress-wrap" hidden>
-        <div class="progress"><div class="bar"></div></div>
-        <p class="muted small">Checking the disc image...</p>
-      </div>
-      <p id="disc-error" class="error-box" hidden></p>
-      <div class="actions">
-        <button id="disc-choose" class="primary">Choose disc image...</button>
-      </div>
-    </section>
-
     <!-- 3. Setup / rebuild (goals 5, 8) -->
     <section id="screen-setup" class="screen" hidden>
       <h1 id="setup-title">Setting up</h1>
-      <p id="setup-sub" class="muted">About 10 minutes, once. You can quit at any time: setup continues where it stopped.</p>
+      <p id="setup-sub" class="muted">Completed steps are saved.</p>
       <ol id="stage-list" class="stages"></ol>
       <div class="progress-wrap">
-        <div id="setup-progress" class="progress"><div class="bar"></div></div>
+        <div id="setup-progress" class="progress" role="progressbar" aria-labelledby="setup-step"><div class="bar"></div></div>
         <div class="progress-meta">
-          <span id="setup-step" class="small"></span>
+          <span id="setup-step" class="small" role="status"></span>
           <span id="setup-percent" class="small muted"></span>
         </div>
       </div>
+      <div id="setup-elapsed" class="small muted"></div>
       <p id="setup-line" class="last-line muted small"></p>
       <p id="setup-error" class="error-box" hidden></p>
-      <p id="setup-stopped" class="note" hidden>Stopped. What is done is kept: Resume continues from here.</p>
+      <p id="setup-stopped" class="note" hidden>Setup paused. Completed steps are saved.</p>
       <details>
         <summary>Details</summary>
         <pre id="setup-log" class="log"></pre>
       </details>
       <div class="actions">
         <button id="setup-showlog" class="ghost">Show log</button>
-        <button id="setup-quit" class="ghost danger">Quit</button>
+        <button id="setup-quit" class="ghost danger">Pause</button>
         <button id="setup-resume" class="primary" hidden>Resume</button>
-        <button id="setup-other-disc" class="ghost" hidden>Choose another disc</button>
-        <button id="setup-home" class="primary" hidden>Done</button>
+        <button id="setup-other-disc" class="ghost" hidden>Back to setup</button>
       </div>
     </section>
 
     <!-- 4. Home (goals 6, 7, 9) -->
     <section id="screen-home" class="screen" hidden>
       <div class="hero">
-        <button id="play" class="play">Play</button>
-        <p id="play-status" class="muted small">Ready.</p>
+        <div class="pitch" aria-hidden="true"></div>
+        <h1>FIFA Street 2</h1>
+        <p>PlayStation 2 &nbsp; / &nbsp; PAL &nbsp; / &nbsp; SLES-53797</p>
+      </div>
+      <div class="card" id="disc-panel">
+        <label for="disc-path">Disc image</label>
+        <p class="muted small">Use an ISO from your own six-language PAL disc. Your game files stay on this <span class="device">computer</span>.</p>
+        <div class="file-row">
+          <input id="disc-path" type="text" spellcheck="false" autocomplete="off" placeholder="Paste the path to your .iso file">
+          <button id="disc-choose" class="ghost">Browse…</button>
+        </div>
+        <p id="disc-error" role="alert" class="error-box" hidden></p>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>Mods</h2>
+          <h2>Mods <span id="mod-count" class="small muted">Optional</span></h2>
           <div class="card-tools">
             <button id="mods-refresh" class="ghost small-btn">Check</button>
             <button id="mods-folder" class="ghost small-btn">Show folder</button>
           </div>
         </div>
         <ul id="mod-list" class="mods"></ul>
-        <p id="mods-empty" class="muted small" hidden>No mods installed.</p>
+        <p id="mods-empty" class="muted small" hidden>Start with the original game or add a mod below.</p>
         <p id="mods-error" class="error-box" hidden></p>
         <div class="add-row">
-          <span class="small muted">Add a mod:</span>
-          <button id="mod-add-folder" class="ghost small-btn">From a folder...</button>
-          <button id="mod-add-zip" class="ghost small-btn">From a .zip...</button>
-          <select id="mod-known" aria-label="Known mods"><option value="">Known mods...</option></select>
+          <button id="mod-add-folder" class="ghost small-btn">Add folder…</button>
+          <button id="mod-add-zip" class="ghost small-btn">Add ZIP…</button>
+          <select id="mod-known" aria-label="Known mods"><option value="">Available mods…</option></select>
           <button id="mod-add-known" class="ghost small-btn" disabled>Add</button>
         </div>
-        <p id="mod-add-status" class="muted small" hidden></p>
+        <p role="status" id="mod-add-status" class="muted small" hidden></p>
       </div>
 
+      <div class="launch-row">
+        <div>
+          <div id="play-status" class="muted small" role="status"></div>
+          <div id="play-meter" hidden>
+            <div class="progress" role="progressbar" aria-labelledby="play-status"><div class="bar"></div></div>
+            <span class="small muted" id="play-detail"></span>
+          </div>
+        </div>
+        <button id="play" class="play" disabled>Start</button>
+      </div>
       <div class="footer-row">
         <button id="copy-diag" class="ghost small-btn">Copy diagnostics</button>
         <button id="home-showlog" class="ghost small-btn">Show log</button>
         <button id="home-data" class="ghost small-btn">Show my files</button>
-        <button id="home-recheck" class="ghost small-btn">Check this <span class="device">Mac</span> again</button>
+        <button id="home-recheck" class="ghost small-btn">System check</button>
         <span id="toast" class="toast" hidden></span>
       </div>
     </section>

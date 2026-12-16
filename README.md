@@ -1,12 +1,26 @@
 # ReStreet 2
 
-Play FIFA Street 2 (PlayStation 2, 2006) natively on Linux, from your own disc: up to four players, 60 Hz, higher resolution, picture effects, and mods
+Play FIFA Street 2 (PlayStation 2, 2006) natively on Linux, Windows and macOS from your own disc, with up to four players, 60 Hz, higher resolution, picture effects, and mods
 that add teams, players, stadiums and art.
 
 **You need your own copy of the game.** This repository holds no game code, art, sound or data. The setup reads your disc image, turns the game's program into
 C++ on your computer, and compiles it with the engine in this repository. See [LEGAL.md](LEGAL.md).
 
-## Start
+## Start with the launcher
+
+Open the Linux AppImage, install the Windows x64 setup file, or drag the Apple Silicon Mac app from the DMG into Applications.
+On macOS, follow the [first launch guide](launcher/docs/open-anyway.md) and click **Install** if Apple’s Command Line Tools are missing.
+
+1. Choose **Browse** or paste the path to an ISO of your own six-language PAL disc (SLES-53797).
+2. Optionally add a mod from a folder, ZIP or the list. Switch off any packs you don’t want.
+3. Click **Start**. ReStreet checks the ISO, downloads the build tools it needs and builds the game locally. The game opens automatically.
+
+The first run can take several minutes. During setup, **Pause** saves completed steps. Reopen the launcher and choose **Resume & play**.
+Once setup finishes, use **Play**. If a pack fails validation, **Start without mods** skips all packs for one session and keeps your choices.
+
+See [launcher builds and tests](launcher/README.md) for running the app from a checkout or building packages.
+
+## Start from a terminal
 
 1. Make an `.iso` of your own PAL disc (SLES-53797, the six-language one). No other release works yet.
 2. Install what the build needs: clang, cmake, ninja, curl, unzip, SDL2 (development files), Python 3.11+ with numpy and Pillow.

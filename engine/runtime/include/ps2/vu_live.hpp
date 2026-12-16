@@ -23,6 +23,9 @@ void start(const std::string &cache);
 
 bool active();
 
+// At the end of a headless warm-up, did all requested builds finish successfully?
+bool cache_complete();
+
 // The vector unit met a program the build does not know (unit 1; called on the thread that runs the vector unit). code is its
 // whole 16 KiB of micro memory. Cheap: a program is queued once.
 void unknown(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code);

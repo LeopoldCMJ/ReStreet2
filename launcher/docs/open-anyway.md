@@ -34,7 +34,7 @@ Double-click **ReStreet** again and click **Open**. From now on it opens like an
 ## Then
 
 ReStreet checks your Mac first. If Apple's developer tools are missing, click **Install** next to them and follow
-Apple's window (10 to 30 minutes, once). Then choose your disc image, and ReStreet does the rest.
+Apple's window (10 to 30 minutes, once). Then choose your disc image, select any mods you want and click **Start**.
 
 Something went wrong? On ReStreet's home screen, click **Copy diagnostics** and paste it into a report at
 https://github.com/antpln/ReStreet2/issues

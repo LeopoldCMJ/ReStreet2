@@ -97,7 +97,7 @@ def inspect_disc(image_path, profile_arg='auto', scan_gaps=False):
             print(f"  - Unindexed Hidden-LBA Regions (>= {prof.raw_region_threshold_mb:.1f} MiB): {len(large)} region(s), {sum(c for _, c in large)} sectors")
 
 
-def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None, skip_existing=False):
+def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None, skip_existing=False, *, progress=None, log=print, known_zero=()):
     t0 = time.time()
     with open_container(image_path) as dev:
         initial_prof = load_profile(profile_arg) if (profile_arg and profile_arg != 'auto') else None
@@ -112,7 +112,7 @@ def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None,
         total_sectors = dev.total_sectors
         layer1_start = fs.layers[1].base_sector if len(fs.layers) > 1 else 0
 
-        print(
+        log(
             f"[ps2-disc-toolkit] {image_path} [{dev.format_name}]: "
             f"{len(files)} ISO files, {len(fs.layers)} layer(s), {total_sectors} sectors "
             f"(profile: {prof.name})"
@@ -123,7 +123,7 @@ def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None,
         manifest_path = os.path.join(out_dir, 'disc_manifest.tsv')
         info_path = os.path.join(out_dir, 'disc_info.json')
 
-        gaps = collect_non_file_gaps(total_sectors, files, prof.custom_regions)
+        gaps = collect_non_file_gaps(total_sectors, files, prof.custom_regions, known_zero=known_zero)
         non_zero_runs = scan_non_zero_runs(dev, gaps)
         thresh_sectors = prof.raw_region_threshold_sectors
 
@@ -165,7 +165,7 @@ def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None,
                     meta_spans.append((run_start, run_count, meta_offset))
                     meta_offset += run_count * SECTOR_SIZE
 
-        print(
+        log(
             f"[ps2-disc-toolkit] wrote {meta_offset / 1024:.1f} KiB of system/directory metadata "
             f"({len(meta_spans)} spans) and {len(unindexed_entries)} unindexed region(s)"
         )
@@ -173,6 +173,14 @@ def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None,
         extracted_count = 0
         reused_count = 0
         total_file_bytes = 0
+        total = sum(entry.size for entry in files)
+        copied = 0
+
+        def advance(size):
+            nonlocal copied
+            copied += size
+            if progress:
+                progress(copied, total)
 
         with open(manifest_path, 'w', encoding='utf-8', newline='\n') as mf:
             mf.write('# ps2-disc-manifest v1\n')
@@ -190,14 +198,15 @@ def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None,
                 dest_path = os.path.join(out_dir, local_rel)
                 if skip_existing and os.path.isfile(dest_path) and os.path.getsize(dest_path) == entry.size:
                     reused_count += 1
+                    advance(entry.size)
                 else:
-                    fs.copy_file_to_disk(entry, dest_path)
+                    fs.copy_file_to_disk(entry, dest_path, progress=advance)
                     extracted_count += 1
                 total_file_bytes += entry.size
                 mf.write(f'FILE\t{entry.layer}\t{entry.sector}\t{entry.size}\t{entry.path}\t{local_rel}\n')
                 if idx % 100 == 0 or idx == len(files):
                     elapsed = max(time.time() - t0, 0.001)
-                    print(f"[ps2-disc-toolkit] {idx}/{len(files)} files ({total_file_bytes / (1 << 30):.2f} GiB) in {elapsed:.1f}s")
+                    log(f"[ps2-disc-toolkit] {idx}/{len(files)} files ({total_file_bytes / (1 << 30):.2f} GiB) in {elapsed:.1f}s")
 
         disc_info = {
             'container_format': dev.format_name,
@@ -217,7 +226,7 @@ def extract_disc(image_path, out_dir, profile_arg='auto', raw_threshold_mb=None,
             json.dump(disc_info, jf, indent=2)
             jf.write('\n')
 
-        print(f"[ps2-disc-toolkit] complete: {extracted_count} extracted, {reused_count} reused -> {out_dir}")
+        log(f"[ps2-disc-toolkit] complete: {extracted_count} extracted, {reused_count} reused -> {out_dir}")
 
 
 def verify_disc(image_path, out_dir):
