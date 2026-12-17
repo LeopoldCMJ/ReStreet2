@@ -40,6 +40,9 @@ jobs:
           echo "commit=$(git rev-parse --verify "$ref^{commit}")" >> "$GITHUB_OUTPUT"
 
   qualify:
+    permissions:
+      contents: read
+      pull-requests: read
     needs: preflight
     uses: ./.github/workflows/test.yml
     with:
