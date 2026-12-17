@@ -41,6 +41,7 @@ pub fn run_quiet(program: &str, args: &[&str]) -> Result<(), String> {
 }
 
 /// Starts a program and does not wait for it (a file manager or browser keeps running).
+#[cfg(target_os = "linux")]
 pub fn spawn_detached(program: &str, args: &[&str]) -> Result<(), String> {
     Command::new(program)
         .args(args)

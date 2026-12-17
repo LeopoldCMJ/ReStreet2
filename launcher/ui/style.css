@@ -44,7 +44,7 @@ body { display: flex; flex-direction: column; -webkit-user-select: none; user-se
 
 .top { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; border-bottom: 1px solid var(--line); }
 .brand { font-style: italic; font-weight: 900; font-size: 18px; display: flex; align-items: center; gap: 10px; letter-spacing: 0.2px; }
-.logo { width: 21px; height: 17px; transform: skew(-22deg); background: repeating-linear-gradient(90deg, var(--accent) 0 5px, transparent 5px 8px); }
+.logo { width: 26px; height: 26px; background: url("mark.svg") center / contain no-repeat; }
 
 main { flex: 1; overflow: auto; padding: 18px 26px 24px; }
 .screen { max-width: 720px; margin: 0 auto; }
@@ -192,3 +192,22 @@ select { padding: 5px 8px; font-size: 12.5px; }
 #runtime-changes code { display: block; font-size: 12px; color: var(--muted); margin: 3px 0; }
 #runtime-mods .blocked { color: var(--bad); }
 #runtime-review, #releases { scroll-margin-block: 10px 85px; }
+
+/* Controller focus stays visible after scripted focus changes, including the hidden switch input. */
+#pad-guide { display: flex; align-items: center; gap: 16px; font-size: 13px; font-weight: 600; }
+#pad-guide b { display: inline-grid; place-items: center; border: 1.5px solid currentColor; color: var(--accent);
+  font-size: 12px; height: 22px; min-width: 22px; margin-right: 3px; border-radius: 50%; }
+.pad-focus:not(.switch input), .switch input.pad-focus + span {
+  outline: 3px solid var(--accent); outline-offset: 3px;
+}
+.pad-mode .launch-row { position: static; }
+.modal { z-index: 2; }
+#pad-picker { padding: 22px; width: min(580px, 90vw); color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius); }
+#pad-picker::backdrop { background: rgb(0 0 0 / 55%); }
+#picker-path, #picker-items button { overflow-wrap: anywhere; }
+#picker-path { max-height: 3em; overflow-y: auto; }
+#picker-items { padding: 8px; max-height: 48vh; overflow-y: auto; }
+#picker-items button { display: block; width: 100%; text-align: left; padding: 11px 14px; margin-bottom: 8px; }
+#picker-items .folder::after { content: "›"; float: right; font-weight: 700; }
+#picker-items button[aria-current="true"] { background: var(--note-bg); color: var(--accent); }

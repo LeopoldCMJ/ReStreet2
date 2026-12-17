@@ -59,7 +59,7 @@ async function boot() {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 1. System check (goals 2, 3)
+// 1. System check
 
 const FIX_LABEL = { "xcode-select": "Install" };
 
@@ -198,7 +198,7 @@ function updateStart() {
 }
 
 async function start() {
-  if (state.busy || $("screen-home").hidden) return;
+  if (state.busy || $("screen-home").hidden || !$("crash").hidden || $("pad-picker").open) return;
   if (state.info.settings.setup_done) return play();
   // setup verifies the ISO before extraction. No separate multi-GB check.
   if (discPath()) await startSetup(discPath());
@@ -214,7 +214,7 @@ function timer(el) {
   return setInterval(tick, 1000);
 }
 
-// 3. Setup and build (goals 5, 8)
+// 3. Setup and build
 
 const STAGE_LABELS = {
   check: "Checking this Mac",
@@ -543,6 +543,7 @@ function modRow(m) {
   label.title = m.enabled === false ? "Off" : "On";
   const input = document.createElement("input");
   input.type = "checkbox";
+  input.dataset.folder = folder || "";
   input.checked = m.enabled !== false;
   input.setAttribute("aria-label", `${name.textContent} on or off`);
   input.disabled = !folder;
@@ -578,7 +579,7 @@ async function loadKnownMods() {
   select.disabled = state.busy || known.length === 0;
 }
 
-async function addMod(kind) {
+async function addMod(kind, path = null) {
   const status = $("mod-add-status");
   const name = kind === "known" ? $("mod-known").value : null;
   busy(true);
@@ -589,6 +590,7 @@ async function addMod(kind) {
     out = await invoke("add_mod", {
       kind,
       name,
+      path,
       onEvent: channel((e) => { if (e.event === "log" && e.text) status.textContent = e.text; }),
     });
   } catch (e) {
@@ -615,7 +617,7 @@ async function showLog(path) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Updates (goal 8)
+// Updates
 
 let update = null;
 async function checkUpdate() {

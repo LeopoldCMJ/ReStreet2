@@ -1,7 +1,7 @@
 #pragma once
-// Which controller is which player (docs/experiments/multiplayer.md): what a controller is called, and the seats of the four players.
-// No SDL in here, so it is tested without a window (tools/test_controllers.py).
+// Controller names and player assignments, tested without SDL in tests/test_controllers.py.
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -78,6 +78,25 @@ inline Color player_color(int player) {
     return colors[player >= 0 && player < kPlayers ? player : 0];
 }
 
+// SDL can report a Bluetooth address with colons on one transport and dashes on another.
+// Only fold complete addresses. Other serial numbers are opaque and can be case-sensitive.
+inline std::string device_key(std::string key) {
+    const auto space = key.find(' ');
+    if (space == std::string::npos || key.size() - space != 18) return key;
+    const char separator = key[space + 3];
+    if (separator != '-' && separator != ':') return key;
+    for (std::size_t i = 0; i < 17; ++i) {
+        const char c = key[space + 1 + i];
+        if (i % 3 == 2 ? c != separator : !std::isxdigit(static_cast<unsigned char>(c))) return key;
+    }
+    for (std::size_t i = space + 1; i < key.size(); ++i) {
+        char &c = key[i];
+        if (c == '-') c = ':';
+        if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+    }
+    return key;
+}
+
 // The seats. A device has an id (its connection) and a key (the controller itself, the same when it comes back).
 class Seats {
 public:
@@ -89,17 +108,26 @@ public:
     int first = 0, limit = kPlayers;  // controllers take the seats first .. limit - 1 by themselves
     std::array<std::string, kPlayers> remembered;
 
-    int add(int id, const std::string &key) {
-        int seat = -1;
-        for (int p = 0; p < limit && seat < 0; ++p)
-            if (remembered[p] == key && at(p) < 0) seat = p;
+    int preferred(const std::string &key) const {
+        for (const auto *seats : {&disconnected_, &remembered})
+            for (int p = 0; p < limit; ++p)
+                if (!key.empty() && (*seats)[p] == key && at(p) < 0) return p;
+        return -1;
+    }
+    int add(int id, const std::string &raw_key) {
+        if (const Device *d = find(id)) return d->player;
+        const std::string key = device_key(raw_key);
+        int seat = preferred(key);
         if (seat < 0) seat = free_seat();
+        if (seat >= 0) disconnected_[seat].clear();
         devices_.push_back({id, key, seat});
         return seat;
     }
     void remove(int id) {
         for (std::size_t i = 0; i < devices_.size(); ++i)
             if (devices_[i].id == id) {
+                const Device &d = devices_[i];
+                if (d.player >= 0) disconnected_[d.player] = d.key;
                 devices_.erase(devices_.begin() + static_cast<std::ptrdiff_t>(i));
                 return;
             }
@@ -163,12 +191,13 @@ public:
             at = end + 1;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.compare(0, 6, "player") == 0 && line.size() > 10 && line[6] >= '1' && line[6] <= '4' && line.compare(7, 3, " = ") == 0)
-                remembered[line[6] - '1'] = line.substr(10);
+                remembered[line[6] - '1'] = device_key(line.substr(10));
         }
     }
 
 private:
     std::vector<Device> devices_;
+    std::array<std::string, kPlayers> disconnected_;  // reconnects this session, never written to disk
     Device *find(int id) {
         for (Device &d : devices_)
             if (d.id == id) return &d;
@@ -181,7 +210,10 @@ private:
     }
     void remember() {
         for (const Device &d : devices_)
-            if (d.player >= 0) remembered[d.player] = d.key;
+            if (d.player >= 0) {
+                disconnected_[d.player].clear();
+                remembered[d.player] = d.key;
+            }
     }
 };
 

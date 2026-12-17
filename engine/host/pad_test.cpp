@@ -2,7 +2,7 @@
 // run uses) into the console's controller ports (runtime/src/iop/sio2.cpp), and the test reads back the bytes a game's pad
 // driver gets, the way the IOP asks for them. No game is needed.
 //
-//   ninja -C build/native-<game> ps2padtest && build/native-<game>/ps2padtest
+//   cmake --build build --target ps2padtest && build/ps2padtest
 //
 // It prints every check and ends with "pad test: N checks, M failed"; the exit code is 1 when one failed.
 
@@ -92,10 +92,14 @@ int SDLCALL on_rumble(void *user, Uint16 low, Uint16 high) {
     v.low = low;
     v.high = high;
     ++v.rumbles;
-    return 0;
+    // sdl2-compat 2.32.74 passes the SDL2 result straight through to SDL3's
+    // bool callback. Returning 0 there loses the motor state and the stop.
+    SDL_version version;
+    SDL_GetVersion(&version);
+    return version.major == 2 && version.minor == 32 && version.patch == 74 ? 1 : 0;
 }
 
-void plug(int n) {
+void plug(int n, bool identical = false) {
     g_virtual[n] = Virtual{};
     SDL_VirtualJoystickDesc desc;
     SDL_zero(desc);
@@ -103,7 +107,11 @@ void plug(int n) {
     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
     desc.naxes = SDL_CONTROLLER_AXIS_MAX;
     desc.nbuttons = SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1;
-    desc.name = n ? "pad test controller B" : "pad test controller A";
+    if (identical) {
+        desc.vendor_id = 0x1234;
+        desc.product_id = 0x5678;
+        desc.name = "virtual gamepad";
+    } else desc.name = n ? "pad test controller B" : "pad test controller A";
     desc.userdata = &g_virtual[n];
     desc.Rumble = on_rumble;
     const int device = SDL_JoystickAttachVirtualEx(&desc);
@@ -169,6 +177,7 @@ constexpr Expect kButtons[] = {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     SDL_SetMainReady();
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0", SDL_HINT_OVERRIDE);
     if (SDL_Init(SDL_INIT_GAMECONTROLLER) != 0) {
         std::printf("SDL: %s\n", SDL_GetError());
         return 1;
@@ -176,8 +185,11 @@ int main() {
     SDL_version v;
     SDL_GetVersion(&v);
     std::printf("SDL %d.%d.%d\n", v.major, v.minor, v.patch);
-    for (int i = 0; i < SDL_NumJoysticks(); ++i)
-        std::printf("note: a real controller is connected (%s); the checks below assume it is idle\n", SDL_JoystickNameForIndex(i));
+    if (SDL_NumJoysticks()) {
+        std::printf("Disconnect physical and Steam Input controllers before running the virtual pad test.\n");
+        SDL_Quit();
+        return 1;
+    }
     ps2::iop::sio2::reset();
     pump();
 
@@ -225,14 +237,27 @@ int main() {
     }
     button(0, SDL_CONTROLLER_BUTTON_GUIDE, true);
     // the Guide / Xbox / PS button has no PS2 button; it opens the quick menu (since 2026-10-26), which keeps every button from the game
-    // until it is closed, and pressing Guide again closes it
+    // until it is closed. A selects Resume.
     check(buttons(poll_state(0)) == 0, "Guide/Xbox/PS button: no PS2 button (it has none; it opens the quick menu)");
     button(0, SDL_CONTROLLER_BUTTON_GUIDE, false);
     button(0, SDL_CONTROLLER_BUTTON_A, true);
     check(buttons(poll_state(0)) == 0, "quick menu open: the game gets no button");
     button(0, SDL_CONTROLLER_BUTTON_A, false);
-    button(0, SDL_CONTROLLER_BUTTON_GUIDE, true);
-    button(0, SDL_CONTROLLER_BUTTON_GUIDE, false);
+
+    std::printf("quick menu without a Guide button\n");
+    SDL_JoystickSetVirtualButton(g_virtual[0].joystick, SDL_CONTROLLER_BUTTON_BACK, 1);
+    button(0, SDL_CONTROLLER_BUTTON_START, true);
+    check(buttons(poll_state(0)) == 0, "Select and Start arriving together do not reach the game");
+    button(0, SDL_CONTROLLER_BUTTON_START, false);
+    button(0, SDL_CONTROLLER_BUTTON_BACK, false);
+    button(0, SDL_CONTROLLER_BUTTON_Y, true);
+    check(buttons(poll_state(0)) == 0, "one chord opens the menu exactly once");
+    button(0, SDL_CONTROLLER_BUTTON_Y, false);
+    button(0, SDL_CONTROLLER_BUTTON_START, true);
+    button(0, SDL_CONTROLLER_BUTTON_START, false);
+    button(0, SDL_CONTROLLER_BUTTON_X, true);
+    check(buttons(poll_state(0)) == (1u << 15), "Start resumes play without a stray Select tap");
+    button(0, SDL_CONTROLLER_BUTTON_X, false);
 
     std::printf("triggers (L2, R2) with pressure\n");
     for (const auto &[sdl, name, bit, index] : {std::tuple{SDL_CONTROLLER_AXIS_TRIGGERLEFT, "LT -> L2", 8, 19}, std::tuple{SDL_CONTROLLER_AXIS_TRIGGERRIGHT, "RT -> R2", 9, 20}}) {
@@ -310,6 +335,60 @@ int main() {
         axis(0, SDL_CONTROLLER_AXIS_LEFTX, 0);
     }
 
+    std::printf("overlay, remap and reconnect\n");
+    {
+        const auto focus = [](Uint8 type) {
+            SDL_Event e{};
+            e.type = SDL_WINDOWEVENT;
+            e.window.event = type;
+            SDL_PushEvent(&e);
+            pump();
+        };
+        button(0, SDL_CONTROLLER_BUTTON_BACK, true);
+        axis(0, SDL_CONTROLLER_AXIS_LEFTX, 32000);
+        focus(SDL_WINDOWEVENT_FOCUS_LOST);
+        button(0, SDL_CONTROLLER_BUTTON_BACK, false);
+        button(0, SDL_CONTROLLER_BUTTON_A, true);
+        check(buttons(poll_state(0)) == 0 && poll_state(0)[7] == 128, "overlay takes focus: both sticks and buttons are neutral");
+        focus(SDL_WINDOWEVENT_FOCUS_GAINED);
+        pump();
+        check(buttons(poll_state(0)) == 0 && poll_state(0)[7] == 128, "a held overlay button and stick do not carry into play");
+        button(0, SDL_CONTROLLER_BUTTON_Y, true);
+        check(buttons(poll_state(0)) == (1u << 12) && poll_state(0)[7] == 128, "other buttons work while A and the stick are still held");
+        button(0, SDL_CONTROLLER_BUTTON_A, false);
+        button(0, SDL_CONTROLLER_BUTTON_Y, false);
+        axis(0, SDL_CONTROLLER_AXIS_LEFTX, 0);
+        axis(0, SDL_CONTROLLER_AXIS_LEFTX, -32768);
+        check(poll_state(0)[7] == 0, "stick works after returning to center");
+        axis(0, SDL_CONTROLLER_AXIS_LEFTX, 0);
+        button(0, SDL_CONTROLLER_BUTTON_BACK, true);
+        SDL_Event remap{};
+        remap.type = SDL_CONTROLLERDEVICEREMAPPED;
+        remap.cdevice.which = SDL_JoystickInstanceID(g_virtual[0].joystick);
+        SDL_PushEvent(&remap);
+        pump();
+        button(0, SDL_CONTROLLER_BUTTON_BACK, false);
+        pump();
+        check(buttons(poll_state(0)) == 0, "remapping while Select is held cancels its pending tap");
+        button(0, SDL_CONTROLLER_BUTTON_BACK, true);
+        unplug(0);
+        SDL_FlushEvent(SDL_CONTROLLERDEVICEREMOVED);
+        pump();
+        plug(0);
+        SDL_FlushEvent(SDL_CONTROLLERDEVICEADDED);
+        focus(SDL_WINDOWEVENT_FOCUS_GAINED);
+        SDL_Event stale{};
+        stale.type = SDL_CONTROLLERBUTTONDOWN;
+        stale.cbutton.which = remap.cdevice.which;
+        stale.cbutton.button = SDL_CONTROLLER_BUTTON_START;
+        SDL_PushEvent(&stale);
+        pump();
+        check(buttons(poll_state(0)) == 0, "a replacement never inherits a delayed Select tap");
+        button(0, SDL_CONTROLLER_BUTTON_A, true);
+        check(buttons(poll_state(0)) == (1u << 14), "wake finds a missed connection and ignores the old instance's queued Start");
+        button(0, SDL_CONTROLLER_BUTTON_A, false);
+    }
+
     std::printf("second controller\n");
     {
         const auto before = exchange(1, {0x01, 0x42, 0x00, 0x00, 0x00});
@@ -339,6 +418,70 @@ int main() {
 
     unplug(0);
     pump();
+    plug(0);
+    SDL_FlushEvent(SDL_CONTROLLERDEVICEADDED);
+    SDL_Delay(1050);
+    pump();
+    button(0, SDL_CONTROLLER_BUTTON_A, true);
+    check(buttons(poll_state(0)) == (1u << 14), "periodic scan recovers a missed hotplug with no focus event");
+    unplug(0);
+    pump();
+
+    std::printf("controller order and repeated wake cycles\n");
+    {
+        // Fresh virtual devices with no serial numbers and identical product IDs.
+        // Set the SDL order opposite to enumeration, as a virtual pad driver can.
+        plug(0, true);
+        plug(1, true);
+        SDL_JoystickSetPlayerIndex(g_virtual[1].joystick, 0);
+        SDL_JoystickSetPlayerIndex(g_virtual[0].joystick, 1);
+        pump();
+        set_up_pad(1);
+        button(1, SDL_CONTROLLER_BUTTON_A, true);
+        check(buttons(poll_state(0)) == (1u << 14) && buttons(poll_state(1)) == 0, "SDL player order wins over device enumeration for two identical pads");
+        button(1, SDL_CONTROLLER_BUTTON_A, false);
+        bool stable = true;
+        for (int i = 0; i < 32; ++i) {
+            button(0, SDL_CONTROLLER_BUTTON_BACK, true);
+            unplug(0);
+            plug(0, true);
+            if (i % 2 == 0) {
+                SDL_FlushEvent(SDL_CONTROLLERDEVICEREMOVED);
+                SDL_FlushEvent(SDL_CONTROLLERDEVICEADDED);
+            }
+            pump();
+            button(0, SDL_CONTROLLER_BUTTON_B, true);
+            stable = stable && buttons(poll_state(1)) == (1u << 13) && buttons(poll_state(0)) == 0;
+            button(0, SDL_CONTROLLER_BUTTON_B, false);
+            button(1, SDL_CONTROLLER_BUTTON_X, true);
+            stable = stable && buttons(poll_state(0)) == (1u << 15) && buttons(poll_state(1)) == 0;
+            button(1, SDL_CONTROLLER_BUTTON_X, false);
+        }
+        check(stable, "32 rapid replacements keep the other player in control");
+        // A docked player can take P1 from the built-in controller without a keyboard.
+        button(0, SDL_CONTROLLER_BUTTON_BACK, true);
+        button(0, SDL_CONTROLLER_BUTTON_START, true);
+        button(0, SDL_CONTROLLER_BUTTON_START, false);
+        button(0, SDL_CONTROLLER_BUTTON_BACK, false);
+        const auto tap = [](SDL_GameControllerButton b) {
+            button(0, b, true);
+            button(0, b, false);
+        };
+        tap(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        tap(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        tap(SDL_CONTROLLER_BUTTON_A);  // Controllers and players
+        tap(SDL_CONTROLLER_BUTTON_DPAD_UP);
+        tap(SDL_CONTROLLER_BUTTON_START);
+        button(0, SDL_CONTROLLER_BUTTON_A, true);
+        check(buttons(poll_state(0)) == (1u << 14) && buttons(poll_state(1)) == 0, "external controller can take P1 using only the quick menu");
+        button(0, SDL_CONTROLLER_BUTTON_A, false);
+        button(1, SDL_CONTROLLER_BUTTON_B, true);
+        check(buttons(poll_state(1)) == (1u << 13) && buttons(poll_state(0)) == 0, "the previous P1 now controls P2");
+        button(1, SDL_CONTROLLER_BUTTON_B, false);
+        unplug(0);
+        unplug(1);
+        pump();
+    }
     std::printf("pad test: %d checks, %d failed\n", g_checks, g_failed);
     SDL_Quit();
     return g_failed ? 1 : 0;

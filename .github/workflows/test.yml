@@ -2,7 +2,6 @@ name: test
 on:
   push:
     branches: [main]  # other branches: open a pull request
-    paths-ignore: ["docs/**", "**.md"]
   pull_request:
     paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:  # also runs the macOS job (manual only: macOS minutes count ten times)
@@ -28,25 +27,26 @@ env:
   RESTREET_EXPECT_COMMIT: ${{ inputs.runtime_commit }}
 
 jobs:
-  # what a push or pull request touched; a manual run or a release call runs every job
+  # The launcher checks every main SHA. Limit jobs by path only on pull requests.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       python: ${{ steps.f.outputs.python || 'true' }}
       engine: ${{ steps.f.outputs.engine || 'true' }}
       launcher: ${{ steps.f.outputs.launcher || 'true' }}
     steps:
-      - uses: actions/checkout@v4
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
       - uses: dorny/paths-filter@v3
         id: f
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request'
         with:
           filters: |
             python: [restreet, versions.json, "tools/**", "tests/**", "game/**", "examples/**", .github/workflows/test.yml]
             engine: ["engine/**", tools/toolchain.py, .github/workflows/test.yml]
-            launcher: ["launcher/**", "engine/**", tools/toolchain.py, tools/release_package.py, restreet, versions.json, .github/workflows/test.yml]
+            launcher: ["launcher/**", "engine/**", tools/toolchain.py, tools/release_package.py, release-key.pub, restreet, versions.json, .github/workflows/test.yml]
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -83,12 +83,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libsdl2-dev unzip curl
       - run: sh engine/scripts/fetch_wgpu.sh
       - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
-      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2stateidtest ps2graphicstest -j 4
+      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2stateidtest ps2graphicstest ps2discinputtest ps2padtest -j 4
       - run: b/ps2netplaytest
       - run: b/ps2codeentrytest
       - run: b/ps2lobbylinktest
       - run: b/ps2stateidtest
       - run: b/ps2graphicstest
+      - run: b/ps2discinputtest
+      - run: b/ps2padtest
       - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include -I/usr/include/SDL2 engine/host/$f.cpp; done
   engine-macos:
     if: github.event_name == 'workflow_dispatch' || inputs.runtime_ref != ''
@@ -99,12 +101,14 @@ jobs:
       - run: brew install cmake ninja sdl2
       - run: sh engine/scripts/fetch_wgpu.sh
       - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
-      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2pacetest ps2hwprobe ps2stateidtest ps2graphicstest -j 4
+      - run: cmake --build b --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2pacetest ps2hwprobe ps2stateidtest ps2graphicstest ps2discinputtest ps2padtest -j 4
       - run: b/ps2netplaytest
       - run: b/ps2codeentrytest
       - run: b/ps2lobbylinktest
       - run: b/ps2stateidtest
       - run: b/ps2graphicstest
+      - run: b/ps2discinputtest
+      - run: b/ps2padtest
       - run: b/ps2pacetest
       - run: b/ps2hwprobe || true  # the GPU features the card path asks for, on Metal (informational: the runner's GPU is virtual)
       - run: for f in main window quickmenu keymap stretch crash; do clang++ -std=gnu++20 -fsyntax-only -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -Iengine/third_party/wgpu-native/include $(sdl2-config --cflags) engine/host/$f.cpp; done
@@ -125,7 +129,7 @@ jobs:
             engine/third_party
             ~/.npm
           key: deps-linux-${{ hashFiles('tools/toolchain.py', 'engine/scripts/fetch_wgpu.sh', 'launcher/package-lock.json') }}
-      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf libayatana-appindicator3-dev file xvfb
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libudev-dev librsvg2-dev patchelf libayatana-appindicator3-dev file xvfb
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -157,8 +161,8 @@ jobs:
           args=$(cd tools && python3 -c "import toolchain; print(' '.join(toolchain.cmake_args()))")
           echo "$args" | grep -q zig-cc
           cmake -S engine -B zb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-ffp-contract=off" $args
-          cmake --build zb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest -j 4
-          zb/ps2netplaytest && zb/ps2codeentrytest && zb/ps2lobbylinktest
+          cmake --build zb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2lobbylinktest ps2padtest -j 4
+          zb/ps2netplaytest && zb/ps2codeentrytest && zb/ps2lobbylinktest && zb/ps2padtest
           t=engine/third_party
           # compiled to an object (Zig's clang++ cannot do -fsyntax-only: it still renames an output in its cache)
           for f in main window quickmenu keymap stretch crash; do $t/zig-cc/bin/clang++ -std=gnu++20 -c -o "$RUNNER_TEMP/$f.o" -DPS2_GPU -DPS2_WINDOW -Iengine/runtime/include -Iengine/runtime/src -Iengine/host -Iengine/recomp -I$t/wgpu-native/include -I$t/sdl2/include/SDL2 engine/host/$f.cpp; done

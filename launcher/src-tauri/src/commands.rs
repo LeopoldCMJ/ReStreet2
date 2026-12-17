@@ -160,7 +160,7 @@ fn home_relative(path: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// App and system check (goals 2, 3)
+// App and system check
 
 #[derive(Serialize)]
 pub struct AppInfo {
@@ -302,7 +302,7 @@ pub async fn install_compiler(state: State<'_, AppState>, on_event: Channel<Even
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Disc and setup (goals 4, 5)
+// Disc and setup
 
 /// The native file picker, for `.iso` files. None when the player cancels.
 #[tauri::command]
@@ -430,7 +430,7 @@ pub fn cancel(state: State<'_, AppState>) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Play (goal 6)
+// Play
 
 /// `restreet play --json`, until the game ends. A non-zero exit (`game_failed`) is a crash: the page shows
 /// `tail` and offers the game's log (`result.game_log`, else `result.log`, else the launcher's own log).
@@ -459,7 +459,7 @@ pub async fn play(state: State<'_, AppState>, on_event: Channel<Event>, without_
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Mods (goal 7)
+// Mods
 
 /// `restreet mods --json`: `result.mods` is `[{folder, name, path, enabled, errors, warnings}]`.
 #[tauri::command]
@@ -516,11 +516,20 @@ async fn pick(app: &AppHandle, folder: bool) -> Res<Option<String>> {
 /// `restreet mod-add SOURCE --json`. `kind` is "folder" or "zip" (a picker opens) or "known" (`name` from
 /// `known_mods`). None when the player cancels the picker.
 #[tauri::command]
-pub async fn add_mod(app: AppHandle, state: State<'_, AppState>, kind: String, name: Option<String>, on_event: Channel<Event>) -> Res<Option<Outcome>> {
-    let source = match kind.as_str() {
-        "folder" => pick(&app, true).await?,
-        "zip" => pick(&app, false).await?,
-        "known" => {
+pub async fn add_mod(app: AppHandle, state: State<'_, AppState>, kind: String, name: Option<String>, path: Option<PathBuf>, on_event: Channel<Event>) -> Res<Option<Outcome>> {
+    let source = match (kind.as_str(), path) {
+        ("folder" | "zip", Some(path)) => {
+            let valid = if kind == "folder" {
+                path.is_dir()
+            } else {
+                path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            };
+            if !path.is_absolute() || !valid { return Err("Choose a local mod folder or ZIP file.".into()); }
+            Some(path.display().to_string())
+        }
+        ("folder", None) => pick(&app, true).await?,
+        ("zip", None) => pick(&app, false).await?,
+        ("known", None) => {
             let name = name.ok_or("No mod name given.")?;
             let known = read_known_mods(&state)?;
             if !known.iter().any(|k| k.name == name) {
@@ -528,7 +537,7 @@ pub async fn add_mod(app: AppHandle, state: State<'_, AppState>, kind: String, n
             }
             Some(name)
         }
-        other => return Err(format!("unknown kind {other}")),
+        (other, _) => return Err(format!("unknown kind {other}")),
     };
     let Some(source) = source else { return Ok(None) };
     Ok(Some(state.run(&["mod-add", source.as_str(), "--json"], Some(&on_event)).await?))
@@ -545,7 +554,7 @@ pub async fn toggle_mod(state: State<'_, AppState>, folder: String, enabled: boo
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Diagnostics and logs (goal 9)
+// Diagnostics and logs
 
 /// System version, chip, launcher version, `restreet` tag, mods and the last 200 log lines, to the clipboard.
 /// Paths under the home folder are shown as `~/...`. Returns the text too.
@@ -625,7 +634,7 @@ pub fn show_data_folder(state: State<'_, AppState>, sub: Option<String>) -> Res<
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Updates (goal 8)
+// Updates
 
 #[tauri::command]
 pub async fn check_update(app: AppHandle, state: State<'_, AppState>) -> Res<Value> {

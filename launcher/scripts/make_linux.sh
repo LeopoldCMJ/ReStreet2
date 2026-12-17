@@ -9,7 +9,7 @@
 #   RESTREET_TAG=HEAD sh scripts/make_linux.sh  # bundle the current commit instead of restreet-tag.txt (testing)
 #   BUNDLES=deb sh scripts/make_linux.sh        # only one kind
 #
-# Needs: Rust, Node, and Tauri's Linux build packages (Ubuntu: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+# Needs: Rust, Node, and Tauri's Linux build packages (Ubuntu: libwebkit2gtk-4.1-dev libudev-dev libayatana-appindicator3-dev
 # librsvg2-dev patchelf file; https://v2.tauri.app/start/prerequisites/#linux).
 set -eu
 
@@ -19,7 +19,7 @@ res="$here/resources"
 command -v cargo >/dev/null || { echo "Rust is needed: https://rustup.rs" >&2; exit 1; }
 
 # 1. Resources
-if [ "${REFRESH:-0}" = 1 ] || [ ! -x "$res/python/bin/python3" ]; then sh "$here/scripts/fetch_python.sh"; fi
+if [ "${REFRESH:-0}" = 1 ] || [ "$(cat "$res/python/.fetch-stamp" 2>/dev/null)" != "$(cksum < "$here/scripts/fetch_python.sh")" ]; then sh "$here/scripts/fetch_python.sh"; fi
 sh "$here/scripts/stage_restreet.sh" ${RESTREET_TAG:+"$RESTREET_TAG"}
 
 # 2. The packages
