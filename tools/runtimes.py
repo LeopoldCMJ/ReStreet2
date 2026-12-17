@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runtimes: the ReStreet releases and `main` commits the launcher can run, side by side (docs/runtime-releases.md, plan §3).
+"""Runtimes: the ReStreet releases and `main` commits the launcher can run, side by side (docs/runtime-releases.md).
 
   runtimes.py state                    runtime.json and the installed runtimes (no network)
   runtimes.py list                     releases vX.Y.Z (pre-releases too) and the latest main commit; what each channel offers
@@ -535,7 +535,7 @@ class Runtimes:
                 "archive": {"url": gh.tarball(sha), "sha256": recorded, "verified_by": "recorded at first download" if recorded else "first download (trust on first use)"}}
 
     def plan(self, gh: GitHub, ident, *, choices=None, target=None):
-        """The update preview (plan §3): every consequence of switching from the running runtime to ID, nothing changed."""
+        """The update preview: every consequence of switching from the running runtime to ID, nothing changed."""
         import mod_releases
         t = target or self.resolve(gh, ident)
         choices = mod_releases.resolve_choices(self.data, gh, t["versions"], choices or {})

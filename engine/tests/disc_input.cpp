@@ -379,14 +379,14 @@ void disc_folder_tests() {
     const auto dir = std::filesystem::temp_directory_path() / "ps2-disc-folder-test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir / "layer0", ec);
+    std::filesystem::create_directories(dir / "Application Support", ec);
 
     {
         std::ofstream meta(dir / "disc_meta.bin", std::ios::binary);
         meta.write(reinterpret_cast<const char *>(img.data() + 16 * S), static_cast<std::streamsize>(5 * S));
     }
     {
-        std::ofstream f(dir / "layer0" / "SYSTEM.CNF", std::ios::binary);
+        std::ofstream f(dir / "Application Support" / "SYSTEM.CNF", std::ios::binary);
         f.write(cnf_text, 19);
     }
     {
@@ -394,7 +394,7 @@ void disc_folder_tests() {
         mf << "# ps2-disc-manifest v1\n"
            << "TOTAL_SECTORS\t64\tLAYER1_START\t0\n"
            << "META\t16\t5\t0\n"
-           << "FILE\t0\t30\t19\tSYSTEM.CNF\tlayer0/SYSTEM.CNF\n";
+           << "FILE\t0\t30\t19\tSYSTEM.CNF\tApplication Support/SYSTEM.CNF\n";
     }
 
     check(disc::open(dir.string()), "disc_folder: valid extracted directory mounts");

@@ -8,7 +8,7 @@ Which versions belong together. This table gains a row for each release.
 
 - **Mod format:** SDK 0.1.0 reads pack formats 1 and 2. New packs declare `"sdk": 2`.
 - **Online protocol:** players must run the same protocol (and the same disc and mods).
-- **Save state:** see [[Saves and Quick Saves]].
+- **Save state:** see [Saves and Quick Saves](Saves-and-Quick-Saves.md).
 - The launcher can be newer or older than the runtime as long as the launcher protocol is supported.
 
 Source of truth: [versions.json](https://github.com/antpln/ReStreet2/blob/main/versions.json) and [versioning.md](https://github.com/antpln/ReStreet2/blob/main/docs/versioning.md). `./restreet version` prints the numbers of your install.

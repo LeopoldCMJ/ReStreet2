@@ -91,7 +91,7 @@ class ArchiveAudit(unittest.TestCase):
                      "engine/Build/ok.cpp", "engine/generated/translated.cpp", "engine/unit_1af0.cpp",
                      "engine/m_a_unit_1234.cpp", "engine/vu1_table.cpp", "tools/disc_manifest.tsv",
                      "game/SLES_537.97", "tools/disc/secret.py", "docs/copy.iso", "game/menu.viv",
-                     "game/other.json", "tools/local.bin", "examples/other/flag.png"):
+                     "docs/notes.md", "docs/wiki/draft.md", "docs/sdk/scratch.md", "game/other.json", "tools/local.bin", "examples/other/flag.png"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 package.check_file(path, b"text")
         with self.assertRaises(ValueError):
@@ -126,7 +126,15 @@ class ArchiveAudit(unittest.TestCase):
         with self.assertRaises(ValueError):
             package.assemble(tag, "HEAD", out, installers, root=self.root)
         (installers / f"ReStreet-{version}-arm64.dmg").write_bytes(b"mac")
-        meta = package.assemble(tag, "HEAD", self.work / "second", installers, root=self.root)
+        old = installers / "ReStreet_0.0.0_amd64.AppImage"
+        current = installers / f"ReStreet_{version}_amd64.AppImage"
+        current.rename(old)
+        with self.assertRaisesRegex(ValueError, "Expected installers"):
+            package.assemble(tag, "HEAD", out, installers, root=self.root)
+        old.rename(current)
+        with patch.dict(os.environ, RESTREET_TAG="v0.0.8", RESTREET_EXPECT_COMMIT="a" * 40):
+            meta = package.assemble(tag, "HEAD", self.work / "second", installers, root=self.root)
+        self.assertEqual(meta["bundled_runtime"], {"ref": "v0.0.8", "commit": "a" * 40})
         self.assertEqual(meta["launcher"], tag)
         self.assertNotIn("runtime", meta)
         self.assertEqual(len(meta["assets"]), 3)

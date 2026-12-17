@@ -25,13 +25,13 @@ Online play between real computers is still lightly tested, as are other disc ve
 
 ## Pages
 
-- [[Getting Started]]: install, first run, where your files live
-- [[Versions and Updates]]: components, channels, update preview, rollback, repair
-- [[Installing Mods]]: add, switch and choose mod versions
-- [[Making Mods]]: the SDK
-- [[Publishing a Mod]]: release assets, packing, CI, catalog
-- [[Saves and Quick Saves]]: memory card, quick saves, backups
-- [[Troubleshooting]]: common failures and how to report a bug
-- [[Compatibility]]: which versions go together
+- [Getting Started](Getting-Started.md): install, first run, where your files live
+- [Versions and Updates](Versions-and-Updates.md): components, channels, update preview, rollback, repair
+- [Installing Mods](Installing-Mods.md): add, switch and choose mod versions
+- [Making Mods](Making-Mods.md): the SDK
+- [Publishing a Mod](Publishing-a-Mod.md): release assets, packing, CI, catalog
+- [Saves and Quick Saves](Saves-and-Quick-Saves.md): memory card, quick saves, backups
+- [Troubleshooting](Troubleshooting.md): common failures and how to report a bug
+- [Compatibility](Compatibility.md): which versions go together
 
 Source and issues: https://github.com/antpln/ReStreet2

@@ -16,7 +16,7 @@ A mod is a folder (or ZIP) that adds or replaces teams, players, stadiums, pictu
 
 - In the game: pause (F1), **Mods**, turn a mod off; it counts from the next start.
 - Add `.off` to a mod folder's name to disable it by hand. `./restreet play --no-mods` starts without any.
-- Installed mods live in the `mods` folder of the [data folder](Getting-Started#where-your-data-lives). The game does not start while a mod has an error; warnings do not block it.
+- Installed mods live in the `mods` folder of the [data folder](Getting-Started.md#where-your-data-lives). The game does not start while a mod has an error; warnings do not block it.
 
 ## Choosing a version of a mod
 
@@ -62,7 +62,7 @@ The save card refers to players, teams and stadiums from mods by ID. A mod's new
 for as long as the mod is installed. Turning mods on or off, changing their order or updating a mod does not move it, and another mod never
 takes it. The IDs are recorded in `mod-ids.json` in the data folder. Deleting a mod's folder by hand keeps its IDs reserved.
 `./restreet mod-remove FOLDER` frees them, and your card is copied to `backups` first (the newest 10 are kept). If IDs ever change, for
-example after `mod-ids.json` was edited, the card is copied the same way before the game starts. See [[Saves and Quick Saves]].
+example after `mod-ids.json` was edited, the card is copied the same way before the game starts. See [Saves and Quick Saves](Saves-and-Quick-Saves.md).
 
 ## Share your setup
 

@@ -276,7 +276,7 @@ def main(argv=None) -> int:
             return 2
 
     if not a.no_warm_up and restreet_warm_up.needed(a.exe, data / "live"):
-        log(step="warm-up", status="preparing game code, once after install or update (a few minutes)")
+        log(step="warm-up", status="preparing game code, once after install or update (can take 15 minutes)")
         cmd = [sys.executable, str(TOOLS / "restreet_warm_up.py"), "--exe", a.exe, "--elf", a.elf, "--disc", str(play),
                "--patches", str(play / "fe-table.patches"), "--card", str(card), "--live-cache", str(data / "live"),
                "--cwd", a.cwd]

@@ -2,7 +2,7 @@
 
 ## Memory card
 
-The game saves to a virtual PS2 memory card, `card.ps2`, in the [data folder](Getting-Started#where-your-data-lives). Updates, repair and rollback leave it alone. The engine also keeps copies of the card in `card.backups` before replacing it.
+The game saves to a virtual PS2 memory card, `card.ps2`, in the [data folder](Getting-Started.md#where-your-data-lives). Updates, repair and rollback leave it alone. The engine also keeps copies of the card in `card.backups` before replacing it.
 
 The card refers to mod players, teams and stadiums by ID. When your mod set changes those IDs, ReStreet copies the card to `backups` first (newest 10 kept) and says so. To go back, turn the mods on in the same order and put the backup in place of `card.ps2`.
 

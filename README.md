@@ -23,30 +23,31 @@ rather than inside an emulator window.
 
 ## Status
 
-ReStreet 2 is in **public beta**. Local play and mods are supported on Windows, Linux and Apple Silicon Macs. Online play is
+ReStreet 2 is preparing for **Beta 1**. The target platforms are Windows x64, Linux x64 and Apple Silicon Macs. Online play is
 **experimental**. Only the original six-language PAL release of the game is supported for now. So far it has been tested on a small number of
 machines, so reports from other hardware are very welcome.
 
 ## Get started
 
+The first installers are pending. Once they are available, follow these steps.
+
 1. Download the launcher for your system from the [Releases](https://github.com/antpln/ReStreet2/releases) page.
 2. Open it and pick the disc image (an ISO) of your own copy of the game.
 3. Press Start. The launcher prepares the game once on your computer, then opens it. After that, just press Play.
 
-The full walkthrough, including the one-time macOS security prompt, is on the wiki:
-[Getting Started](https://github.com/antpln/ReStreet2/wiki/Getting-Started).
+See [Getting Started](docs/wiki/Getting-Started.md) for the full walkthrough and the one-time macOS security prompt.
 
 ## Learn more
 
-The [wiki](https://github.com/antpln/ReStreet2/wiki) covers everything a player or modder needs:
+The [player and modder guides](docs/wiki/Home.md) ship with each version.
 
-- [Getting Started](https://github.com/antpln/ReStreet2/wiki/Getting-Started): install, first run, where your files live
-- [Installing Mods](https://github.com/antpln/ReStreet2/wiki/Installing-Mods)
-- [Making Mods](https://github.com/antpln/ReStreet2/wiki/Making-Mods) and [Publishing a Mod](https://github.com/antpln/ReStreet2/wiki/Publishing-a-Mod)
-- [Saves and Quick Saves](https://github.com/antpln/ReStreet2/wiki/Saves-and-Quick-Saves)
-- [Versions and Updates](https://github.com/antpln/ReStreet2/wiki/Versions-and-Updates)
-- [Compatibility](https://github.com/antpln/ReStreet2/wiki/Compatibility)
-- [Troubleshooting](https://github.com/antpln/ReStreet2/wiki/Troubleshooting), including how to report a bug
+- [Getting Started](docs/wiki/Getting-Started.md): install, first run, where your files live
+- [Installing Mods](docs/wiki/Installing-Mods.md)
+- [Making Mods](docs/wiki/Making-Mods.md) and [Publishing a Mod](docs/wiki/Publishing-a-Mod.md)
+- [Saves and Quick Saves](docs/wiki/Saves-and-Quick-Saves.md)
+- [Versions and Updates](docs/wiki/Versions-and-Updates.md)
+- [Compatibility](docs/wiki/Compatibility.md)
+- [Troubleshooting](docs/wiki/Troubleshooting.md), including how to report a bug
 
 If you report a problem, please do not attach disc images, extracted game files or save data. They contain the game's own content.
 

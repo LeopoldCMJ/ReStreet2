@@ -411,7 +411,7 @@ def read_lock(data: Path) -> dict | None:
 
 
 def make_lock(root: Path, data: Path, sources: dict | None = None) -> dict:
-    """The lockfile (plan §5): this runtime and every mod with its version, source, content hash and state. sources: {key: where it came
+    """The lockfile: this runtime and every mod with its version, source, content hash and state. sources: {key: where it came
     from} for mods just added; the others keep the source the last lockfile recorded, else "local"."""
     comps, old = versions.components(root), (read_lock(data) or {}).get("mods", {})
     mods = {}

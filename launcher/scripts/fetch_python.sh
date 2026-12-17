@@ -1,5 +1,5 @@
 #!/bin/sh
-# A standalone Python for the app (goal 1: nothing to install by hand except the compiler).
+# A standalone Python for the app.
 # python-build-standalone, "install_only" flavour for this system, checked against the release's SHA256SUMS,
 # then numpy, Pillow, cmake and ninja installed into it. Result: launcher/resources/python
 #   macOS (Apple Silicon), Linux (x86-64, ARM64): bin/python3, bin/cmake, bin/ninja
@@ -27,6 +27,8 @@ out="$here/resources/python"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# Written into the finished folder: the packaging scripts fetch again when this script has changed (a package added, say).
+stamp="$(cksum < "$0")"
 echo "Python $PY_VERSION ($PBS_DATE) for $TRIPLE"
 curl -fL --retry 3 -o "$work/$NAME" "$BASE/$(printf %s "$NAME" | sed 's/+/%2B/')"
 if [ -n "${PY_SHA256:-}" ]; then
@@ -46,15 +48,17 @@ case "$TRIPLE" in *windows*) py="$out/python.exe" ;; *) py="$out/bin/python3" ;;
 
 # What the restreet command needs from Python (README: numpy, Pillow) and the build tools it calls (cmake, ninja).
 # certifi: the certificates for downloads on a computer whose OpenSSL has none (minimal Linux; this Python on macOS)
-"$py" -m pip install --no-cache-dir --disable-pip-version-check --no-warn-script-location numpy pillow cmake ninja certifi cryptography
+"$py" -m pip install --no-cache-dir --disable-pip-version-check --no-warn-script-location --only-binary=:all: \
+    numpy==2.5.5 pillow==13.0.0 cmake==4.5.1 ninja==1.13.2 certifi==2026.11.20 cryptography==51.0.1 cffi==2.1.1 pycparser==3.12
 
 case "$TRIPLE" in *windows*)
     # pip's Scripts/*.exe name this machine's python.exe: the launcher puts the wheels' own cmake.exe and ninja.exe on PATH instead
     rm -rf "$out/Lib/test" "$out/Lib/idlelib" "$out/Lib/tkinter" "$out/tcl" 2>/dev/null || true
-    "$py" -c "import numpy, PIL, sys; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
+    "$py" -c "import numpy, PIL, sys, cryptography; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
     "$out/Lib/site-packages/cmake/data/bin/cmake.exe" --version | head -n 1
     # ninja's wheel puts the real ninja.exe in Scripts/ (newer) or ninja/data/bin (older); the launcher has both on PATH
     for n in "$out/Lib/site-packages/ninja/data/bin/ninja.exe" "$out/Scripts/ninja.exe"; do [ -f "$n" ] && { "$n" --version; break; }; done
+    printf '%s\n' "$stamp" > "$out/.fetch-stamp"
     du -sh "$out"
     exit 0 ;;
 esac
@@ -86,7 +90,8 @@ done
 rm -rf "$out"/lib/python3.*/test "$out"/lib/python3.*/idlelib "$out"/lib/python3.*/tkinter "$out"/lib/tcl* "$out"/lib/tk* "$out"/lib/itcl* 2>/dev/null || true
 find "$out" -name '__pycache__' -path '*/test*' -prune -exec rm -rf {} + 2>/dev/null || true
 
-"$py" -c "import numpy, PIL, sys; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
+"$py" -c "import numpy, PIL, sys, cryptography; print('python', sys.version.split()[0], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
 "$out/bin/cmake" --version | head -n 1
 "$out/bin/ninja" --version
 du -sh "$out"
+printf '%s\n' "$stamp" > "$out/.fetch-stamp"
