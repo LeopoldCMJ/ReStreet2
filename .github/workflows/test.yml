@@ -226,7 +226,8 @@ jobs:
           args=$(cd tools && python.exe -c "import toolchain; print(' '.join(toolchain.cmake_args()))")
           cmake -S engine -B wb -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-ffp-contract=off" $args
           # not ps2lobbylinktest: that test program uses POSIX sockets (the engine job runs it on Linux)
-          cmake --build wb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest -j 4
+          cmake --build wb --target eerecomp ps2runtime ps2netplaytest ps2codeentrytest ps2discinputtest -j 4
+          wb/ps2discinputtest.exe
           wb/ps2codeentrytest.exe
       # the simulated-network timing checks wait too long on Windows (informational until online play is looked at there)
       - run: wb/ps2netplaytest.exe

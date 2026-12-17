@@ -151,7 +151,7 @@ bool open_folder(const std::string &path) {
 
     auto vdisc = std::make_shared<VirtualDisc>();
     // File ID 0 is always disc_meta.bin (system/PVD/directory metadata sectors).
-    vdisc->files.push_back((base_dir / "disc_meta.bin").string());
+    vdisc->files.push_back(os::utf8(base_dir / "disc_meta.bin"));
 
     std::string line;
     std::size_t extracted_files = 0;
@@ -183,7 +183,7 @@ bool open_folder(const std::string &path) {
             // The path is the rest of the line: it may hold spaces (macOS keeps the data under "Application Support").
             if (ss >> layer >> start_sector >> size_bytes >> iso_path >> std::ws && std::getline(ss, local_rel)) {
                 const std::uint32_t file_id = static_cast<std::uint32_t>(vdisc->files.size());
-                vdisc->files.push_back((base_dir / local_rel).string());
+                vdisc->files.push_back(os::utf8(base_dir / os::path(local_rel)));
                 if (size_bytes > 0) {
                     vdisc->spans.push_back(Span{
                         start_sector * kSector,
@@ -198,7 +198,7 @@ bool open_folder(const std::string &path) {
     }
 
     if (vdisc->total_sectors == 0 || vdisc->spans.empty()) {
-        std::fprintf(stderr, "[disc-folder] %s: invalid or empty disc_manifest.tsv\n", manifest_path.string().c_str());
+        std::fprintf(stderr, "[disc-folder] %s: invalid or empty disc_manifest.tsv\n", os::utf8(manifest_path).c_str());
         return false;
     }
 

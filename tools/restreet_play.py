@@ -160,8 +160,8 @@ def ensure_layer(kind: str, disc: Path, data: Path) -> Path:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
     (tmp / "stamp").write_text(want)
     # The layer's manifest names its own files by absolute path; rewrite them for the final location.
-    m = (tmp / "disc_manifest.tsv").read_text().replace(str(tmp), str(out))
-    (tmp / "disc_manifest.tsv").write_text(m)
+    m = (tmp / "disc_manifest.tsv").read_text(encoding="utf-8").replace(str(tmp), str(out))
+    (tmp / "disc_manifest.tsv").write_text(m, encoding="utf-8")
     shutil.rmtree(out, ignore_errors=True)
     os.replace(tmp, out)
     log(step="layer", kind=kind, built=True)

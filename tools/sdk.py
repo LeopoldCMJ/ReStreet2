@@ -167,7 +167,7 @@ def list_(what, word):
             if word in line.lower(): print(line)
         return
     if what == "files":
-        for line in (play_layer() / "disc_manifest.tsv").read_text().splitlines():
+        for line in (play_layer() / "disc_manifest.tsv").read_text(encoding="utf-8").splitlines():
             f = line.split("\t")
             if f[0] == "FILE" and word in f[4].lower(): print(f"{int(f[3]):>10}  {f[4]}")
         return
@@ -464,7 +464,7 @@ def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extr
             dest = out / "layer"
             shutil.copytree(layer, dest, dirs_exist_ok=True)
             manifest = dest / "disc_manifest.tsv"
-            manifest.write_text(manifest.read_text().replace(str(layer), str(dest)))
+            manifest.write_text(manifest.read_text(encoding="utf-8").replace(str(layer), str(dest)), encoding="utf-8")
     ok = code == 0 and all(proof.values())
     result = {"exit": code, "ok": ok, "proof": proof, "pictures": made, "sheet": str(out / "sheet.png") if made else None,
               "log": str(out / "game.log"), "teams": added, "stadium": stadium, "picker": picker}
