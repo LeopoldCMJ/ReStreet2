@@ -221,7 +221,7 @@ bool open_folder(const std::string &path) {
 
     const std::uint64_t total_bytes = vdisc->total_sectors * kSector;
     std::fprintf(stderr, "[disc-folder] mounted extracted disc directory %s (%zu extracted files, %llu virtual sectors)\n",
-                 base_dir.string().c_str(), extracted_files, static_cast<unsigned long long>(vdisc->total_sectors));
+                 os::utf8(base_dir).c_str(), extracted_files, static_cast<unsigned long long>(vdisc->total_sectors));
 
     return open(path, total_bytes, [vdisc](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t {
         return vdisc->read_bytes(offset, out, bytes);

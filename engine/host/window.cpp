@@ -64,6 +64,14 @@ extern "C" int __llvm_profile_write_file(void);
 #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
 #endif
 
+int virtual_rumble_success() {
+    // These sdl2-compat versions pass the SDL2 result directly to an SDL3
+    // bool callback. Zero would discard the motor state and the stop event.
+    SDL_version v;
+    SDL_GetVersion(&v);
+    return v.major == 2 && v.minor == 32 && (v.patch == 74 || v.patch == 76) ? 1 : 0;
+}
+
 namespace {
 
 enum Button : std::uint16_t {
@@ -606,7 +614,7 @@ int SDLCALL virtual_rumble(void *user, Uint16 low, Uint16 high) {
         std::fprintf(stderr, "[pad] frame %llu virtual controller %d rumbles: low %u high %u\n", static_cast<unsigned long long>(ps2::frames_run()), n, low, high);
     v.low = low;
     v.high = high;
-    return 0;
+    return virtual_rumble_success();
 }
 
 Sint16 raw_axis(int control, int value) {

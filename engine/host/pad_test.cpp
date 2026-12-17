@@ -92,11 +92,7 @@ int SDLCALL on_rumble(void *user, Uint16 low, Uint16 high) {
     v.low = low;
     v.high = high;
     ++v.rumbles;
-    // sdl2-compat 2.32.74 passes the SDL2 result straight through to SDL3's
-    // bool callback. Returning 0 there loses the motor state and the stop.
-    SDL_version version;
-    SDL_GetVersion(&version);
-    return version.major == 2 && version.minor == 32 && version.patch == 74 ? 1 : 0;
+    return virtual_rumble_success();
 }
 
 void plug(int n, bool identical = false, bool steam = false) {

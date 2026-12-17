@@ -291,7 +291,7 @@ bool boot(const Segment &s, std::uint32_t phoff, std::uint32_t &entry, const Seg
     for (int i = 0; i < 16; ++i) elf[0x100 + i] = static_cast<std::uint8_t>(0xA0 + i);
     const auto path = std::filesystem::temp_directory_path() / "ps2-disc-input-test.elf";
     { std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(elf.data()), static_cast<std::streamsize>(elf.size())); }
-    const bool ok = ps2::load_elf(path.string(), entry);
+    const bool ok = ps2::load_elf(ps2::os::utf8(path), entry);
     std::filesystem::remove(path);
     return ok;
 }
@@ -467,7 +467,7 @@ void disc_bundle_tests() {
     }
 
     disc::SelfBundleInfo info{};
-    check(disc::detect_self_bundle(&info, bundle_path.string()), "disc_bundle: PS2PACK1 trailer detected");
+    check(disc::detect_self_bundle(&info, ps2::os::utf8(bundle_path)), "disc_bundle: PS2PACK1 trailer detected");
     check(info.game_id == "testgame" && info.boot_elf_arg == boot_arg, "disc_bundle: game_id and boot_name.txt parsed");
     std::vector<std::uint8_t> asset;
     check(disc::read_bundle_asset("boot_name.txt", asset) && asset.size() == 11, "disc_bundle: asset reads back");
