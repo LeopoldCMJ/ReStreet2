@@ -146,7 +146,10 @@ static void profiles(const std::string &only = "") {
                     std::max(r.host.stats.wait_ms_max, r.client.stats.wait_ms_max), r.host.ended ? r.host.why.c_str() : r.client.why.c_str());
         // the game must not send more than the link takes, and must play smoothly on everything but the worst networks
         if (r.net.test_kbps) CHECK(host_kbps < r.net.test_kbps * 0.8 && join_kbps < r.net.test_kbps * 0.8);
-        // good networks: smooth; busy wifi and phones: a hitch now and then; the worst: slow but the same match
+        // good networks: smooth; busy wifi and phones: a hitch now and then; the worst: slow but the same match. A machine that cannot
+        // run all the matches at once in real time (a shared CI runner: PS2_NETPLAY_NO_TIMING=1) only prints how long they waited.
+        static const bool timing = !std::getenv("PS2_NETPLAY_NO_TIMING");
+        if (!timing) continue;
         if (r.name == "lan" || r.name == "wifi" || r.name == "far" || r.name == "slow") CHECK(waited < 0.02);
         if (r.name == "bad-wifi" || r.name == "mobile") CHECK(waited < 0.10);
     }
