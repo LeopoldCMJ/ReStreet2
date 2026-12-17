@@ -23,15 +23,13 @@ rather than inside an emulator window.
 
 ## Status
 
-ReStreet 2 is preparing for **Beta 1**. The target platforms are Windows x64, Linux x64 and Apple Silicon Macs. Online play is
+**Beta 1 (v0.1.0)** targets Windows x64, Linux x64 and Apple Silicon Macs. Online play is
 **experimental**. Only the original six-language PAL release of the game is supported for now. So far it has been tested on a small number of
 machines, so reports from other hardware are very welcome.
 
 ## Get started
 
-The first installers are pending. Once they are available, follow these steps.
-
-1. Download the launcher for your system from the [Releases](https://github.com/antpln/ReStreet2/releases) page.
+1. Download the launcher for your system from the [Beta 1 launcher release](https://github.com/antpln/ReStreet2/releases/tag/launcher-v0.1.0).
 2. Open it and pick the disc image (an ISO) of your own copy of the game.
 3. Press Start. The launcher prepares the game once on your computer, then opens it. After that, just press Play.
 
