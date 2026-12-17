@@ -14,6 +14,7 @@ pub struct Settings {
     pub restreet_tag: Option<String>,
     /// A launcher release the player chose not to be told about again.
     pub skipped_update: Option<String>,
+    pub controller_source: crate::controller::Source,
 }
 
 pub fn file(data: &Path) -> PathBuf {
@@ -43,5 +44,9 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"disc":"/a.iso","future":1}"#).unwrap();
         assert_eq!(s.disc.as_deref(), Some("/a.iso"));
         assert!(!s.setup_done);
+        assert_eq!(s.controller_source, crate::controller::Source::Auto);
+        let s: Settings = serde_json::from_str(r#"{"setup_done":true,"controller_source":"steam"}"#).unwrap();
+        assert_eq!(s.controller_source, crate::controller::Source::Steam);
+        assert!(s.setup_done);
     }
 }

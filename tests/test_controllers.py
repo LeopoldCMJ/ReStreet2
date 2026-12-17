@@ -19,6 +19,13 @@ int main() {
     CHECK(identify(0x1234, 1, 7, "Clone").family == Family::playstation);
     CHECK(identify(0x1234, 1, 0, "My Pad").name == "My Pad" && identify(0x1234, 1, 0, "").name == "Controller");
     CHECK(std::string(bottom_button(Family::nintendo)) == "B" && std::string(bottom_button(Family::playstation)) == "Cross");
+    CHECK(steam_virtual(0x28de, 0x11ff) && !steam_virtual(0x28de, 0x1205) && !steam_virtual(0x045e, 0x028e));
+    for (bool steam : {false, true}) {
+        CHECK(accepts(Source::automatic, steam, steam) && !accepts(Source::automatic, steam, !steam));
+        CHECK(accepts(input_source("steam"), steam, true) && !accepts(input_source("steam"), steam, false));
+        CHECK(accepts(input_source("direct"), steam, false) && !accepts(input_source("direct"), steam, true));
+        CHECK(accepts(input_source("mixed"), steam, true) && accepts(input_source("mixed"), steam, false));
+    }
     Seats s;
     CHECK(s.add(10, "a") == 0 && s.add(11, "b") == 1 && s.add(12, "c") == 2 && s.add(13, "d") == 3 && s.add(14, "e") == -1);
     CHECK(s.text().empty());                       // nothing is remembered before a player chooses

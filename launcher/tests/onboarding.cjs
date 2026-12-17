@@ -26,12 +26,15 @@ function installBridge() {
       window.calls.push({ cmd, args });
       switch (cmd) {
         case "watch_controllers":
-          window.pad = (keys = {}) => args.onEvent.onmessage({ connected: true, ...keys });
+          window.pad = (keys = {}) => args.onEvent.onmessage({ connected: true, source: "direct", ...keys });
+          return;
+        case "set_controller_source":
+          if (window.failSave) throw new Error("Read-only folder");
           return;
         case "browse_files":
           return args.path ? [{ path: "/Games/Street.ISO", label: "Street.ISO", folder: false }]
             : [{ path: "/Games", label: "Games", folder: true }];
-        case "app_info": return { launcher_version: "test", host: { device: "PC" }, settings: { setup_done: !!window.installed } };
+        case "app_info": return { launcher_version: "test", host: { device: "PC", os: "Linux" }, settings: { setup_done: !!window.installed } };
         case "rebuild_needed": return {};
         case "system_check": return { ok: true, items: [] };
         case "check_update": return null;
@@ -306,4 +309,21 @@ test("controller reconnect, mod switch, choices and crash dialog", async t => {
   await press("back");
   await focused("#play");
   assert(await page.isHidden("#crash"));
+});
+
+test("controller routing changes require a fresh press and failed saves restore the selection", async t => {
+  const { page, calls } = await controllerPage(t, true);
+  await page.click("#controllers summary");
+  await page.selectOption("#controller-source", "steam");
+  assert.equal(await calls("set_controller_source"), 1);
+  assert.match(await page.textContent("#controller-status"), /launcher only/);
+  await page.evaluate(() => { window.failSave = true; });
+  await page.selectOption("#controller-source", "direct");
+  await page.waitForSelector("#controller-error");
+  assert.equal(await page.inputValue("#controller-source"), "steam");
+  await page.evaluate(() => pad({ source: "steam", start: true }));
+  assert.equal(await calls("play"), 0);
+  assert.match(await page.textContent("#controller-status"), /Active input .*Steam Input/);
+  await page.evaluate(() => { pad({ source: "steam" }); pad({ source: "steam", start: true }); });
+  assert.equal(await calls("play"), 1);
 });

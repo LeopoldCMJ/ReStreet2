@@ -11,6 +11,27 @@ namespace controllers {
 
 constexpr int kPlayers = 4;
 
+// Valve's Linux virtual gamepad has its own USB ID. The built-in Deck
+// controller (28de:1205) and real Xbox pads are direct input devices.
+constexpr bool steam_virtual(std::uint16_t vendor, std::uint16_t product) {
+    return vendor == 0x28de && product == 0x11ff;
+}
+
+enum class Source { automatic, steam, direct, mixed };
+
+inline Source input_source(const std::string &name) {
+    if (name == "steam") return Source::steam;
+    if (name == "direct") return Source::direct;
+    if (name == "mixed") return Source::mixed;
+    return Source::automatic;
+}
+
+constexpr bool accepts(Source mode, bool steam_available, bool is_steam) {
+    if (mode == Source::mixed) return true;
+    const bool use_steam = mode == Source::steam || (mode == Source::automatic && steam_available);
+    return use_steam == is_steam;
+}
+
 enum class Family { playstation, xbox, nintendo, steam, keyboard, other };
 
 struct Model {
@@ -43,6 +64,7 @@ inline Model identify(std::uint16_t vendor, std::uint16_t product, int type, con
         {0x057E, 0x2068, F::nintendo, "Switch 2 Joy-Con pair"}, {0x057E, 0x2069, F::nintendo, "Switch 2 Pro"},
         {0x057E, 0x2073, F::nintendo, "Switch 2 GameCube"},    {0x28DE, 0x1102, F::steam, "Steam Controller"},
         {0x28DE, 0x1142, F::steam, "Steam Controller"},        {0x28DE, 0x1205, F::steam, "Steam Deck"},
+        {0x28DE, 0x11FF, F::steam, "Steam Input"},
     };
     for (const Known &k : known)
         if (k.vendor == vendor && k.product == product) return {k.family, k.name};

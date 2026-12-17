@@ -99,7 +99,7 @@ int SDLCALL on_rumble(void *user, Uint16 low, Uint16 high) {
     return version.major == 2 && version.minor == 32 && version.patch == 74 ? 1 : 0;
 }
 
-void plug(int n, bool identical = false) {
+void plug(int n, bool identical = false, bool steam = false) {
     g_virtual[n] = Virtual{};
     SDL_VirtualJoystickDesc desc;
     SDL_zero(desc);
@@ -107,7 +107,11 @@ void plug(int n, bool identical = false) {
     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
     desc.naxes = SDL_CONTROLLER_AXIS_MAX;
     desc.nbuttons = SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1;
-    if (identical) {
+    if (steam) {
+        desc.vendor_id = 0x28de;
+        desc.product_id = 0x11ff;
+        desc.name = "Steam Virtual Gamepad";
+    } else if (identical) {
         desc.vendor_id = 0x1234;
         desc.product_id = 0x5678;
         desc.name = "virtual gamepad";
@@ -177,6 +181,7 @@ constexpr Expect kButtons[] = {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     SDL_SetMainReady();
+    SDL_SetHintWithPriority("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1", SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0", SDL_HINT_OVERRIDE);
     if (SDL_Init(SDL_INIT_GAMECONTROLLER) != 0) {
         std::printf("SDL: %s\n", SDL_GetError());
@@ -482,6 +487,47 @@ int main() {
         unplug(1);
         pump();
     }
+#ifdef __linux__
+    std::printf("Steam Input and direct input\n");
+    plug(0);
+    pump();
+    button(0, SDL_CONTROLLER_BUTTON_A, true);
+    check(buttons(poll_state(0)) == (1u << 14), "a direct pad works before Steam Input appears");
+    plug(1, false, true);
+    pump();
+    check(buttons(poll_state(0)) == 0 && poll_state(1)[1] == 0xff, "Steam takes over without a second player or a held press");
+    button(0, SDL_CONTROLLER_BUTTON_A, false);
+    button(1, SDL_CONTROLLER_BUTTON_A, true);
+    check(buttons(poll_state(0)) == (1u << 14), "Steam virtual input reaches P1");
+    button(1, SDL_CONTROLLER_BUTTON_A, false);
+    button(0, SDL_CONTROLLER_BUTTON_A, true);
+    check(buttons(poll_state(0)) == 0 && poll_state(1)[1] == 0xff, "a delayed physical copy cannot repeat a Steam press");
+    button(0, SDL_CONTROLLER_BUTTON_A, false);
+    button(0, SDL_CONTROLLER_BUTTON_BACK, true);
+    button(0, SDL_CONTROLLER_BUTTON_START, true);
+    button(0, SDL_CONTROLLER_BUTTON_START, false);
+    button(0, SDL_CONTROLLER_BUTTON_BACK, false);
+    button(1, SDL_CONTROLLER_BUTTON_Y, true);
+    check(buttons(poll_state(0)) == (1u << 12), "the filtered device cannot open or navigate the menu");
+    button(1, SDL_CONTROLLER_BUTTON_Y, false);
+    unplug(1);
+    pump();
+    button(0, SDL_CONTROLLER_BUTTON_X, true);
+    check(buttons(poll_state(0)) == (1u << 15), "the direct pad returns when the last Steam pad leaves");
+    button(0, SDL_CONTROLLER_BUTTON_X, false);
+    unplug(0);
+    pump();
+    plug(0, false, true);
+    plug(1, false, true);
+    pump();
+    set_up_pad(1);
+    button(0, SDL_CONTROLLER_BUTTON_B, true);
+    button(1, SDL_CONTROLLER_BUTTON_B, true);
+    check(buttons(poll_state(0)) == (1u << 13) && buttons(poll_state(1)) == (1u << 13), "two Steam controllers can press the same button together");
+    unplug(0);
+    unplug(1);
+    pump();
+#endif
     std::printf("pad test: %d checks, %d failed\n", g_checks, g_failed);
     SDL_Quit();
     return g_failed ? 1 : 0;

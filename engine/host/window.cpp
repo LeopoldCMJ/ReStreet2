@@ -416,6 +416,18 @@ void write_seats() {
     }
 }
 
+void close_pad(SDL_JoystickID id, bool disconnected = true);
+
+#ifdef __linux__
+const controllers::Source g_controller_source = controllers::input_source(ps2::os::env("RESTREET_CONTROLLER_SOURCE"));
+#else
+constexpr auto g_controller_source = controllers::Source::mixed;
+#endif
+
+bool steam_device(int index) {
+    return controllers::steam_virtual(SDL_JoystickGetDeviceVendor(index), SDL_JoystickGetDeviceProduct(index));
+}
+
 // SDL device indices change when another controller disappears. Open the current
 // list as a batch, and use only instance IDs for the lifetime of a connection.
 void discover_pads() {
@@ -426,7 +438,21 @@ void discover_pads() {
     };
     std::vector<Candidate> pending;
     const int count = SDL_NumJoysticks();
+    if (count < 0) return;
+
+    // Decide before seating or dispatching buttons. Never merge by model, serial
+    // or timing: two people can have identical pads and press at the same time.
+    bool steam = false;
+    for (int i = 0; i < count && !steam; ++i)
+        steam = steam_device(i) && SDL_IsGameController(i);
+    const auto allowed = [steam](bool is_steam) { return controllers::accepts(g_controller_source, steam, is_steam); };
+    for (std::size_t n = g_open_pads.size(); n > 0; --n) {
+        const auto &p = g_open_pads[n - 1];
+        if (!allowed(controllers::steam_virtual(SDL_GameControllerGetVendor(p.pad), SDL_GameControllerGetProduct(p.pad))))
+            close_pad(p.id, false);
+    }
     for (int i = 0; i < count; ++i) {
+        if (!allowed(steam_device(i))) continue;
         const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
         if (id < 0 || open_pad_of(id) || !SDL_IsGameController(i)) continue;
         const int order = SDL_JoystickGetDevicePlayerIndex(i);
@@ -474,17 +500,17 @@ void discover_pads() {
     if (g_menu.is_open()) menu_paint(true);
 }
 
-void close_pad(SDL_JoystickID id) {
+void close_pad(SDL_JoystickID id, bool disconnected) {
     for (std::size_t i = 0; i < g_open_pads.size(); ++i) {
         if (g_open_pads[i].id != id) continue;
         const OpenPad p = g_open_pads[i];
         const int player = g_seats.player(p.id);
-        std::fprintf(stderr, "[pad] %s disconnected\n", p.model.name.c_str());
+        std::fprintf(stderr, "[pad] %s %s\n", p.model.name.c_str(), disconnected ? "disconnected" : "inactive after input source change");
         g_seats.remove(p.id);
         g_open_pads.erase(g_open_pads.begin() + static_cast<std::ptrdiff_t>(i));
         seat_pads();
         SDL_GameControllerClose(p.pad);
-        if (player >= 0) say("Player " + std::to_string(player + 1) + ": " + p.model.name + " disconnected");
+        if (disconnected && player >= 0) say("Player " + std::to_string(player + 1) + ": " + p.model.name + " disconnected");
         if (g_menu.is_open()) menu_paint(true);
         return;
     }
@@ -535,7 +561,6 @@ void sync_pads(bool scan) {
         last_scan = now;
         discover_pads();
     }
-    for (auto &p : g_open_pads) p.resuming = false;
 }
 
 // --- PS2_PAD_SCRIPT: virtual controllers, to test without hardware ---
@@ -2128,6 +2153,12 @@ void poll() {
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
+        // A newly arrived Steam pad can replace a direct pad during this event
+        // batch. Reconcile before a queued button can activate the menu twice.
+        if (scan && (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERAXISMOTION)) {
+            sync_pads(true);
+            scan = false;
+        }
         if (!accept_pad_event(e, scan)) continue;
         if (menu_event(e)) continue;
         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
@@ -2172,6 +2203,7 @@ void poll() {
                          or_unknown(SDL_JoystickNameForIndex(e.jdevice.which)));
     }
     sync_pads(scan);
+    for (auto &p : g_open_pads) p.resuming = false;
     window_stage("reading the controllers");
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < g_players; ++port) poll_port(port);
@@ -2793,6 +2825,15 @@ bool open_window(bool fullscreen) {
     g_beep_on = no_beep.empty() || no_beep == "0";
     g_pad_log = !pad_log.empty() && pad_log != "0";
     if (!script.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef __linux__
+    // SDL2 otherwise hides Steam virtual pads by default. Honour Steam's own
+    // filtering in Auto and opt in explicitly for the two manual Steam modes.
+    constexpr auto hint = "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD";
+    if (g_controller_source == controllers::Source::steam || g_controller_source == controllers::Source::mixed)
+        SDL_SetHintWithPriority(hint, "1", SDL_HINT_OVERRIDE);
+    else if (!ps2::os::env("SteamAppId").empty() || !ps2::os::env("SteamGameId").empty())
+        SDL_SetHintWithPriority(hint, "1", SDL_HINT_DEFAULT);
+#endif
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");  // by place: Cross is the bottom button of every controller, Nintendo's too
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());

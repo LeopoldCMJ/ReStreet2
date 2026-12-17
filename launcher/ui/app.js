@@ -45,9 +45,42 @@ const device = () => (state.info && state.info.host && state.info.host.device) |
 // ------------------------------------------------------------------------------------------------
 // Start
 
+function controllerStatus() {
+  const select = $("controller-source");
+  const mode = state.info.settings.controller_source || "auto";
+  const source = state.padSource;
+  select.value = mode;
+  $("controller-summary").textContent = select.selectedOptions[0].textContent;
+  const name = { steam: "Steam Input", direct: "Direct", mixed: "Mixed" }[source];
+  $("controller-status").textContent = !name ? "No controller detected."
+    : mode === "auto" || mode === source ? "Active input — " + name
+    : name + " is available for the launcher only. Connect the selected controller or change the setting before playing.";
+}
+
+async function changeControllerSource() {
+  const source = $("controller-source").value;
+  show("controller-error", false);
+  busy(true);
+  try {
+    await invoke("set_controller_source", { source });
+    state.info.settings.controller_source = source;
+  } catch (e) {
+    $("controller-error").textContent = "Could not save controller input. " + String(e);
+    show("controller-error");
+  } finally {
+    controllerStatus();
+    busy(false);
+  }
+}
+
 async function boot() {
   try {
     state.info = await invoke("app_info");
+    if (state.info.host?.os === "Linux") {
+      show("controllers");
+      controllerStatus();
+      $("controller-source").onchange = changeControllerSource;
+    }
     $("version-label").textContent = `Launcher ${state.info.launcher_version}`;
     for (const el of document.querySelectorAll(".device")) el.textContent = device();
     STAGE_LABELS.check = STAGE_LABELS.doctor = `Checking this ${device()}`;

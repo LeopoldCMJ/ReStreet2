@@ -40,6 +40,7 @@ pub fn run() {
             commands::install_compiler,
             commands::choose_disc,
             controller::watch_controllers,
+            commands::set_controller_source,
             controller::browse_files,
             commands::check_disc,
             commands::run_setup,

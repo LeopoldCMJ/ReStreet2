@@ -222,6 +222,11 @@ if (TAURI?.core) {
     const old = previous;
     previous = keys;
     stopRepeat();
+    const changed = old.source !== keys.source;
+    if (changed || old.connected !== keys.connected) {
+      state.padSource = keys.connected ? keys.source : null;
+      if (!$("controllers").hidden) controllerStatus();
+    }
     if (!keys.connected) return deactivate();
     const key = ["back", "accept", "start", "up", "down", "left", "right", "previous", "next"].find(k => keys[k] && !old[k]);
     if (!document.hasFocus() || document.hidden || (!key && old.connected)) return;
@@ -230,7 +235,7 @@ if (TAURI?.core) {
     show("pad-guide");
     restore();
     // A held button on connection, while playing, or during a focus change is not a new press.
-    if (!key || !old.connected || !available()) return;
+    if (!key || !old.connected || changed || !available()) return;
     act(key);
     if (["up", "down", "left", "right"].includes(key)) {
       const again = () => {

@@ -99,6 +99,22 @@
         <p id="disc-error" role="alert" class="error-box" hidden></p>
       </div>
 
+      <details class="card versions" id="controllers" hidden>
+        <summary>Controllers <span id="controller-summary" class="small muted"></span></summary>
+        <div class="version-row">
+          <select id="controller-source" aria-label="Controller input">
+            <option value="auto">Auto</option>
+            <option value="steam">Steam Input only</option>
+            <option value="direct">Direct only</option>
+            <option value="mixed">Mixed</option>
+          </select>
+        </div>
+        <p class="small muted">Auto uses Steam gamepads when available, otherwise direct controllers.
+          Use Mixed only if Steam handles some players and others connect directly. It can cause double input.</p>
+        <p class="small" role="status" id="controller-status"></p>
+        <p id="controller-error" class="error-box" role="alert" hidden></p>
+      </details>
+
       <details class="card versions" id="versions">
         <summary>Versions <span id="runtime-summary" class="small muted"></span></summary>
         <p id="runtime-current" class="small muted"></p>

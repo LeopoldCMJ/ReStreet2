@@ -27,7 +27,7 @@ pub struct AppState {
     pub last_log: Mutex<Option<PathBuf>>,
     /// One `restreet` run at a time; others wait their turn.
     pub job: tokio::sync::Mutex<()>,
-    pub settings: Mutex<Settings>,
+    pub settings: Arc<Mutex<Settings>>,
     /// The `version --json` result, read once.
     pub version: Mutex<Option<Value>>,
     /// The last `mods --json` list (diagnostics use it without running anything).
@@ -44,7 +44,7 @@ impl AppState {
             current: Mutex::new(None),
             last_log: Mutex::new(None),
             job: tokio::sync::Mutex::new(()),
-            settings: Mutex::new(settings),
+            settings: Arc::new(Mutex::new(settings)),
             version: Mutex::new(None),
             mods: Mutex::new(None),
             stop_waiting: AtomicBool::new(false),
@@ -432,6 +432,16 @@ pub fn cancel(state: State<'_, AppState>) -> bool {
 // ---------------------------------------------------------------------------------------------------------
 // Play
 
+#[tauri::command]
+pub fn set_controller_source(state: State<'_, AppState>, source: crate::controller::Source) -> Res<()> {
+    let mut settings = state.settings.lock().unwrap();
+    let mut updated = settings.clone();
+    updated.controller_source = source;
+    updated.save(&state.host.data_dir())?;
+    *settings = updated;
+    Ok(())
+}
+
 /// `restreet play --json`, until the game ends. A non-zero exit (`game_failed`) is a crash: the page shows
 /// `tail` and offers the game's log (`result.game_log`, else `result.log`, else the launcher's own log).
 #[tauri::command]
@@ -442,7 +452,9 @@ pub async fn play(state: State<'_, AppState>, on_event: Channel<Event>, without_
     }
     let (id, mut out) = {
         let _turn = state.job.lock().await;
-        let runtime = state.restreet()?;
+        let mut runtime = state.restreet()?;
+        let source = state.settings.lock().unwrap().controller_source;
+        runtime.env.push(("RESTREET_CONTROLLER_SOURCE".into(), source.name().into()));
         let id = runtime.env.iter().rev().find(|(k, _)| k == "RESTREET_RUNTIME_ID").ok_or("Missing runtime ID")?.1.clone();
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let sink = |e: Event| { let _ = on_event.send(e); };
