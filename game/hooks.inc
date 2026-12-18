@@ -3,6 +3,7 @@
 // 0x8f200 the front-end screen the engine offers its pages on: 1 Pick Sides, 3 the Options list, 0 another one.
 static inline std::uint32_t code_imm(std::uint32_t at) { return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(ld16(at)))); }
 extern "C" int dprintf(int, const char *, ...);  // PS2_VENUE_LOG: the venue stores, on stderr (no <cstdio> here: the game has functions of those names)
+extern "C" char *getenv(const char *);  // no <cstdlib> either: llvm-mingw does not put getenv in the global namespace without it
 #define venue_log(...) dprintf(2, __VA_ARGS__)
 static inline std::uint32_t venue_pick(std::uint32_t id, std::uint32_t at) {
     static const bool log = ::getenv("PS2_VENUE_LOG") != nullptr;
