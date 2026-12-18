@@ -2,6 +2,7 @@
 //! `restreet ... --json` run (protocol.rs) or a question to the operating system (platform/).
 
 mod commands;
+mod controller;
 mod platform;
 mod protocol;
 mod runtime;
@@ -38,6 +39,9 @@ pub fn run() {
             commands::system_check,
             commands::install_compiler,
             commands::choose_disc,
+            controller::watch_controllers,
+            commands::set_controller_source,
+            controller::browse_files,
             commands::check_disc,
             commands::run_setup,
             commands::rebuild_needed,

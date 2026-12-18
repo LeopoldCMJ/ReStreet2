@@ -45,9 +45,42 @@ const device = () => (state.info && state.info.host && state.info.host.device) |
 // ------------------------------------------------------------------------------------------------
 // Start
 
+function controllerStatus() {
+  const select = $("controller-source");
+  const mode = state.info.settings.controller_source || "auto";
+  const source = state.padSource;
+  select.value = mode;
+  $("controller-summary").textContent = select.selectedOptions[0].textContent;
+  const name = { steam: "Steam Input", direct: "Direct", mixed: "Mixed" }[source];
+  $("controller-status").textContent = !name ? "No controller detected."
+    : mode === "auto" || mode === source ? "Active input — " + name
+    : name + " is available for the launcher only. Connect the selected controller or change the setting before playing.";
+}
+
+async function changeControllerSource() {
+  const source = $("controller-source").value;
+  show("controller-error", false);
+  busy(true);
+  try {
+    await invoke("set_controller_source", { source });
+    state.info.settings.controller_source = source;
+  } catch (e) {
+    $("controller-error").textContent = "Could not save controller input. " + String(e);
+    show("controller-error");
+  } finally {
+    controllerStatus();
+    busy(false);
+  }
+}
+
 async function boot() {
   try {
     state.info = await invoke("app_info");
+    if (state.info.host?.os === "Linux") {
+      show("controllers");
+      controllerStatus();
+      $("controller-source").onchange = changeControllerSource;
+    }
     $("version-label").textContent = `Launcher ${state.info.launcher_version}`;
     for (const el of document.querySelectorAll(".device")) el.textContent = device();
     STAGE_LABELS.check = STAGE_LABELS.doctor = `Checking this ${device()}`;
@@ -59,7 +92,7 @@ async function boot() {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 1. System check (goals 2, 3)
+// 1. System check
 
 const FIX_LABEL = { "xcode-select": "Install" };
 
@@ -198,7 +231,7 @@ function updateStart() {
 }
 
 async function start() {
-  if (state.busy || $("screen-home").hidden) return;
+  if (state.busy || $("screen-home").hidden || !$("crash").hidden || $("pad-picker").open) return;
   if (state.info.settings.setup_done) return play();
   // setup verifies the ISO before extraction. No separate multi-GB check.
   if (discPath()) await startSetup(discPath());
@@ -214,7 +247,7 @@ function timer(el) {
   return setInterval(tick, 1000);
 }
 
-// 3. Setup and build (goals 5, 8)
+// 3. Setup and build
 
 const STAGE_LABELS = {
   check: "Checking this Mac",
@@ -543,6 +576,7 @@ function modRow(m) {
   label.title = m.enabled === false ? "Off" : "On";
   const input = document.createElement("input");
   input.type = "checkbox";
+  input.dataset.folder = folder || "";
   input.checked = m.enabled !== false;
   input.setAttribute("aria-label", `${name.textContent} on or off`);
   input.disabled = !folder;
@@ -578,7 +612,7 @@ async function loadKnownMods() {
   select.disabled = state.busy || known.length === 0;
 }
 
-async function addMod(kind) {
+async function addMod(kind, path = null) {
   const status = $("mod-add-status");
   const name = kind === "known" ? $("mod-known").value : null;
   busy(true);
@@ -589,6 +623,7 @@ async function addMod(kind) {
     out = await invoke("add_mod", {
       kind,
       name,
+      path,
       onEvent: channel((e) => { if (e.event === "log" && e.text) status.textContent = e.text; }),
     });
   } catch (e) {
@@ -615,7 +650,7 @@ async function showLog(path) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Updates (goal 8)
+// Updates
 
 let update = null;
 async function checkUpdate() {

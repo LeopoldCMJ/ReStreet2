@@ -15,6 +15,14 @@ Download the file for your system from the GitHub releases page.
   
   Full guide with screenshots: [open-anyway.md](https://github.com/antpln/ReStreet2/blob/main/launcher/docs/open-anyway.md). If Apple's developer tools are missing, the launcher shows an **Install** button; Apple's installer takes 10 to 30 minutes, once.
 
+## SteamOS Gaming Mode
+
+In Desktop Mode, make the Linux AppImage executable and add it to Steam as a non-Steam game. Use the **Gamepad** layout for the shortcut. Launch the Linux app directly with Proton disabled.
+
+In Gaming Mode, use the D-pad or left stick to move. **A** selects, **B** goes back, and the bumpers step through controls. On first run, choose **Browse** to find your ISO under Home, Downloads or `/run/media` for a microSD card. Select the file, then choose **Start** to begin setup.
+
+Once installed, **Play** is selected when you open the launcher. Press **A** or **Start** to play. To change mods first, move up to the mod list and use **A** to toggle a switch. Choose **Quit the game** in the game's quick menu to return to the launcher.
+
 ## First run
 
 1. The launcher checks your computer.
@@ -55,4 +63,6 @@ A graphics chip with Vulkan (Metal on a Mac) is required. For an integrated GPU,
 
 ## In the game
 
-F1 (or Select + Start) opens the pause menu: graphics, controllers, mods, online, quick saves. F10 shows frame rate and resolution. Keyboard keys are in `keys.ini` in the data folder and can be changed in the pause menu.
+Press **F1** or hold **Select** (Back/View) and press **Start** to open the pause menu. Choose **Controllers and players** or press **F3** to change player order. See [Bluetooth and SteamOS](Troubleshooting.md#bluetooth-and-steamos) for pairing, docked play and reconnects.
+
+F10 shows frame rate and resolution. Keyboard keys are in `keys.ini` in the data folder and can be changed in the pause menu.

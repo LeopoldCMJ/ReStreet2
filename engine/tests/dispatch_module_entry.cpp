@@ -81,6 +81,17 @@ int main() {
     std::printf("relocatable module lookup, missing entry:\n");
     run("SNR2", 0x32524E53u, 0x2C);
     run("xff2", 0x32666678u, 0x14);
+    // Two overlays share the first check and the function prologue. Changing
+    // the second instruction must invalidate even the very next warm lookup.
+    const std::uint32_t words[] = {0, 0, kKnown, 0, kKnown + 4, 0};
+    const ps2::ModuleInfo window{"window", kBase, kSize, words, 3, &g_unit, 1};
+    std::memset(ps2::g_ram + kBase, 0, kSize);
+    ps2::register_modules(&window, 1);
+    check(ps2::has_code(kBase + kKnown), "original image", "window");
+    ps2::g_ram[kBase + kKnown + 4] = 1;
+    check(!ps2::has_code(kBase + kKnown), "replaced entry immediately rejected", "window");
+    ps2::g_ram[kBase + kKnown + 4] = 0;
+    check(ps2::has_code(kBase + kKnown), "restored image", "window");
     if (g_failed) {
         std::printf("dispatch module entry: %d checks FAILED\n", g_failed);
         return 1;

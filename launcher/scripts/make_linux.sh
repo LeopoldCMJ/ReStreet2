@@ -9,7 +9,7 @@
 #   RESTREET_TAG=HEAD sh scripts/make_linux.sh  # bundle the current commit instead of restreet-tag.txt (testing)
 #   BUNDLES=deb sh scripts/make_linux.sh        # only one kind
 #
-# Needs: Rust, Node, and Tauri's Linux build packages (Ubuntu: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+# Needs: Rust, Node, and Tauri's Linux build packages (Ubuntu: libwebkit2gtk-4.1-dev libudev-dev libayatana-appindicator3-dev
 # librsvg2-dev patchelf file; https://v2.tauri.app/start/prerequisites/#linux).
 set -eu
 

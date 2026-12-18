@@ -10,6 +10,7 @@
 #include "ps2/disc.hpp"
 #include "ps2/disc_bundle.hpp"
 #include "ps2/memory.hpp"
+#include "ps2/os.hpp"
 #include "ps2/system.hpp"
 
 #include <chrono>
@@ -290,7 +291,7 @@ bool boot(const Segment &s, std::uint32_t phoff, std::uint32_t &entry, const Seg
     for (int i = 0; i < 16; ++i) elf[0x100 + i] = static_cast<std::uint8_t>(0xA0 + i);
     const auto path = std::filesystem::temp_directory_path() / "ps2-disc-input-test.elf";
     { std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(elf.data()), static_cast<std::streamsize>(elf.size())); }
-    const bool ok = ps2::load_elf(path.string(), entry);
+    const bool ok = ps2::load_elf(ps2::os::utf8(path), entry);
     std::filesystem::remove(path);
     return ok;
 }
@@ -378,17 +379,18 @@ void disc_folder_tests() {
 
     // Spaces in the folder and file path (macOS keeps the data under "Application Support"), and CRLF line ends.
     const auto root = std::filesystem::temp_directory_path() / "ps2-disc-folder-test";
-    const auto dir = root / "Application Support";
+    const auto dir = root / u8"Renée 東京" / "Application Support";
+    const auto layer = dir / u8"layer 0 模組";
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
-    std::filesystem::create_directories(dir / "layer 0", ec);
+    std::filesystem::create_directories(layer, ec);
 
     {
         std::ofstream meta(dir / "disc_meta.bin", std::ios::binary);
         meta.write(reinterpret_cast<const char *>(img.data() + 16 * S), static_cast<std::streamsize>(5 * S));
     }
     {
-        std::ofstream f(dir / "layer 0" / "SYSTEM.CNF", std::ios::binary);
+        std::ofstream f(layer / "SYSTEM.CNF", std::ios::binary);
         f.write(cnf_text, 19);
     }
     {
@@ -396,10 +398,10 @@ void disc_folder_tests() {
         mf << "# ps2-disc-manifest v1\r\n"
            << "TOTAL_SECTORS\t64\tLAYER1_START\t0\r\n"
            << "META\t16\t5\t0\r\n"
-           << "FILE\t0\t30\t19\tSYSTEM.CNF\tlayer 0/SYSTEM.CNF\r\n";
+           << "FILE\t0\t30\t19\tSYSTEM.CNF\t" << ps2::os::utf8(layer / "SYSTEM.CNF") << "\r\n";
     }
 
-    check(disc::open(dir.string()), "disc_folder: valid extracted directory mounts (spaces in the path, CRLF)");
+    check(disc::open(ps2::os::utf8(dir)), "disc_folder: UTF-8 paths, spaces and CRLF");
     const auto cnf = disc::find("cdrom0:\\SYSTEM.CNF;1");
     check(cnf && cnf->sector == 30 && cnf->size == 19, "disc_folder: SYSTEM.CNF is indexed from disc_meta.bin");
     const auto data = iop::kernel::read_disc_file("cdrom0:\\SYSTEM.CNF;1");
@@ -465,7 +467,7 @@ void disc_bundle_tests() {
     }
 
     disc::SelfBundleInfo info{};
-    check(disc::detect_self_bundle(&info, bundle_path.string()), "disc_bundle: PS2PACK1 trailer detected");
+    check(disc::detect_self_bundle(&info, ps2::os::utf8(bundle_path)), "disc_bundle: PS2PACK1 trailer detected");
     check(info.game_id == "testgame" && info.boot_elf_arg == boot_arg, "disc_bundle: game_id and boot_name.txt parsed");
     std::vector<std::uint8_t> asset;
     check(disc::read_bundle_asset("boot_name.txt", asset) && asset.size() == 11, "disc_bundle: asset reads back");

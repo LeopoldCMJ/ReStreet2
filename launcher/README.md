@@ -7,14 +7,17 @@ The app calls `setup` once for both verification and installation. It launches t
 creating the save card and preparing code. If a mod needs attention after extraction, fix or disable it or choose **Start without mods**.
 The last choice applies to one session. Scripts supplied by mods are never run automatically.
 
+With a controller connected, use the D-pad or left stick to move, the bottom face button to select and the right face button to go back. The bumpers step through controls. **Start** launches from the home screen. On the first run, selecting **Browse** with a gamepad opens the built-in file browser. A mouse click opens the system picker.
+
 ```
 launcher/
   restreet-tag.txt          the restreet release the app carries (the one place it is pinned)
   package.json              Tauri CLI and Playwright Core (development only)
-  ui/                       index.html, style.css, app.js: plain files, no bundler, window.__TAURI__
+  ui/                       index.html, style.css, app.js, controller.js: plain files, no bundler, window.__TAURI__
   src-tauri/
-    tauri.conf.json, Cargo.toml, build.rs, capabilities/default.json, icons/ (placeholders)
+    tauri.conf.json, Cargo.toml, build.rs, capabilities/default.json, icons/
     src/lib.rs              app setup, command list, stop children on quit
+    src/controller.rs       native gamepad input and local file browsing
     src/commands.rs         what the page calls (system_check, run_setup, play, add_mod, ...)
     src/protocol.rs         runs restreet, parses its JSON lines, log files, ring buffer, cancel (+ unit tests)
     src/platform/mod.rs     the Host trait: the only interface to the operating system
@@ -84,7 +87,7 @@ From `launcher/`, `npm run check-ui` checks syntax. `npm test` exercises onboard
 The packaging scripts archive a Git commit. Set `RESTREET_TAG=HEAD` to include the latest committed setup and runtime changes.
 For uncommitted changes use `npx tauri dev`. Release builds use the version in `restreet-tag.txt` unless overridden.
 
-The test workflow builds the Linux AppImage and Windows installer on each push. Its manual run also builds the Apple Silicon DMG.
+The test workflow builds the Linux AppImage and Windows installer for main and affected pull requests. Its manual run also builds the Apple Silicon DMG.
 Find the packages under **Artifacts** on that run as `ReStreet-linux`, `ReStreet-windows-setup` and `ReStreet-macos`.
 
 ## Build the DMG
@@ -97,10 +100,8 @@ sh scripts/make_dmg.sh                       # resources, tauri build, ad-hoc si
 RESTREET_TAG=HEAD sh scripts/make_dmg.sh     # bundle the current commit instead of the pinned tag (testing)
 ```
 
-To release: tag the repository (`vX.Y.Z`), write that tag in `restreet-tag.txt`, set the launcher's version
-with `python3 tools/release.py bump launcher X.Y.Z` (all its files at once, docs/versioning.md), build, and attach the `.dmg` to the GitHub release: the
-launcher's update check looks for a `.dmg` asset on `releases/latest` and compares its tag with its own version.
-Replace the placeholder icons with `npx tauri icon artwork.png` and add the screenshots of `docs/images/README.md`.
+The launcher uses signed `launcher-vX.Y.Z` release metadata for updates. The bundled
+runtime comes from the tag in `restreet-tag.txt`. See [release packaging](../docs/versioning.md#release-packaging).
 
 ## Linux and Windows
 
@@ -112,7 +113,7 @@ Replace the placeholder icons with `npx tauri icon artwork.png` and add the scre
 | Show log / my files | file manager over D-Bus (`FileManager1.ShowItems`), else `xdg-open` | Explorer `/select`, Notepad |
 | Stop | process group: SIGTERM, then SIGKILL | `taskkill /T /F` on the tree; children get no console window |
 
-Build on each system (`npm install` first; Linux also needs Tauri's packages, see `scripts/make_linux.sh`):
+Build on each system (`npm install` first; Linux also needs libudev development headers and Tauri's packages, see `scripts/make_linux.sh`):
 
 ```sh
 sh scripts/make_linux.sh       # dist/ReStreet_<version>_amd64.AppImage and .deb
@@ -124,20 +125,3 @@ bundled Python and restreet, the `version` and `doctor` results) and quits. CI (
 `launcher-linux`, `launcher-windows`) builds both packages, installs the Windows one silently and runs this check.
 The update check picks this system's file from the release: `.dmg`, `.AppImage` (else `.deb`) for the same processor,
 `-setup.exe` (else `.msi`).
-
-## Which goal each part covers
-
-The launcher covers these tasks.
-
-| Goal | Where |
-|---|---|
-| 1. From download to a match without a terminal | `scripts/make_dmg.sh` (Python, numpy, Pillow, cmake, ninja, SDL2 and the restreet release inside the app), `docs/open-anyway.md` |
-| 2. System check, each requirement ready or missing | `system_check` (`doctor --json` + Apple Silicon + compiler), check screen |
-| 3. Compiler installed from the app | `install_compiler` (`xcode-select --install`, then waits), Install button; no step asks to type a command |
-| 4. Choose the disc | `choose_disc` (native picker, `.iso`) or paste a path. `run_setup` verifies the disc and reports `error.text` |
-| 5. Setup with stages, progress, quit and resume, log | `run_setup`, `cancel`, `show_log`; setup screen with named stages and a progress bar |
-| 6. Play, with a message on a crash | `play`; non-zero exit shows the last lines, Show log, Copy diagnostics |
-| 7. Mods: list, on/off, add from folder, .zip or known name | `list_mods`, `toggle_mod` (`mod-switch`), `add_mod`, `known_mods` |
-| 8. Updates | `check_update` (GitHub Releases, semver), banner with the download link; `rebuild_needed` + `run_build` after an update |
-| 9. Copy diagnostics | `copy_diagnostics`: macOS version, chip, launcher version, restreet version, mods, last 200 log lines (home folder shown as `~`) |
-| 10. Apple Silicon only, launcher without game logic, player's files in Application Support | `platform/` (arm64 check, data folder), everything else through `restreet` |

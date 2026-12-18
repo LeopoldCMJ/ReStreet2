@@ -383,6 +383,15 @@ def evidence(log, end, stadium=None, sector=None, picker=False):
     return proof
 
 
+def venue_steps(db, venue_id, name):
+    """Count all visible slots. Friendly stops on locked venues too."""
+    rows = sorted((r for r in db.table("xdbvenues").rows if r[15]), key=lambda r: r[18])
+    for step, row in enumerate(rows):
+        if row[1] == venue_id and not db.get("xdbvenues", row, "price"):
+            return step
+    raise ValueError(f"{name} is locked on a fresh card. Omit --picker to force its archive.")
+
+
 def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extra_env=(), scenario=None, picker=False):
     """Merge the mods, start the game without a window, press through to a match, write PNG pictures (renderer gpu: the card path)."""
     import restreet_mods, restreet_play
@@ -418,12 +427,7 @@ def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extr
         if picker and not scenario:
             import disc_layer, game_db
             db = game_db.GameDB(disc_layer.Layer(layer))
-            free = sorted((r[18], r[1]) for r in db.table("xdbvenues").rows
-                          if r[15] and not db.get("xdbvenues", r, "price"))
-            ids = [key for _, key in free]
-            if venue["id"] not in ids:
-                raise ValueError(f"{stadium} is locked on a fresh card. Omit --picker to force its archive.")
-            steps = ids.index(venue["id"])
+            steps = venue_steps(db, venue["id"], stadium)
         presses, start, menu, skip_intro = route(added, team, scenario, venue_steps=steps)
         (tmp / "game").mkdir(); (tmp / "frames").mkdir()
         cmd = [str(paths.EXE), str(next(paths.DISC.rglob("SLES_537.97"))), "--disc", str(layer), "--patches", str(base / "fe-table.patches"), "--memcard", str(tmp / "card.ps2"),
@@ -441,6 +445,8 @@ def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extr
             env["PS2_SKIP_INTRO"] = "1"
         env.update(kv.split("=", 1) for kv in extra_env)  # --env NAME=VALUE: measuring switches of the engine
         env["PS2_PEEK"] = "537c90,4"
+        if picker:
+            env["PS2_SDK_PICKER_START"] = "1"
         if venue:
             env.update(PS2_VENUE_LOG="1", PS2_TRACE_DISCREAD="1")
         plan = {"press": presses, "start": start, "skip_intro": env.get("PS2_SKIP_INTRO") == "1"}
@@ -464,7 +470,7 @@ def shot(mods, out, team, stadium, frames, every, keep, renderer="classic", extr
             dest = out / "layer"
             shutil.copytree(layer, dest, dirs_exist_ok=True)
             manifest = dest / "disc_manifest.tsv"
-            manifest.write_text(manifest.read_text().replace(str(layer), str(dest)))
+            manifest.write_text(manifest.read_text(encoding="utf-8").replace(str(layer), str(dest)), encoding="utf-8")
     ok = code == 0 and all(proof.values())
     result = {"exit": code, "ok": ok, "proof": proof, "pictures": made, "sheet": str(out / "sheet.png") if made else None,
               "log": str(out / "game.log"), "teams": added, "stadium": stadium, "picker": picker}

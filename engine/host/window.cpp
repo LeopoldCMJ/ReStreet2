@@ -64,6 +64,14 @@ extern "C" int __llvm_profile_write_file(void);
 #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
 #endif
 
+int virtual_rumble_success() {
+    // These sdl2-compat versions pass the SDL2 result directly to an SDL3
+    // bool callback. Zero would discard the motor state and the stop event.
+    SDL_version v;
+    SDL_GetVersion(&v);
+    return v.major == 2 && v.minor == 32 && (v.patch == 74 || v.patch == 76) ? 1 : 0;
+}
+
 namespace {
 
 enum Button : std::uint16_t {
@@ -108,10 +116,22 @@ struct OpenPad {
     int id;
     controllers::Model model;
     Uint32 lit_until = 0;  // its row is lit: a button of it was just pressed
-    int stick = 0;         // the left stick on the controllers page, one step per push
+    int stick = 0;         // one menu step per push
+    bool back = false, start = false;
+    bool resuming = true;
 };
+bool g_pad_focus = true;
+struct PadState {
+    Uint32 select_since = 0, select_tap_until = 0;
+    bool combo = false;
+    std::uint16_t blocked = 0;  // buttons already down when focus, mapping or player changed
+    double strong = 0;
+    bool weak = false;
+    Uint32 sent = 0;
+    bool center_left = true, center_right = true;
+};
+PadState g_pad_state[kPlayers];
 quickmenu::Menu g_menu;
-bool g_block_input[kPlayers] = {};
 std::string g_keys_path;
 std::vector<OpenPad> g_open_pads;
 controllers::Seats g_seats;
@@ -197,7 +217,7 @@ quickmenu::Picture g_menu_picture;
 SDL_Texture *g_menu_texture = nullptr;  // the panel for the SDL renderer (PS2_SDL_RENDERER=1)
 int g_menu_texture_w = 0, g_menu_texture_h = 0;
 Uint32 g_menu_opened_ticks = 0;
-int g_stick_step[kPlayers] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
+
 // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
 int g_scale_now = 1, g_scale_next = 1;
 bool g_scale_locked = false;  // PS2_SCALE was set before the start: keys.ini does not count
@@ -299,22 +319,20 @@ void stick(SDL_GameController *pad, SDL_GameControllerAxis ax, SDL_GameControlle
 }
 
 void rumble(int port) {
-    static double last_strong[kPlayers] = {};
-    static bool last_weak[kPlayers] = {};
-    static Uint32 sent[kPlayers] = {};
+    PadState &state = g_pad_state[port];
     SDL_GameController *pad = g_pads[port];
     if (!pad) return;
     const std::uint16_t motors = ps2::pad_rumble(port);
     const double strong = (motors >> 8) < 16 ? 0.0 : std::sqrt((motors >> 8) / 255.0);
     const bool weak = motors & 1u;
     const Uint32 now = SDL_GetTicks();
-    if (std::fabs(strong - last_strong[port]) <= 0.08 && weak == last_weak[port] && (!(strong > 0.0 || weak) || now - sent[port] < 100)) return;
-    if (g_pad_log && (strong != last_strong[port] || weak != last_weak[port]))
+    if (std::fabs(strong - state.strong) <= 0.08 && weak == state.weak && (!(strong > 0.0 || weak) || now - state.sent < 100)) return;
+    if (g_pad_log && (strong != state.strong || weak != state.weak))
         std::fprintf(stderr, "[pad] frame %llu port %d rumble: large motor %u, small motor %s\n", static_cast<unsigned long long>(ps2::frames_run()), port + 1,
                      motors >> 8, weak ? "on" : "off");
-    last_strong[port] = strong;
-    last_weak[port] = weak;
-    sent[port] = now;
+    state.strong = strong;
+    state.weak = weak;
+    state.sent = now;
     SDL_GameControllerRumble(pad, static_cast<Uint16>(strong * 65535.0), weak ? 0xFFFF : 0, strong > 0.0 || weak ? 200 : 0);
 }
 
@@ -342,11 +360,30 @@ OpenPad *open_pad_of(SDL_JoystickID id) {
     return nullptr;
 }
 
+// A connection, mapping or focus change ends the old input gesture, including
+// the delayed Select tap. Never send that tap or rumble to the next player.
+void reset_port(int port) {
+    const auto &state = g_pad_state[port];
+    if (g_pads[port] && (state.strong || state.weak) && SDL_GameControllerGetAttached(g_pads[port]))
+        SDL_GameControllerRumble(g_pads[port], 0, 0, 0);
+    g_pad_state[port] = {};
+    g_pad_state[port].blocked = 0xFFFF;
+}
+
+void resume_pad(OpenPad &p) {
+    p.stick = 0;
+    p.back = p.start = false;
+    p.resuming = true;
+    const int player = g_seats.player(p.id);
+    if (player >= 0) reset_port(player);
+}
+
 // Hands the seats to the players: which controller is read for whom, its light and its number.
 void seat_pads() {
     for (int player = 0; player < kPlayers; ++player) {
         const OpenPad *p = open_pad_of(g_seats.at(player));
-        if (g_pads[player] != (p ? p->pad : nullptr)) g_block_input[player] = true;  // what it holds down now is not meant for this player
+        if (g_pads[player] == (p ? p->pad : nullptr)) continue;
+        reset_port(player);
         g_pads[player] = p ? p->pad : nullptr;
         if (!p) continue;
         const controllers::Color c = controllers::player_color(player);
@@ -387,49 +424,150 @@ void write_seats() {
     }
 }
 
-// a new controller takes the seat it had before, else the first free one; with no seat left it waits on the controllers page
-void open_pad(int device) {
-    const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
-    if (open_pad_of(id)) return;
-    SDL_GameController *pad = SDL_GameControllerOpen(device);
-    if (!pad) {
-        std::fprintf(stderr, "[pad] cannot open controller %d: %s\n", device, SDL_GetError());
-        return;
+void close_pad(SDL_JoystickID id, bool disconnected = true);
+
+#ifdef __linux__
+const controllers::Source g_controller_source = controllers::input_source(ps2::os::env("RESTREET_CONTROLLER_SOURCE"));
+#else
+constexpr auto g_controller_source = controllers::Source::mixed;
+#endif
+
+bool steam_device(int index) {
+    return controllers::steam_virtual(SDL_JoystickGetDeviceVendor(index), SDL_JoystickGetDeviceProduct(index));
+}
+
+// SDL device indices change when another controller disappears. Open the current
+// list as a batch, and use only instance IDs for the lifetime of a connection.
+void discover_pads() {
+    struct Candidate {
+        OpenPad device;
+        std::string key;
+        int order;
+    };
+    std::vector<Candidate> pending;
+    const int count = SDL_NumJoysticks();
+    if (count < 0) return;
+
+    // Decide before seating or dispatching buttons. Never merge by model, serial
+    // or timing: two people can have identical pads and press at the same time.
+    bool steam = false;
+    for (int i = 0; i < count && !steam; ++i)
+        steam = steam_device(i) && SDL_IsGameController(i);
+    const auto allowed = [steam](bool is_steam) { return controllers::accepts(g_controller_source, steam, is_steam); };
+    for (std::size_t n = g_open_pads.size(); n > 0; --n) {
+        const auto &p = g_open_pads[n - 1];
+        if (!allowed(controllers::steam_virtual(SDL_GameControllerGetVendor(p.pad), SDL_GameControllerGetProduct(p.pad))))
+            close_pad(p.id, false);
     }
-    OpenPad p{pad, static_cast<int>(id), controllers::identify(SDL_GameControllerGetVendor(pad), SDL_GameControllerGetProduct(pad),
-                                                               static_cast<int>(SDL_GameControllerGetType(pad)), or_unknown(SDL_GameControllerName(pad)))};
-    char guid[40] = {};
-    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(pad)), guid, sizeof guid);
-    const char *serial = SDL_GameControllerGetSerial(pad);
-    char make[16] = {};  // the same controller on a cable and wireless is one controller
-    std::snprintf(make, sizeof make, "%04x:%04x", SDL_GameControllerGetVendor(pad), SDL_GameControllerGetProduct(pad));
-    const int player = g_seats.add(p.id, std::string(SDL_GameControllerGetVendor(pad) ? make : guid) + (serial && *serial ? std::string(" ") + serial : ""));
-    g_open_pads.push_back(p);
+    for (int i = 0; i < count; ++i) {
+        if (!allowed(steam_device(i))) continue;
+        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
+        if (id < 0 || open_pad_of(id) || !SDL_IsGameController(i)) continue;
+        const int order = SDL_JoystickGetDevicePlayerIndex(i);
+        SDL_GameController *pad = SDL_GameControllerOpen(i);
+        if (!pad) {
+            std::fprintf(stderr, "[pad] cannot open controller %d: %s\n", i, SDL_GetError());
+            continue;
+        }
+        SDL_Joystick *joystick = SDL_GameControllerGetJoystick(pad);
+        if (SDL_JoystickInstanceID(joystick) != id || !SDL_GameControllerGetAttached(pad)) {
+            SDL_GameControllerClose(pad);
+            continue;
+        }
+        const auto vendor = SDL_GameControllerGetVendor(pad), product = SDL_GameControllerGetProduct(pad);
+        OpenPad p{pad, id, controllers::identify(vendor, product, SDL_GameControllerGetType(pad), or_unknown(SDL_GameControllerName(pad)))};
+        char make[40] = {};
+        if (vendor) std::snprintf(make, sizeof make, "%04x:%04x", vendor, product);
+        else SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(joystick), make, sizeof make);
+        const char *serial = SDL_GameControllerGetSerial(pad);
+        const std::string key = controllers::device_key(std::string(make) + (serial && *serial ? std::string(" ") + serial : ""));
+        pending.push_back({p, key, order});
+    }
+    if (pending.empty()) return;
+    // Keep saved seats ahead of newcomers. Otherwise respect SDL's player order
+    // (including Steam Input slots) before assigning our colours and numbers.
+    std::stable_sort(pending.begin(), pending.end(), [](const Candidate &a, const Candidate &b) {
+        return a.order >= 0 && (b.order < 0 || a.order < b.order);
+    });
+    for (bool preferred : {true, false}) {
+        for (const Candidate &c : pending) {
+            const OpenPad &p = c.device;
+            if (open_pad_of(p.id) || preferred != (g_seats.preferred(c.key) >= 0)) continue;
+            const int player = g_seats.add(p.id, c.key);
+            g_open_pads.push_back(p);
+            if (player >= 0) {
+                std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(p.pad)), p.model.name.c_str(), player + 1);
+                say("Player " + std::to_string(player + 1) + ": " + p.model.name);
+            } else {
+                std::fprintf(stderr, "[pad] %s is waiting for a free player\n", p.model.name.c_str());
+                say(p.model.name + " is not playing (F3 or Select + Start: Controllers)");
+            }
+        }
+    }
     seat_pads();
-    if (player >= 0) {
-        g_block_input[player] = false;
-        std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(pad)), p.model.name.c_str(), player + 1);
-        say("Player " + std::to_string(player + 1) + ": " + p.model.name);
-    } else {
-        std::fprintf(stderr, "[pad] %s (%s) is not used: every player has a controller\n", or_unknown(SDL_GameControllerName(pad)), p.model.name.c_str());
-        say(p.model.name + " is not playing (F3 or Select + Start: Controllers)");
-    }
     if (g_menu.is_open()) menu_paint(true);
 }
 
-void close_pad(SDL_JoystickID id) {
+void close_pad(SDL_JoystickID id, bool disconnected) {
     for (std::size_t i = 0; i < g_open_pads.size(); ++i) {
         if (g_open_pads[i].id != id) continue;
         const OpenPad p = g_open_pads[i];
         const int player = g_seats.player(p.id);
-        std::fprintf(stderr, "[pad] %s (%s) unplugged from port %d\n", or_unknown(SDL_GameControllerName(p.pad)), p.model.name.c_str(), player + 1);
+        std::fprintf(stderr, "[pad] %s %s\n", p.model.name.c_str(), disconnected ? "disconnected" : "inactive after input source change");
         g_seats.remove(p.id);
         g_open_pads.erase(g_open_pads.begin() + static_cast<std::ptrdiff_t>(i));
         seat_pads();
         SDL_GameControllerClose(p.pad);
-        if (player >= 0) say("Player " + std::to_string(player + 1) + ": " + p.model.name + " disconnected");
+        if (disconnected && player >= 0) say("Player " + std::to_string(player + 1) + ": " + p.model.name + " disconnected");
         if (g_menu.is_open()) menu_paint(true);
         return;
+    }
+}
+
+// Keep stale events out of both gameplay and the quick menu.
+bool accept_pad_event(const SDL_Event &e, bool &scan) {
+    if (e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED) scan = true;
+    if (e.type == SDL_CONTROLLERDEVICEREMAPPED) {
+        if (OpenPad *p = open_pad_of(e.cdevice.which)) resume_pad(*p);
+        scan = true;
+    }
+    const bool window_event = e.type == SDL_WINDOWEVENT && (!g_window || e.window.windowID == SDL_GetWindowID(g_window));
+    const bool lost = e.type == SDL_APP_WILLENTERBACKGROUND || (window_event && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST);
+    const bool gained = e.type == SDL_APP_DIDENTERFOREGROUND || (window_event && e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED);
+    if (lost || gained) {
+        scan = true;
+        if (!SDL_GetHintBoolean(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_FALSE)) {
+            g_pad_focus = gained;
+            for (auto &p : g_open_pads) resume_pad(p);
+        }
+    }
+    if (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP || e.type == SDL_CONTROLLERAXISMOTION) {
+        const bool axis = e.type == SDL_CONTROLLERAXISMOTION;
+        OpenPad *p = open_pad_of(axis ? e.caxis.which : e.cbutton.which);
+        if (!p || !g_pad_focus || p->resuming || !SDL_GameControllerGetAttached(p->pad)) return false;
+        // SDL's polled state can already include the second button when processing
+        // the first event. Only the second press should open the menu.
+        if (!axis && e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) p->back = e.type == SDL_CONTROLLERBUTTONDOWN;
+        if (!axis && e.cbutton.button == SDL_CONTROLLER_BUTTON_START) p->start = e.type == SDL_CONTROLLERBUTTONDOWN;
+    }
+    return true;
+}
+
+void sync_pads(bool scan) {
+    // A Bluetooth or virtual pad can disappear while events are suspended.
+    // Reap it before seating replacements, even when SDL delivered no removal.
+    for (std::size_t i = g_open_pads.size(); i > 0; --i) {
+        auto &p = g_open_pads[i - 1];
+        if (!SDL_GameControllerGetAttached(p.pad)) {
+            close_pad(p.id);
+            scan = true;
+        }
+    }
+    static Uint32 last_scan = 0;
+    const Uint32 now = SDL_GetTicks();
+    if (scan || now - last_scan >= 1000) {
+        last_scan = now;
+        discover_pads();
     }
 }
 
@@ -476,7 +614,7 @@ int SDLCALL virtual_rumble(void *user, Uint16 low, Uint16 high) {
         std::fprintf(stderr, "[pad] frame %llu virtual controller %d rumbles: low %u high %u\n", static_cast<unsigned long long>(ps2::frames_run()), n, low, high);
     v.low = low;
     v.high = high;
-    return 0;
+    return virtual_rumble_success();
 }
 
 Sint16 raw_axis(int control, int value) {
@@ -537,6 +675,9 @@ void plug_virtual(int n, bool on, unsigned vendor = 0, unsigned product = 0) {
     VirtualPad &v = g_virtual[n];
     if (on == (v.joystick != nullptr)) return;
     if (!on) {
+        // An old release must not cut short a new press on the replacement.
+        std::erase_if(g_holds, [n](const Hold &h) { return h.pad == n; });
+        v.low = v.high = 0;
         const SDL_JoystickID id = SDL_JoystickInstanceID(v.joystick);
         SDL_JoystickClose(v.joystick);
         v.joystick = nullptr;
@@ -989,28 +1130,32 @@ void poll_port(int port) {
     std::uint8_t l2 = 0xFF, r2 = 0xFF;
     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
     if (port == g_keyboard_seat) read_keyboard(pressed, lx, ly, rx, ry);
-    if (pad) {
+    PadState &state = g_pad_state[port];
+    if (pad && g_pad_focus && !g_menu.is_open()) {
         for (const PadBinding &b : kPadButtons)
             if (b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;
         // Select, then Start opens the quick menu, and the game must get neither. So the game gets this Select late: once it has been
         // held for 300 ms without Start, or as a short press when it is let go without Start. (Start first and then Select would
         // already have reached the game: the way is Select first.) A Select of the keyboard (Tab) is not held back.
-        static Uint32 select_since[kPlayers] = {}, select_tap_until[kPlayers] = {};
-        static bool select_combo[kPlayers] = {};
         const bool sel = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK), st = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
         const Uint32 now = SDL_GetTicks();
         bool select_to_game = false;
-        if (sel) {
-            if (!select_since[port]) select_since[port] = now ? now : 1;
-            if (st) select_combo[port] = true;
-            select_to_game = !select_combo[port] && now - select_since[port] >= 300;
+        if (state.blocked & kSelect) {
+            state.select_since = state.select_tap_until = 0;
+            state.combo = false;
+            if (sel) pressed |= kSelect;  // stay blocked until Select is really up
+        } else if (sel) {
+            if (!state.select_since) state.select_since = now ? now : 1;
+            if (st) state.combo = true;
+            select_to_game = !state.combo && now - state.select_since >= 300;
         } else {
-            if (select_since[port] && !select_combo[port]) select_tap_until[port] = now + 80;
-            select_since[port] = 0;
-            select_combo[port] = false;
+            if (state.select_since && !state.combo) state.select_tap_until = now + 80;
+            state.select_since = 0;
+            state.combo = false;
         }
-        if (select_to_game || static_cast<Sint32>(select_tap_until[port] - now) > 0) pressed |= kSelect;
-        if (sel && st) pressed &= ~kStart;
+        if (state.select_tap_until && SDL_TICKS_PASSED(now, state.select_tap_until)) state.select_tap_until = 0;
+        if (select_to_game || state.select_tap_until) pressed |= kSelect;
+        if (sel && st && !(state.blocked & (kStart | kSelect))) pressed &= ~kStart;
         const auto trigger = [&](SDL_GameControllerAxis a, std::uint16_t bit, std::uint8_t &pressure) {
             const int v = SDL_GameControllerGetAxis(pad, a);
             if (v <= 2000 || (pressed & bit)) return;
@@ -1019,23 +1164,34 @@ void poll_port(int port) {
         };
         trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
         trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR2, r2);
-        stick(pad, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
-        stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
+        // Each stick re-arms independently so drift cannot block the buttons or the other stick.
+        const auto read_stick = [&](bool &center, SDL_GameControllerAxis x, SDL_GameControllerAxis y, auto &bx, auto &by) {
+            if (center && std::abs(SDL_GameControllerGetAxis(pad, x)) < 8000 && std::abs(SDL_GameControllerGetAxis(pad, y)) < 8000) center = false;
+            if (!center) stick(pad, x, y, bx, by);
+        };
+        read_stick(state.center_left, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
+        read_stick(state.center_right, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
     }
-    if (g_menu.is_open()) g_block_input[port] = true;
-    if (g_block_input[port]) {
-        if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
+    if (g_menu.is_open() || !g_pad_focus) {
+        state.select_since = state.select_tap_until = 0;
+        state.combo = false;
+        state.blocked = 0xFFFF;
         pressed = 0;
         lx = ly = rx = ry = 0x80;
         l2 = r2 = 0xFF;
     } else {
-        rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
+        // A held trigger must not prevent the other buttons from working.
+        state.blocked &= pressed;
+        pressed &= ~state.blocked;
+        if (state.blocked & kL2) l2 = 0xFF;
+        if (state.blocked & kR2) r2 = 0xFF;
+        rumble(port);
     }
     static std::uint64_t last[kPlayers] = {~0ull, ~0ull, ~0ull, ~0ull};
-    const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
-                                (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
-    if (state == last[port]) return;
-    last[port] = state;
+    const std::uint64_t packed = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
+                                 (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
+    if (packed == last[port]) return;
+    last[port] = packed;
     if (g_pad_log) {
         static const char *const kNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
                                                "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
@@ -1276,7 +1432,10 @@ void close_menu(const char *why) {
     stop_code_editing();
     g_menu.close();
     g_menu_direct = false;
-    for (bool &block : g_block_input) block = true;
+    for (auto &state : g_pad_state) {
+        state.blocked = 0xFFFF;
+        state.center_left = state.center_right = true;
+    }
     menu_paint(true);  // takes the panel away (shown at once, before the game's next picture)
     SDL_ShowCursor(SDL_DISABLE);
     apply_mouse_mode();
@@ -1792,10 +1951,9 @@ bool menu_event(const SDL_Event &e) {
             return true;
         }
         if (e.type == SDL_CONTROLLERBUTTONDOWN) {
-            SDL_GameController *pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+            const OpenPad *pad = open_pad_of(e.cbutton.which);
             const int b = e.cbutton.button;
-            const bool both = pad && ((b == SDL_CONTROLLER_BUTTON_START && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
-                                      (b == SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)));
+            const bool both = (b == SDL_CONTROLLER_BUTTON_START || b == SDL_CONTROLLER_BUTTON_BACK) && pad && pad->back && pad->start;
             if (b == SDL_CONTROLLER_BUTTON_GUIDE || both) {
                 open_menu(b == SDL_CONTROLLER_BUTTON_GUIDE ? "the controller's Guide button" : "Select + Start on the controller");
                 return true;
@@ -1880,10 +2038,9 @@ bool menu_event(const SDL_Event &e) {
     case SDL_CONTROLLERAXISMOTION:
         if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
             // the left stick moves the highlight once per push
-            int player = 0;
-            for (int p = 1; p < g_players; ++p)
-                if (g_pads[p] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[p])) == e.caxis.which) player = p;
-            int &was = g_stick_step[player];
+            OpenPad *p = open_pad_of(e.caxis.which);
+            if (!p) return true;
+            int &was = p->stick;
             const int now = e.caxis.value < -20000 ? -1 : e.caxis.value > 20000 ? 1 : (std::abs(e.caxis.value) < 8000 ? 0 : was);
             if (now && now != was) move(now);
             was = now;
@@ -1994,6 +2151,7 @@ void poll() {
     if (!g_script.empty()) play_pad_script();
     ps2::quick_watchdog();
     take_key_card_answer();
+    bool scan = false;
     SDL_Event e;
     while (timed_poll_event(e)) {
         window_stage("handling a window event");
@@ -2003,6 +2161,13 @@ void poll() {
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
+        // A newly arrived Steam pad can replace a direct pad during this event
+        // batch. Reconcile before a queued button can activate the menu twice.
+        if (scan && (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERAXISMOTION)) {
+            sync_pads(true);
+            scan = false;
+        }
+        if (!accept_pad_event(e, scan)) continue;
         if (menu_event(e)) continue;
         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
         // F1 the quick menu (menu_event), F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
@@ -2041,12 +2206,12 @@ void poll() {
             // a turn of the wheel is a press of about a tenth of a second, which the game sees for a few frames
             (e.wheel.y > 0 ? g_wheel_up_until : g_wheel_down_until) = SDL_GetTicks() + 100;
         }
-        if (e.type == SDL_CONTROLLERDEVICEADDED) open_pad(e.cdevice.which);
-        if (e.type == SDL_CONTROLLERDEVICEREMOVED) close_pad(e.cdevice.which);
         if (e.type == SDL_JOYDEVICEADDED && !SDL_IsGameController(e.jdevice.which))
-            std::fprintf(stderr, "[pad] %s is not used: SDL knows no button layout for it (docs/sound-pad.md: gamecontrollerdb.txt)\n",
+            std::fprintf(stderr, "[pad] %s has no SDL layout. Use a gamepad layout in Steam Input or add gamecontrollerdb.txt next to ps2run\n",
                          or_unknown(SDL_JoystickNameForIndex(e.jdevice.which)));
     }
+    sync_pads(scan);
+    for (auto &p : g_open_pads) p.resuming = false;
     window_stage("reading the controllers");
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < g_players; ++port) poll_port(port);
@@ -2668,6 +2833,15 @@ bool open_window(bool fullscreen) {
     g_beep_on = no_beep.empty() || no_beep == "0";
     g_pad_log = !pad_log.empty() && pad_log != "0";
     if (!script.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef __linux__
+    // SDL2 otherwise hides Steam virtual pads by default. Honour Steam's own
+    // filtering in Auto and opt in explicitly for the two manual Steam modes.
+    constexpr auto hint = "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD";
+    if (g_controller_source == controllers::Source::steam || g_controller_source == controllers::Source::mixed)
+        SDL_SetHintWithPriority(hint, "1", SDL_HINT_OVERRIDE);
+    else if (!ps2::os::env("SteamAppId").empty() || !ps2::os::env("SteamGameId").empty())
+        SDL_SetHintWithPriority(hint, "1", SDL_HINT_DEFAULT);
+#endif
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");  // by place: Cross is the bottom button of every controller, Nintendo's too
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
@@ -2773,8 +2947,7 @@ bool open_window(bool fullscreen) {
     } else {
         std::fprintf(stderr, "[audio] no sound device: %s\n", SDL_GetError());
     }
-    for (int i = 0; i < SDL_NumJoysticks(); ++i)
-        if (SDL_IsGameController(i)) open_pad(i);
+    discover_pads();
     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
     g_notice_text = kStartNotice;
     std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",

@@ -102,7 +102,7 @@ Offline previews approximate perspective, depth, cutouts and vertex colours. The
 
 A successful run requires a clean engine exit, the requested frame limit, a final PNG and match mode. A requested stadium must also have its archive read. Inspect `proof` in `result.json` and read `game.log` if a condition fails. Check the **team visually**. The standard script navigates to the requested team in the merged order. A custom scenario supplies its own team inputs, so omit `--team`.
 
-Use `--picker --stadium heights` for the real Friendly menu. The built-in route selects the venue from the unlocked rows on a fresh card and verifies its ID. It captures the lineup and the picker as well as gameplay. Friendly can choose starters by rating. A custom scenario must supply its own venue navigation.
+Use `--picker --stadium heights` for the real Friendly menu. With `--picker`, both built-in and replayed routes start at the first venue. The built-in route counts locked slots as it scrolls and verifies the selected ID. Choose a venue unlocked on a fresh card. It captures the lineup and the picker as well as gameplay. Friendly can choose starters by rating. A custom scenario must supply its own venue navigation.
 
 Without `--picker`, `--stadium` forces the requested archive during Play Now. This is useful for a quick visual check or testing a replacement for a locked venue. A forced run alone cannot verify the picker. Keep captures, layers and states local.
 

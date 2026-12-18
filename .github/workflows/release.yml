@@ -40,6 +40,9 @@ jobs:
           echo "commit=$(git rev-parse --verify "$ref^{commit}")" >> "$GITHUB_OUTPUT"
 
   qualify:
+    permissions:
+      contents: read
+      pull-requests: read
     needs: preflight
     uses: ./.github/workflows/test.yml
     with:
@@ -75,6 +78,9 @@ jobs:
           mkdir output
           mv first output/runtime
           mv second-launcher output/launcher
+      - name: Install signature support
+        if: github.event_name == 'push'
+        run: sudo apt-get update && sudo apt-get install -y python3-cryptography
       - name: Sign and verify the tagged package
         if: github.event_name == 'push'
         env:

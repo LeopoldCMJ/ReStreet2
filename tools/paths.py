@@ -36,7 +36,7 @@ def data_home(env=os.environ, platform=sys.platform, home=None):
         shutil.rmtree(old, ignore_errors=True)
         # the override layers name their files by absolute path (the extracted disc's manifest is relative)
         for m in new.glob("layers/*/disc_manifest.tsv"):
-            m.write_text(m.read_text().replace(str(old), str(new)))
+            m.write_text(m.read_text(encoding="utf-8").replace(str(old), str(new)), encoding="utf-8")
     return new
 
 

@@ -25,12 +25,22 @@ function installBridge() {
     async invoke(cmd, args) {
       window.calls.push({ cmd, args });
       switch (cmd) {
-        case "app_info": return { launcher_version: "test", host: { device: "PC" }, settings: { setup_done: false } };
+        case "watch_controllers":
+          window.pad = (keys = {}) => args.onEvent.onmessage({ connected: true, source: "direct", ...keys });
+          return;
+        case "set_controller_source":
+          if (window.failSave) throw new Error("Read-only folder");
+          return;
+        case "browse_files":
+          return args.path ? [{ path: "/Games/Street.ISO", label: "Street.ISO", folder: false }]
+            : [{ path: "/Games", label: "Games", folder: true }];
+        case "app_info": return { launcher_version: "test", host: { device: "PC", os: "Linux" }, settings: { setup_done: !!window.installed } };
+        case "rebuild_needed": return {};
         case "system_check": return { ok: true, items: [] };
         case "check_update": return null;
         case "choose_disc": return "C:\\Games\\game test.iso";
         case "list_mods": return { ok: !mods.some(m => m.enabled && m.errors?.length), result: { mods } };
-        case "known_mods": return [];
+        case "known_mods": return window.installed ? [{ name: "City Kit", pinned: true }] : [];
         case "add_mod":
           mods.push({ folder: "city", name: "City Kit", enabled: true });
           return { ok: true };
@@ -211,4 +221,109 @@ test("preview a main commit, choose a compatible replacement and explicitly conf
   assert.deepEqual(await page.evaluate(() => commands.slice(-2)),
     [["list", "owner/city", "prereleases"], ["install", "owner/city", "v1.1.0", "b".repeat(64)]]);
   assert.deepEqual(errors, []);
+});
+
+async function controllerPage(t, installed) {
+  const browser = await chromium.launch(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(String(e)));
+  t.after(() => assert.deepEqual(errors, []));
+  await page.addInitScript(installBridge);
+  if (installed) await page.addInitScript(() => { window.installed = true; });
+  await page.goto(pathToFileURL(join(__dirname, "../ui/index.html")).href);
+  await page.waitForSelector("#screen-home");
+  await page.evaluate(() => pad());
+  const press = key => page.evaluate(k => { pad({ [k]: true }); pad(); }, key);
+  const focused = selector => page.waitForSelector(selector + ".pad-focus");
+  const calls = command => page.evaluate(cmd => window.calls.filter(c => c.cmd === cmd).length, command);
+  return { page, press, focused, calls };
+}
+
+test("controller-only first start, ISO browser and return from play", async t => {
+  const { page, press, focused, calls } = await controllerPage(t, false);
+  await focused("#disc-choose");
+  await press("accept");
+  await focused("#picker-items button");
+  await press("accept");
+  await page.waitForSelector("#picker-items button:text('Street.ISO')");
+  await press("back");
+  await page.waitForSelector("#picker-items button:text('Games')");
+  await press("accept");
+  await page.waitForSelector("#picker-items button:text('Street.ISO')");
+  await press("accept");
+  await focused("#play");
+  assert.equal(await page.inputValue("#disc-path"), "/Games/Street.ISO");
+  assert.equal(await calls("choose_disc"), 0);
+  assert.equal(await calls("run_setup"), 0);
+  await press("start");
+  await page.waitForSelector('#setup-progress[aria-valuenow="40"]');
+  await page.evaluate(() => finish({ ok: true }));
+  await page.waitForSelector('#play-meter [aria-valuenow="50"]');
+  await press("accept");
+  await page.evaluate(() => { pad({ start: true }); finish({ ok: true }); });
+  await page.waitForSelector("#play:enabled");
+  await focused("#play");
+  await page.evaluate(() => { pad({ start: true }); pad(); });
+  assert.equal(await calls("play"), 1);
+  await press("accept");
+  assert.equal(await calls("play"), 2);
+});
+
+test("controller reconnect, mod switch, choices and crash dialog", async t => {
+  const { page, press, focused, calls } = await controllerPage(t, true);
+  await focused("#play");
+  await page.evaluate(() => { pad({ connected: false }); pad({ accept: true }); pad(); });
+  assert.equal(await calls("play"), 0);
+  await press("previous");
+  await focused("#releases summary");
+  await press("previous");
+  await focused("#mod-known");
+  await press("accept");
+  await press("down");
+  await press("start");
+  assert.equal(await calls("play"), 0);
+  await press("accept");
+  assert.equal(await page.inputValue("#mod-known"), "City Kit");
+  await press("right");
+  await focused("#mod-add-known");
+  await press("accept");
+  await page.waitForSelector("#mod-list input:enabled", { state: "attached" });
+  await press("back");
+  await press("up");
+  await press("up");
+  await press("up");
+  await page.waitForSelector("#mod-list input.pad-focus", { state: "attached" });
+  await press("accept");
+  await page.waitForSelector("#mod-list input.pad-focus:not(:checked)", { state: "attached" });
+  assert.equal(await calls("toggle_mod"), 1);
+  await press("start");
+  await page.evaluate(() => finish({ ok: false, tail: [], error: { text: "Game stopped" } }));
+  await focused("#crash-close");
+  await press("previous");
+  await focused("#crash-log");
+  await press("start");
+  assert.equal(await calls("play"), 1);
+  await press("back");
+  await focused("#play");
+  assert(await page.isHidden("#crash"));
+});
+
+test("controller routing changes require a fresh press and failed saves restore the selection", async t => {
+  const { page, calls } = await controllerPage(t, true);
+  await page.click("#controllers summary");
+  await page.selectOption("#controller-source", "steam");
+  assert.equal(await calls("set_controller_source"), 1);
+  assert.match(await page.textContent("#controller-status"), /launcher only/);
+  await page.evaluate(() => { window.failSave = true; });
+  await page.selectOption("#controller-source", "direct");
+  await page.waitForSelector("#controller-error");
+  assert.equal(await page.inputValue("#controller-source"), "steam");
+  await page.evaluate(() => pad({ source: "steam", start: true }));
+  assert.equal(await calls("play"), 0);
+  assert.match(await page.textContent("#controller-status"), /Active input .*Steam Input/);
+  await page.evaluate(() => { pad({ source: "steam" }); pad({ source: "steam", start: true }); });
+  assert.equal(await calls("play"), 1);
 });

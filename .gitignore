@@ -20,7 +20,7 @@ SLES_*
 *.ps2
 *.state
 /generated/
-# no agent settings, agent notes or plans in this repository
+# Local development files
 .claude/
 .codex/
 .cursor/

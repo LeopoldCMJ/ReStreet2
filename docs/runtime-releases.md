@@ -59,7 +59,7 @@ Example metadata uses placeholder hashes. Set `versions` to the complete content
 }
 ```
 
-The manager checks the release digest and remembers it across cleanup. A missing manifest, changed digest, unsupported launcher protocol or inconsistent version file blocks activation. Main snapshots require membership in the official main history and successful GitHub Actions checks for `test`, `engine`, `launcher-linux` and `launcher-windows` on that SHA. The first download of a main snapshot establishes its archive digest locally. Release metadata signing remains a release engineering task. The current checksum check relies on the publishing account and GitHub.
+The manager checks the release digest and remembers it across cleanup. A missing manifest, changed digest, unsupported launcher protocol or inconsistent version file blocks activation. Main snapshots require membership in the official main history and successful GitHub Actions checks for `test`, `engine`, `launcher-linux` and `launcher-windows` on that SHA. The first download of a main snapshot establishes its archive digest locally. Tagged runtimes require a detached Ed25519 signature in `restreet-release.json.sig` over the exact bytes of `restreet-release.json`. The launcher verifies it against the public key in its bundled runtime before downloading any source. A source checkout needs Python’s `cryptography` package for this operation. See [release packaging](versioning.md#release-packaging).
 
 ## Recovery
 

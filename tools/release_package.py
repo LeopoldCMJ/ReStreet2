@@ -13,6 +13,7 @@ import tarfile
 
 import release
 import release_signing
+import semver
 import versions
 
 ROOT = versions.ROOT
@@ -23,8 +24,16 @@ EXTENSIONS = {
     "engine": {".cpp", ".hpp", ".cmake", ".inc", ".wgsl", ".sh", ".ps1", ".py", ".md"},
     "tools": {".py", ".json", ".sh"},
     "tests": {".py", ".json"},
-    "docs": {".md"},
     "examples": {".md", ".py", ".json", ".yml"},
+}
+GUIDES = {
+    "how-it-works", "installing-mods", "json-protocol", "mod-releases", "online",
+    "runtime-releases", "sdk", "sdk-tools", "versioning",
+}
+WIKI = {
+    "Compatibility", "Getting-Started", "Home", "Installing-Mods", "Making-Mods",
+    "Publishing-a-Mod", "Saves-and-Quick-Saves", "Troubleshooting", "Versions-and-Updates",
+    "_Footer", "_Sidebar",
 }
 ENGINE_FILES = {"engine/CMakeLists.txt", "engine/LICENSE", "engine/.gitignore", "engine/.gitattributes",
                 "engine/runtime/src/ipu/NOTICE"}
@@ -42,6 +51,11 @@ def check_name(name):
         raise ValueError(f"Disc or generated code: {name}")
     if name in TOP or name in ENGINE_FILES or name == "examples/harbour/flag.png":
         return
+    if parts[0] == "docs" and leaf.endswith(".md"):
+        if (len(parts) == 2 and leaf[:-3] in GUIDES
+                or len(parts) == 3 and parts[1] == "wiki" and leaf[:-3] in WIKI
+                or len(parts) == 3 and parts[1] == "sdk" and semver.valid(leaf[:-3])):
+            return
     if len(parts) == 2 and parts[0] == "game" and leaf in GAME:
         return
     if len(parts) < 2 or PurePosixPath(name).suffix not in EXTENSIONS.get(parts[0], set()):
@@ -151,17 +165,27 @@ def assemble(tag, ref, output, installers=None, signed=False, root=ROOT):
         meta["launcher"] = tag
         if installers is None:
             raise ValueError("Launcher releases require three installers")
-        assets = list(installers.iterdir())
-        for pattern in (r"ReStreet_.*_amd64\.AppImage", r"ReStreet_.*_x64-setup\.exe", r"ReStreet-.*-arm64\.dmg"):
-            matching = [p for p in assets if re.fullmatch(pattern, p.name)]
-            if len(matching) != 1:
-                raise ValueError(f"Expected one installer matching {pattern}")
-            src = matching[0]
-            if src.is_symlink() or not src.is_file() or not src.stat().st_size or not re.fullmatch(r"[a-zA-Z0-9_.+\-]+", src.name):
-                raise ValueError(f"Invalid installer {src.name}")
-            shutil.copyfile(src, output / src.name)
-        if len(assets) != 3:
-            raise ValueError("Unexpected installer files")
+        # The launcher can carry an older runtime than the source used to build the UI.
+        bundled_tag = os.environ.get("RESTREET_TAG", "HEAD")
+        bundled_commit = os.environ.get("RESTREET_EXPECT_COMMIT") or commit
+        if signed:
+            pinned = (root / "launcher/restreet-tag.txt").read_text().strip()
+            if (bundled_tag != pinned or not pinned.startswith("v") or not semver.valid(pinned[1:])
+                    or not os.environ.get("RESTREET_EXPECT_COMMIT")):
+                raise ValueError("Missing or incorrect bundled runtime pin")
+        if not re.fullmatch(r"[a-f0-9]{40}", bundled_commit):
+            raise ValueError("Invalid bundled runtime commit")
+        meta["bundled_runtime"] = {"ref": bundled_tag, "commit": bundled_commit}
+        launcher = version["components"]["launcher"]
+        expected = {f"ReStreet_{launcher}_amd64.AppImage", f"ReStreet_{launcher}_x64-setup.exe",
+                    f"ReStreet-{launcher}-arm64.dmg"}
+        if {p.name for p in installers.iterdir()} != expected:
+            raise ValueError(f"Expected installers for {tag}: {', '.join(sorted(expected))}")
+        for name in sorted(expected):
+            src = installers / name
+            if src.is_symlink() or not src.is_file() or not src.stat().st_size:
+                raise ValueError(f"Invalid installer {name}")
+            shutil.copyfile(src, output / name)
     else:
         meta["runtime"] = tag
         write_archive(files, tag, output / f"restreet-runtime-{tag}.tar.gz")

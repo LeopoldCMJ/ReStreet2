@@ -90,3 +90,29 @@ It changes only the number in each file. Commit, then tag (the owner pushes tags
 Version comparisons and ranges (`>=0.1.0 <0.3.0`, `=1.2.3`, `*`) use `tools/semver.py`, and `launcher/src-tauri/src/semver.rs`
 in the launcher; `tests/data/semver_vectors.json` holds the cases both must agree on. A pre-release only matches a range that names a
 pre-release of the same version. Older mods with versions like `0.1` are read leniently (`semver.legacy`) and stay loadable.
+
+## Release packaging
+
+Build from a clean Git checkout with Python 3.11 or newer. Use `python3 tools/release.py check` to validate the launcher versions and `python3 tools/release.py check-tag v0.1.0` to validate a proposed runtime tag. Replace the sample versions with the ones in `versions.json`.
+
+```sh
+python3 tools/release_package.py build v0.1.0 /tmp/runtime-output
+python3 tools/release_package.py build launcher-v0.1.0 /tmp/launcher-output --installers /path/to/installers
+```
+
+Use empty output directories. The runtime command reads committed files, audits the source tree and produces a reproducible archive. The installer folder must contain one Linux x64 AppImage, one Windows x64 setup executable and one Apple Silicon DMG for this exact launcher version. These local commands produce unsigned test packages.
+
+**Release order**
+
+1. Select the runtime version, commit the source and verify the corresponding tag. The runtime contains the engine, game integration, SDK, examples and guides.
+2. Run **Prepare release** manually for an unsigned rehearsal. This runs the platform builds, installer checks, archive audit and reproducibility comparison. Confirm that all platform jobs passed.
+3. For an authorized release, use a runtime tag such as `v0.1.0`. The tag workflow signs only the package selected by the tag. Publish the exact files from the signed output together on the matching GitHub Release. Keep published tags and assets immutable.
+4. Set `launcher/restreet-tag.txt` to the runtime tag to bundle. The launcher can be released independently with a tag such as `launcher-v0.1.0`. All three builds must use the same runtime commit. An installed runtime selected separately stays selected across launcher updates.
+
+**Verification**
+
+`release-key.pub` contains the Ed25519 public key in lowercase hexadecimal. The signing seed belongs only in the restricted `release` environment. Signing needs the Python `cryptography` package. Never put a signing credential in a checkout, package, issue or log.
+
+The manifest names each downloadable package and its SHA-256. The detached signature covers the exact bytes of `restreet-release.json`. Upload that file, `restreet-release.json.sig`, `SHA256SUMS` and every listed package. A launcher checks the signature and the GitHub asset digest before offering an installer link. The browser handles the actual download. Compare its SHA-256 with the authenticated digest before opening it. Platform code signing is separate.
+
+The manual workflow and tag workflow leave artifacts for review. Neither creates a public release automatically.

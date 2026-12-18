@@ -54,11 +54,16 @@ class ControlPort(unittest.TestCase):
     def tearDown(self):
         self.port.close()
 
+    def connect(self):
+        client = Client(self.port.port, self.port.secret)
+        self.addCleanup(client.sock.close)
+        return client
+
     def test_env(self):
         self.assertEqual(self.port.env(), {"RESTREET_LOBBY": f"{self.port.port}:{self.port.secret}"})
 
     def test_state_reaches_every_client(self):
-        a, b = Client(self.port.port, self.port.secret), Client(self.port.port, self.port.secret)
+        a, b = self.connect(), self.connect()
         a.block(); b.block()  # the state they get on connecting
         self.port.send_state(STATE)
         want = ["role host", "status Waiting for players", "code_internet ", "code_local R2M0-255T-4JTG",
@@ -68,10 +73,10 @@ class ControlPort(unittest.TestCase):
 
     def test_late_client_gets_latest_state(self):
         self.port.send_state(STATE)
-        self.assertIn("role host", Client(self.port.port, self.port.secret).block())
+        self.assertIn("role host", self.connect().block())
 
     def test_commands_reach_callback(self):
-        c = Client(self.port.port, self.port.secret)
+        c = self.connect()
         c.block()
         c.send("join\t7Q4M-K2XA-9B0C\t2")
         c.send("start")
@@ -81,14 +86,18 @@ class ControlPort(unittest.TestCase):
         self.assertEqual(self.got, [["join", "7Q4M-K2XA-9B0C", "2"], ["start"]])
 
     def test_control_port_needs_secret(self):
-        c = Client(self.port.port, "wrong")
-        c.send("start")
-        self.assertIsNone(c.line())  # closed without a word
+        with socket.create_connection(("127.0.0.1", self.port.port), timeout=5) as conn:
+            # Send both lines before the server can reject the first one.
+            conn.sendall(b"secret wrong\nstart\n")
+            try:
+                self.assertEqual(conn.recv(1), b"")
+            except (ConnectionAbortedError, ConnectionResetError):
+                pass  # Windows may abort a connection closed with unread data.
         time.sleep(0.1)
         self.assertEqual(self.got, [])
 
     def test_quit_is_sent(self):
-        c = Client(self.port.port, self.port.secret)
+        c = self.connect()
         c.block()
         self.port.send_quit("restart")
         self.assertEqual(c.line(), "quit restart")

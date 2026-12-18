@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds ReStreet.app and the DMG players download (goal 1).
+# Builds ReStreet.app and the DMG players download.
 #   1. resources: standalone Python (fetch_python.sh), SDL2 (fetch_sdl2.sh), the pinned restreet release (stage_restreet.sh)
 #   2. tauri build (Apple Silicon only)
 #   3. resources copied into ReStreet.app/Contents/Resources with ditto (keeps links, modes and signatures)
@@ -58,7 +58,6 @@ ditto "$app" "$stage/ReStreet.app"
 ln -s /Applications "$stage/Applications"
 mkdir -p "$stage/If macOS blocks ReStreet"
 cp "$here/docs/open-anyway.md" "$stage/If macOS blocks ReStreet/Open Anyway.md"
-[ -d "$here/docs/images" ] && ditto "$here/docs/images" "$stage/If macOS blocks ReStreet/images"
 dmg="$here/dist/ReStreet-$version-arm64.dmg"
 rm -f "$dmg"
 hdiutil create -quiet -volname "ReStreet" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"

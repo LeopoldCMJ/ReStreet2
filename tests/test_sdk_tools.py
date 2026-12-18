@@ -237,6 +237,15 @@ class DevTools(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scenario"):
             sdk.route([], None, plan)
 
+    def test_friendly_stops_on_locked_venues(self):
+        db = mock.Mock()
+        db.table.return_value.rows = [{1: 103, 15: 1, 18: 14}, {1: 9, 15: 1, 18: 1},
+                                      {1: 3, 15: 1, 18: 0}, {1: 4, 15: 0, 18: 3}]
+        db.get.side_effect = lambda table, row, field: 100 if row[1] == 9 else 0
+        self.assertEqual(sdk.venue_steps(db, 103, "added"), 2)
+        with self.assertRaisesRegex(ValueError, "locked"):
+            sdk.venue_steps(db, 9, "locked")
+
     def test_selected_pack_order_and_version(self):
         mods = []
         for name, priority in (("alpha", 2), ("beta", 1)):

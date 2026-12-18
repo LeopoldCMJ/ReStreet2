@@ -69,7 +69,7 @@ Add `prereleases` after the repository in a list call to include them. Managed v
 
 ## Curated entries
 
-The Beta 1 catalog lives in [game/mods.json](../game/mods.json). A repository URL opens discovery. Only a pinned object supports `./restreet mod-add NAME`. A curated entry uses the following form, with real values substituted before committing it.
+Each runtime includes a snapshot of the curated catalog in [game/mods.json](../game/mods.json). Updating the catalog leaves installed versions unchanged. A repository URL opens discovery. Only a pinned object supports `./restreet mod-add NAME`. A curated entry uses the following form, with real values substituted before committing it.
 
 ```json
 {

@@ -55,4 +55,4 @@ saves. Do not edit tables rows of added entities by id; use their own columns. D
 
 ## Rules
 
-Share only your own work. `sdk pack` refuses game files and unchanged game pictures. If a mod needs someone else's files, let the player's computer fetch them from the official source. Do not share texture dumps or disc extractions. See [[Publishing a Mod]].
+Share only your own work. `sdk pack` refuses game files and unchanged game pictures. If a mod needs someone else's files, let the player's computer fetch them from the official source. Do not share texture dumps or disc extractions. See [Publishing a Mod](Publishing-a-Mod.md).
