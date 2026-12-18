@@ -1281,7 +1281,7 @@ Vu1Dump &vu1_dump() {
         if (!spec) return v;
         char dir[512] = {};
         unsigned long long key = 0, every = 1, count = 0;
-        if (std::sscanf(spec, "%llx:%llu:%llu:%511s", &key, &every, &count, dir) == 4) {
+        if (std::sscanf(spec, "%llx:%llu:%llu:%511[^\n]", &key, &every, &count, dir) == 4) {
             v.key = key, v.every = std::max(1ull, every), v.count = count, v.dir = dir;
             std::fprintf(stderr, "[vu1-dump] program %016llX: every %llu-th call, %llu calls, into %s\n", key, every, count, dir);
         }

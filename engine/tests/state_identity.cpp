@@ -142,9 +142,26 @@ void round_trip(const fs::path &dir) {
 
 }
 
+// A recording made from a state names the state's file; a replay reads its start frame back (quick_keys.inc).
+void replay_start() {
+    unsigned long long frame = 0;
+    check(ps2::parse_replay_start("start state quick_1.state frame 1200\n", frame) && frame == 1200, "start state: the frame");
+    frame = 0;
+    check(ps2::parse_replay_start("start state quick_1 copy.state frame 1200\r\n", frame) && frame == 1200,
+          "start state with a space in the file name (a Finder copy): the frame");
+    frame = 0;
+    check(ps2::parse_replay_start("start state a frame of mind.state frame 7\n", frame) && frame == 7, "the last ' frame ' is the number's");
+    frame = 9;
+    check(ps2::parse_replay_start("start power-on frame 0\n", frame) && frame == 0, "start power-on: frame 0");
+    check(!ps2::parse_replay_start("start state quick_1.state frame\n", frame), "no number: not a start line");
+    check(!ps2::parse_replay_start("start state quick_1.state frame 12x\n", frame), "not a number: not a start line");
+    check(!ps2::parse_replay_start("e 1200\n", frame), "another line: not a start line");
+}
+
 int main() {
     ps2::boot(0x00100000u, {});
     parse();
+    replay_start();
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const fs::path dir = fs::temp_directory_path() / ("ps2-state-identity-" + std::to_string(stamp));
     std::error_code error;

@@ -5592,7 +5592,7 @@ bool init(Mode m) {
     if (const std::string spec = os::env("PS2_GPU_PROFILE"); !spec.empty()) {
         char path[512] = {};
         unsigned long long a = 0, z = 0;
-        if (std::sscanf(spec.c_str(), "%llu,%llu,%511s", &a, &z, path) == 3) {
+        if (std::sscanf(spec.c_str(), "%llu,%llu,%511[^\n]", &a, &z, path) == 3) {
             g_profile_out = os::open(path, "w");
             g_profile_from = a;
             g_profile_to = z;

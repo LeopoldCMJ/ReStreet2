@@ -253,6 +253,9 @@ std::string quick_newest_state();
 // replay_begin reads the file named by --replay (false and a message when it cannot); replay_active is true during such a run.
 bool replay_begin();
 bool replay_active();
+// A recording's start line, "start state <file name> frame <n>" or "start power-on frame <n>": its frame, or false for another line.
+// The file name may hold spaces (Finder names a copy "quick_1 copy.state").
+bool parse_replay_start(const char *line, unsigned long long &frame);
 // 0 = same to the end, 3 = the game went another way, 4 = the game ended before the recording did, 5 = the file could not be used
 int replay_status();
 // A recording of this run from its start (after --load-state, else from power-on); main calls it once before run().

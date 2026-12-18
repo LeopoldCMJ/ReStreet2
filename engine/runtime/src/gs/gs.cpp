@@ -1996,7 +1996,7 @@ void dump_region(const char *spec) {
 #endif
     unsigned bp = 0, bw = 0, psm = 0, w = 0, h = 0;
     char path[256] = {};
-    if (std::sscanf(spec, "%x,%u,%u,%u,%u,%255s", &bp, &bw, &psm, &w, &h, path) != 6) return;
+    if (std::sscanf(spec, "%x,%u,%u,%u,%u,%255[^\n]", &bp, &bw, &psm, &w, &h, path) != 6) return;
     std::FILE *f = os::open(path, "wb");
     if (!f) return;
     std::fprintf(f, "P6\n%u %u\n255\n", w, h);
