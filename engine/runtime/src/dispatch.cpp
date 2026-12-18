@@ -72,10 +72,23 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
 // cheap while even a one word change of the image is caught in time.
 std::uint32_t g_spot_cursor = 0;
 
-const Instance *in_place(const Instance &i) {
+const Instance *in_place(const Instance &i, std::uint32_t pc) {
     static const bool full = std::getenv("PS2_WINDOW_FULL") != nullptr;
     if (full || !i.module->fixed_base) return loaded_at(*i.module, i.base) ? &i : nullptr;
     if (!i.module->check_count) return &i;
+    // A replacement overlay may already have overwritten the requested function
+    // while the rotating check still visits unchanged code. Both window generators
+    // emit hard checks in offset order. Validate the entry before jumping to it.
+    const auto *checks = i.module->checks;
+    const std::uint32_t offset = pc - i.base;
+    std::uint32_t lo = 0, hi = i.module->check_count;
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (checks[2 * mid] < offset) lo = mid + 1;
+        else hi = mid;
+    }
+    for (auto k = lo; k < i.module->check_count && checks[2 * k] - offset < 64u; ++k)
+        if (ld32(i.base + checks[2 * k]) != checks[2 * k + 1]) return nullptr;
     const std::uint32_t c = g_spot_cursor++ % i.module->check_count;
     return ld32(i.base + i.module->checks[2 * c]) == i.module->checks[2 * c + 1] ? &i : nullptr;
 }
@@ -118,7 +131,7 @@ const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
     for (std::size_t k = 0; k < g_instances.size(); ++k) {
         const Instance &i = g_instances[k];
         if (pc - i.base >= i.module->size) continue;
-        if (!in_place(i)) {
+        if (!in_place(i, pc)) {
             g_instances.erase(g_instances.begin() + static_cast<std::ptrdiff_t>(k));
             --k;
             continue;

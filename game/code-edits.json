@@ -174,5 +174,17 @@
     "if (movie_skip(c.r[19].w[0])) goto L_002BB5B0; { c.r[31].sd[0] = static_cast<std::int32_t>(0x002BB548u); set32(c.r[4], c.r[4].w[0] + 23160u);"
    ]
   ]
+ },
+ {
+  "unit": "unit_004B.cpp",
+  "why": "Custom full-body kits omit some texture layers. Do not copy a missing layer into a zero-byte allocation and halve the alpha of the heap links that follow it (0x22C300).",
+  "after": "L_0022C300:",
+  "before": "L_0022C308:",
+  "edits": [
+   [
+    "c.budget -= 2;",
+    "c.budget -= 2; if (!c.r[18].w[0]) { st32(c.r[19].w[0], 0u); goto L_0022C384; }"
+   ]
+  ]
  }
 ]
