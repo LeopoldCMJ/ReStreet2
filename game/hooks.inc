@@ -6,6 +6,14 @@ extern "C" int dprintf(int, const char *, ...);  // PS2_VENUE_LOG: the venue sto
 #define venue_log(...) dprintf(2, __VA_ARGS__)
 static inline std::uint32_t venue_pick(std::uint32_t id, std::uint32_t at) {
     static const bool log = ::getenv("PS2_VENUE_LOG") != nullptr;
+    // Friendly seeds the picker with a random venue when the teams are
+    // confirmed. Give scripted SDK captures a repeatable starting slot.
+    // The following store is the player's real selection.
+    static bool first = true;
+    if (at == 0x2E3368u && first) {
+        first = false;
+        if (::getenv("PS2_SDK_PICKER_START")) id = 0;
+    }
     for (std::uint32_t k = 0, n = ld32(0x8F010u); k < n && k < 32u; ++k)
         if (ld32(0x8F014u + 8u * k) == id) {
             if (log) venue_log("[venue] %06X: pack venue %u chosen, stored as %u\n", at, id, ld32(0x8F018u + 8u * k));
