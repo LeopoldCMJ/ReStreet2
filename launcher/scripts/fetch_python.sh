@@ -6,6 +6,7 @@
 #   Windows (x86-64, run from Git Bash): python.exe; cmake.exe in Lib/site-packages/cmake/data/bin, ninja.exe in Scripts/
 #
 #   sh scripts/fetch_python.sh            # pinned version below
+#   sh scripts/fetch_python.sh --if-changed   # only when this script, the version or the system differ from the last fetch
 #   PBS_DATE=... PY_VERSION=... sh scripts/fetch_python.sh
 set -eu
 
@@ -24,11 +25,15 @@ BASE="https://github.com/astral-sh/python-build-standalone/releases/download/${P
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 out="$here/resources/python"
+# Written into the finished folder last: --if-changed fetches again when this script (a package added, say), the version
+# or the system differs, and after a fetch that stopped halfway.
+stamp="$(cksum < "$0") $NAME"
+if [ "${1:-}" = --if-changed ] && [ "$(cat "$out/.fetch-stamp" 2>/dev/null)" = "$stamp" ]; then
+    echo "Python $PY_VERSION ($PBS_DATE) for $TRIPLE: already fetched"
+    exit 0
+fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-
-# Written into the finished folder: the packaging scripts fetch again when this script has changed (a package added, say).
-stamp="$(cksum < "$0")"
 echo "Python $PY_VERSION ($PBS_DATE) for $TRIPLE"
 curl -fL --retry 3 -o "$work/$NAME" "$BASE/$(printf %s "$NAME" | sed 's/+/%2B/')"
 if [ -n "${PY_SHA256:-}" ]; then
