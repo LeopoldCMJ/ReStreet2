@@ -15,6 +15,8 @@ Download the file for your system from the GitHub releases page.
   
   Full guide with screenshots: [open-anyway.md](https://github.com/antpln/ReStreet2/blob/main/launcher/docs/open-anyway.md). If Apple's developer tools are missing, the launcher shows an **Install** button; Apple's installer takes 10 to 30 minutes, once.
 
+  Intel Macs are not supported: the app does not open there, and macOS says it is not supported on this Mac. To check, open the Apple menu > **About This Mac**: a supported Mac lists an Apple **M**-series chip (M1 or newer).
+
 ## SteamOS Gaming Mode
 
 In Desktop Mode, make the Linux AppImage executable and add it to Steam as a non-Steam game. Use the **Gamepad** layout for the shortcut. Launch the Linux app directly with Proton disabled.

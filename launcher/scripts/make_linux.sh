@@ -19,7 +19,7 @@ res="$here/resources"
 command -v cargo >/dev/null || { echo "Rust is needed: https://rustup.rs" >&2; exit 1; }
 
 # 1. Resources
-if [ "${REFRESH:-0}" = 1 ] || [ "$(cat "$res/python/.fetch-stamp" 2>/dev/null)" != "$(cksum < "$here/scripts/fetch_python.sh")" ]; then sh "$here/scripts/fetch_python.sh"; fi
+if [ "${REFRESH:-0}" = 1 ]; then sh "$here/scripts/fetch_python.sh"; else sh "$here/scripts/fetch_python.sh" --if-changed; fi
 sh "$here/scripts/stage_restreet.sh" ${RESTREET_TAG:+"$RESTREET_TAG"}
 
 # 2. The packages

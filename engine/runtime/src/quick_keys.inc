@@ -1009,6 +1009,20 @@ void finish() {
 }  // namespace quick
 
 bool replay_active() { return quick::g_rep.active; }
+
+bool parse_replay_start(const char *line, unsigned long long &frame) {
+    std::string text(line);
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    std::size_t at;
+    if (text.rfind("start state ", 0) == 0) at = text.rfind(" frame ");
+    else if (text.rfind("start power-on frame ", 0) == 0) at = text.find(" frame ");
+    else return false;
+    if (at == std::string::npos || at < 11) return false;  // "start state" with no name
+    const std::string number = text.substr(at + 7);
+    if (number.empty() || number.find_first_not_of("0123456789") != std::string::npos) return false;
+    frame = std::stoull(number);
+    return true;
+}
 int replay_status() { return quick::g_rep.status; }
 void record_begin_run() { quick::record_run_start(); }
 
@@ -1022,13 +1036,12 @@ bool replay_begin() {
         return false;
     }
     quick::Replay &r = quick::g_rep;
-    char line[256];
+    char line[4096];  // the header names the program, game folder and disc by full path
     bool magic = false;
     unsigned pace_every = 1;  // a recording without a 'pace' line was made before the picture pace existed: off
     while (std::fgets(line, sizeof line, f)) {
         unsigned long long frame = 0, begin = 0;
         unsigned buttons, a0, a1, a2, a3, l2, r2, conn;
-        char name[200];
         int port = 0;
         if (std::strncmp(line, "ps2-inputs 1", 12) == 0) magic = true;
         else if (std::sscanf(line, "p%d %llu %x %u %u %u %u %u %u %u", &port, &frame, &buttons, &a0, &a1, &a2, &a3, &l2, &r2, &conn) == 10 && port >= 1 && port <= quick::kPlayers) {
@@ -1048,7 +1061,7 @@ bool replay_begin() {
             r.end = std::max<std::uint64_t>(r.end, frame);
         } else if (std::sscanf(line, "e %llu", &frame) == 1) {
             r.end = std::max<std::uint64_t>(r.end, frame);
-        } else if (std::sscanf(line, "start state %199s frame %llu", name, &begin) == 2 || std::sscanf(line, "start power-on frame %llu", &begin) == 1) {
+        } else if (parse_replay_start(line, begin)) {
             r.began = begin;
         } else if (std::sscanf(line, "pace %u", &a0) == 1 && a0 >= 1 && a0 <= 8) {
             pace_every = a0;
