@@ -39,7 +39,7 @@ jobs:
       engine: ${{ steps.f.outputs.engine || 'true' }}
       launcher: ${{ steps.f.outputs.launcher || 'true' }}
     steps:
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: f
         if: github.event_name == 'pull_request'
         with:
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y clang python3-numpy python3-pil python3-cryptography
       - run: ./restreet test
   # the Python suite alone on Windows and macOS, verbose, with a stack dump if a test hangs
@@ -66,8 +66,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -80,8 +80,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v5
         with:
           path: engine/third_party/wgpu-native
           key: wgpu-linux-${{ hashFiles('engine/scripts/fetch_wgpu.sh') }}
@@ -104,7 +104,7 @@ jobs:
     runs-on: macos-15  # Apple Silicon
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: brew install cmake ninja sdl2
       - run: sh engine/scripts/fetch_wgpu.sh
       - run: cmake -S engine -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-ffp-contract=off"
@@ -128,18 +128,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: launcher/src-tauri
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             engine/third_party
             ~/.npm
           key: deps-linux-${{ hashFiles('tools/toolchain.py', 'engine/scripts/fetch_wgpu.sh', 'launcher/package-lock.json') }}
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libudev-dev librsvg2-dev patchelf libayatana-appindicator3-dev file xvfb
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: cd launcher/src-tauri && cargo test --locked
@@ -152,7 +152,7 @@ jobs:
           resource=$(find "$RUNNER_TEMP/squashfs-root" -type f -path '*/restreet/.restreet-commit')
           test -n "$resource"
           python tools/release_package.py audit-bundle "${resource%/*}" "$RESTREET_TAG"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ReStreet-linux
           path: launcher/dist/*.AppImage
@@ -184,22 +184,22 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: launcher/src-tauri
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             engine/third_party
             ~/AppData/Local/npm-cache
           key: deps-windows-${{ hashFiles('tools/toolchain.py', 'engine/scripts/fetch_wgpu.sh', 'launcher/package-lock.json') }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: cd launcher/src-tauri && cargo test --locked
       - run: cd launcher && npm ci && sh scripts/make_windows.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ReStreet-windows-setup
           path: launcher/dist/*.exe
@@ -239,11 +239,11 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: launcher/src-tauri
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: cd launcher/src-tauri && cargo test --locked
@@ -252,7 +252,9 @@ jobs:
         run: |
           mount="$RUNNER_TEMP/ReStreet"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" launcher/dist/*.dmg
-          trap 'hdiutil detach "$mount"' EXIT
+          # A process the app started can keep the volume busy for a moment after it quits. The step's result is
+          # the checks' result, not the cleanup's: the runner is thrown away afterwards.
+          trap 'rc=$?; for i in 1 2 3 4 5; do hdiutil detach -quiet "$mount" && exit $rc; sleep 2; done; hdiutil detach -force "$mount" || true; exit $rc' EXIT
           app="$mount/ReStreet.app/Contents"
           python tools/release_package.py audit-bundle "$app/Resources/restreet" "$RESTREET_TAG"
           export RESTREET_DATA="$RUNNER_TEMP/data" RESTREET_LAUNCHER_SELF_CHECK="$RUNNER_TEMP/check.json"
@@ -263,7 +265,7 @@ jobs:
               r = json.load(f)
           assert r["restreet"]["bundled"] and r["version"]["ok"] and r["doctor"]["result"]["items"], r
           PYTHON
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ReStreet-macos
           path: launcher/dist/*.dmg
