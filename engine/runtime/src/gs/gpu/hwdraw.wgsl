@@ -652,6 +652,12 @@ fn shade(in: VOut) -> Shaded {
             }
         }
         if (!bilinear || PROBE == 1u) {
+            // At non-binary scales sprite interpolation can land just below a whole
+            // texel. Keep a 1:1 data copy on the same texel across all its samples.
+            if (in.spr != 0u && n_sc == 3u) {
+                u = select(u, round(u), abs(u - round(u)) < 0.00025);
+                vv = select(vv, round(vv), abs(vv - round(vv)) < 0.00025);
+            }
             let x = u32(wrap_coord(i32(floor(u)), sw, mu, minu, maxu));
             let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
             if (from_target) {
